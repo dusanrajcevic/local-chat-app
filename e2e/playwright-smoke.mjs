@@ -294,3 +294,72 @@ test('web UI smoke flow works against a live local server', { timeout: 60_000 },
 
   assert.equal(stderr.join('').trim(), '');
 });
+
+test('Claude, Gemini and DeepSeek keep long folder lists and chats reachable in clipped sidebars', async (t) => {
+  const browser = await launchChromium({
+    chromium,
+    t,
+    optional: OPTIONAL_SMOKE_TEST,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  });
+  if (!browser) return;
+  try {
+    for (const key of ['claude', 'gemini', 'deepseek']) {
+      // Exercise DeepSeek's geometry-based sidebar discovery without navigation landmarks.
+      const tag = key === 'deepseek' ? 'div' : 'nav';
+      const page = await browser.newPage({ viewport: { width: 1100, height: 640 } });
+      await page.setContent(`
+        <style>
+          body { margin: 0; overflow: hidden }
+          #rail { width: 290px; height: 90vh; overflow: hidden; ${key === 'claude' ? 'display: flex; flex-direction: column' : ''} }
+          header, footer { flex: none; height: 64px }
+        </style>
+        <${tag} id="rail">
+          <header>New chat</header>
+          <section class="chat-list"><h2>Chats</h2><button>First</button><button>Second</button></section>
+          <footer>Settings</footer>
+        </${tag}>
+      `);
+      await page.addStyleTag({ path: 'browser-extension/content.css' });
+      await page.addScriptTag({ path: 'browser-extension/content-sidebar.js' });
+      await page.evaluate(async (key) => {
+        const data = {
+          ok: true,
+          folders: Array.from({ length: 75 }, (_, i) => ({ id: `f${i}`, name: `Folder ${i}` })),
+          sessions: Array.from({ length: 55 }, (_, i) => ({ id: `s${i}`, title: `Chat ${i}` }))
+        };
+        window.sidebar = window.LocalChatContentSidebar.createSidebarController({
+          providerInfo: () => ({ key }),
+          isVisibleElement: (element) => element.offsetHeight > 0,
+          chromeApi: { runtime: { sendMessage: async () => data } }
+        });
+        await window.sidebar.refreshLocalSidebarReplacement(true);
+      }, key);
+
+      const panel = page.locator('.local-chat-sidebar-panel');
+      await panel.hover();
+      await page.mouse.wheel(0, 6000);
+      await page.waitForFunction(() => document.querySelector('.local-chat-sidebar-panel').scrollTop > 0, null, {
+        timeout: 3000
+      });
+      const offset = await panel.evaluate((element) => element.scrollTop);
+      await page.evaluate(() => window.sidebar.refreshLocalSidebarReplacement(true));
+      assert.equal(await panel.evaluate((element) => element.scrollTop), offset, key);
+      await page.setViewportSize({ width: 900, height: 450 });
+      await page.evaluate(() => window.sidebar.refreshLocalSidebarReplacement(false));
+      await page.locator('.local-chat-sidebar-folder').last().click({ trial: true, timeout: 3000 });
+      await page.locator('.local-chat-sidebar-chat').last().click({ trial: true, timeout: 3000 });
+      assert.ok(
+        await page
+          .locator('#rail')
+          .evaluate(
+            (nav) => nav.querySelector('footer').getBoundingClientRect().bottom <= nav.getBoundingClientRect().bottom
+          ),
+        key
+      );
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
