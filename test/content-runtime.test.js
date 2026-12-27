@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 
 const autosave = require('../browser-extension/content-autosave');
+const composer = require('../browser-extension/content-composer');
 const runtime = require('../browser-extension/content-runtime');
 const contentDom = require('../browser-extension/content-dom');
 
@@ -182,7 +183,8 @@ test('content runtime injects the auto-save toggle and persists toggle changes',
   const mount = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
   const toggle = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MARKER}]`);
   const checkbox = toggle.querySelector('input[type="checkbox"]');
-  assert.equal(mount.parentElement, document.querySelector('#composer-form').parentElement);
+  assert.equal(mount.parentElement, document.documentElement);
+  assert.equal(document.querySelector('[data-local-chat-auto-send-layout]'), null);
   assert.equal(checkbox.checked, true);
   assert.equal(toggle.querySelector('.local-chat-auto-send-status').textContent, 'On');
 
@@ -195,6 +197,60 @@ test('content runtime injects the auto-save toggle and persists toggle changes',
   );
   assert.ok(toasts.some((toast) => /paused/i.test(toast.message)));
   assert.ok(autosaveCalls.some((call) => call[0] === 'clear'));
+});
+
+test('ChatGPT only shows Local and Load past beside a visible chat composer across Settings navigation', () => {
+  installRuntimeDom(`
+    <main><form data-chatgpt-composer>
+      <div id="prompt-textarea" contenteditable="true"></div><button>Send</button>
+    </form></main>
+    <aside><form><input type="text" placeholder="Search"><button>Search</button></form></aside>
+  `);
+  const chat = composer.createComposerController({
+    markers: contentDom.markers,
+    providerInfo: contentDom.providerInfo,
+    isVisibleElement: visible
+  });
+  const { controller } = createController({
+    deps: {
+      findComposerContainer: () => chat.findComposerContainer({ visibleOnly: true }),
+      injectLoadPastButton: chat.injectLoadPastButton
+    }
+  });
+  controller.setStateForTest({ localChatAppAvailable: true, localChatAppAvailabilityLoaded: true });
+  const prompt = document.querySelector('#prompt-textarea');
+  const toggle = () => document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
+  const load = () => document.querySelector(`[${contentDom.markers.LOAD_PAST_MARKER}]`);
+  controller.injectButtons();
+  assert.equal(toggle().__localChatComposer, prompt.closest('form'));
+  assert.ok(load());
+  assert.equal(document.querySelector('aside [data-local-chat-auto-send-layout]'), null);
+
+  prompt.closest('main').setAttribute('inert', '');
+  document.querySelector('aside input').focus();
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
+
+  prompt.closest('main').removeAttribute('inert');
+  const bounds = prompt.getBoundingClientRect;
+  prompt.getBoundingClientRect = () => ({ ...bounds.call(prompt), top: -90, bottom: -10 });
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  prompt.getBoundingClientRect = bounds;
+  controller.injectButtons();
+  assert.ok(toggle());
+  assert.ok(load());
+
+  window.history.pushState({}, '', '/#settings/Account');
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
+  prompt.closest('main').remove();
+  window.history.pushState({}, '', '/');
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
 });
 
 test('content runtime keeps the ChatGPT Local toggle outside the native composer surface', () => {
@@ -242,7 +298,7 @@ test('content runtime keeps the ChatGPT Local toggle outside the native composer
   const mount = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
   assert.equal(mount.parentElement, document.documentElement);
   assert.equal(mount.classList.contains('is-floating'), true);
-  assert.equal(surface.hasAttribute(contentDom.markers.AUTO_SEND_LAYOUT_MARKER), false);
+  assert.equal(surface.hasAttribute('data-local-chat-auto-send-layout'), false);
   assert.equal(document.querySelector('[data-composer-body]').contains(mount), false);
   assert.equal(surface.contains(mount), false);
   assert.equal(mount.style.left, '608px');
@@ -723,9 +779,9 @@ test('content runtime keeps the Local toggle floating with the current ChatGPT d
   assert.equal(mounts.length, 1);
   assert.equal(mount.parentElement, document.documentElement);
   assert.equal(mount.classList.contains('is-floating'), true);
-  assert.equal(body.hasAttribute(contentDom.markers.AUTO_SEND_LAYOUT_MARKER), false);
+  assert.equal(body.hasAttribute('data-local-chat-auto-send-layout'), false);
   assert.equal(
-    document.querySelector('#current-composer-footer').hasAttribute(contentDom.markers.AUTO_SEND_COMPOSER_MARKER),
+    document.querySelector('#current-composer-footer').hasAttribute('data-local-chat-auto-send-composer'),
     false
   );
   assert.equal(body.contains(mount), false);

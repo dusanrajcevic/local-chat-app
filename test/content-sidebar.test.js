@@ -300,6 +300,23 @@ test('content sidebar hides native provider history sections and restores them o
   assert.equal(nativeHistory.style.getPropertyValue('display'), '');
 });
 
+test('ChatGPT restores native navigation while the chat composer is absent', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock({ LIST_LOCAL_SIDEBAR: sidebarPayload });
+  let visible = true;
+  const { controller } = createController(chromeApi, { hasVisibleComposer: () => visible });
+  const panel = () => document.querySelector(`[${contentDom.markers.LOCAL_SIDEBAR_MARKER}]`);
+  await controller.refreshLocalSidebarReplacement(true);
+  assert.ok(panel());
+  visible = false;
+  await controller.refreshLocalSidebarReplacement();
+  assert.equal(panel(), null);
+  assert.equal(document.querySelector('#native-history').style.display, '');
+  visible = true;
+  await controller.refreshLocalSidebarReplacement();
+  assert.ok(panel());
+});
+
 test('content sidebar mounts inside the current ChatGPT conversation scroll host', async () => {
   const dom = new JSDOM(
     `<!doctype html><html><body>

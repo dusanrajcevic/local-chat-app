@@ -50,6 +50,7 @@
           (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]
         ));
     const formatLocalDate = deps.formatLocalDate || ((value) => String(value || ''));
+    const hasVisibleComposer = deps.hasVisibleComposer || (() => true);
     const isAutoSendEnabled = deps.isAutoSendEnabled || (() => true);
     const ensureTemporaryChatUrlForLocalMode = deps.ensureTemporaryChatUrlForLocalMode || (() => false);
     const isLocalChatAppConnectionError = deps.isLocalChatAppConnectionError || (() => false);
@@ -992,7 +993,7 @@
     }
 
     async function refreshLocalSidebarReplacement(force = false) {
-      if (!shouldShowLocalSidebarReplacement()) {
+      if (!shouldShowLocalSidebarReplacement() || (isChatGptProvider() && !hasVisibleComposer())) {
         removeLocalSidebarReplacement();
         return;
       }

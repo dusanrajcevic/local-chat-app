@@ -11,8 +11,6 @@
   const TOP_PIN_SELECT_MARKER = 'data-local-chat-top-pin-select';
   const AUTO_SEND_TOGGLE_MARKER = 'data-local-chat-auto-send-toggle';
   const AUTO_SEND_TOGGLE_MOUNT_MARKER = 'data-local-chat-auto-send-toggle-mount';
-  const AUTO_SEND_COMPOSER_MARKER = 'data-local-chat-auto-send-composer';
-  const AUTO_SEND_LAYOUT_MARKER = 'data-local-chat-auto-send-layout';
   const ACTION_BAR_VISIBLE_MARKER = 'data-local-chat-action-bar-visible';
   const LOCAL_SIDEBAR_MARKER = 'data-local-chat-sidebar';
   const LOCAL_SIDEBAR_NATIVE_HIDDEN_MARKER = 'data-local-chat-native-sidebar-hidden';
@@ -834,8 +832,6 @@
       TOP_PIN_SELECT_MARKER,
       AUTO_SEND_TOGGLE_MARKER,
       AUTO_SEND_TOGGLE_MOUNT_MARKER,
-      AUTO_SEND_COMPOSER_MARKER,
-      AUTO_SEND_LAYOUT_MARKER,
       ACTION_BAR_VISIBLE_MARKER,
       LOCAL_SIDEBAR_MARKER,
       LOCAL_SIDEBAR_NATIVE_HIDDEN_MARKER,
