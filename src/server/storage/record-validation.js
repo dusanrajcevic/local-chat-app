@@ -244,6 +244,12 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
     optional: true
   });
   validateSessionRelationship(session);
+  if (session.compactionRequestIds !== undefined) {
+    if (session.kind !== 'normal' || !Array.isArray(session.compactionRequestIds))
+      throw storedDataError(kind, 'invalid compactionRequestIds');
+    for (const requestId of session.compactionRequestIds)
+      assertPattern(requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compactionRequestIds');
+  }
   if (session.deletedMessageKeys !== undefined) {
     if (session.kind !== 'normal' || !Array.isArray(session.deletedMessageKeys))
       throw storedDataError(kind, 'invalid deletedMessageKeys');

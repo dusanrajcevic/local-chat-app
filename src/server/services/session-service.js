@@ -39,11 +39,11 @@ const { buildSessionExportResponse } = require('./export-service');
 const { createMessageRequestPayload, fingerprintMessageRequest } = require('./message-idempotency');
 
 async function listSessions() {
-  return collectSessionSummaries();
+  return withMutationConsistency(collectSessionSummaries);
 }
 
 async function recentChats(limit) {
-  return (await collectSessionSummaries()).slice(0, limit);
+  return (await listSessions()).slice(0, limit);
 }
 
 function readFoundSession(found, expectedId) {
@@ -176,21 +176,28 @@ async function updateBotName(sessionId, body) {
   };
 }
 
-async function getSessionExport(sessionId) {
+// Acquire the coordinator once for the entire lookup, read and continuation check.
+function withSessionRead(sessionId, consume) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
-  const found = await findSessionFile(safeSessionId, true);
-  if (!found) throw appError(404, 'Session not found.');
-  const session = await readFoundSession(found, safeSessionId);
-  return buildSessionExportResponse(session, found.dateDir, found.trashed);
+  return withMutationConsistency(async () => {
+    const found = await findSessionFile(safeSessionId, true);
+    if (!found) throw appError(404, 'Session not found.');
+    return consume(await readFoundSession(found, safeSessionId), found);
+  });
+}
+
+async function getSessionExport(sessionId) {
+  return withSessionRead(sessionId, (session, found) =>
+    buildSessionExportResponse(session, found.dateDir, found.trashed)
+  );
 }
 
 async function readSession(sessionId) {
-  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
-  const found = await findSessionFile(safeSessionId, true);
-  if (!found) throw appError(404, 'Session not found.');
-  const session = await readFoundSession(found, safeSessionId);
-  session.aiName = botNameForSession(session);
-  return { ...session, trashed: found.trashed };
+  return withSessionRead(sessionId, (session, found) => ({
+    ...session,
+    aiName: botNameForSession(session),
+    trashed: found.trashed
+  }));
 }
 
 function normalizeMessageRequest(body, rawIdempotencyKey) {

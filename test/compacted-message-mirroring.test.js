@@ -7,6 +7,7 @@ const path = require('node:path');
 const tempDataDir = path.join(os.tmpdir(), `local-chat-compacted-message-mirroring-${process.pid}-${Date.now()}`);
 process.env.LOCAL_CHAT_DATA_DIR = tempDataDir;
 
+const { readInterruptedSession } = require('../test-support/interrupted-storage');
 const { MUTATION_JOURNAL_FILE } = require('../src/server/config');
 const { ensureBaseFiles } = require('../src/server/storage/file-store');
 const {
@@ -220,8 +221,8 @@ test('an interrupted mirrored write recovers the missing child copy from the mut
   await assert.rejects(() => addMessage(child.id, body), /Injected mirrored message failure/);
   await fs.access(MUTATION_JOURNAL_FILE);
 
-  const interruptedParent = await readSession(parent.id);
-  const interruptedChild = await readSession(child.id);
+  const interruptedParent = await readInterruptedSession(parent.id);
+  const interruptedChild = await readInterruptedSession(child.id);
   const parentMessage = interruptedParent.messages.find(
     (message) => message.clientIdempotencyKey === body.idempotencyKey
   );

@@ -7,6 +7,7 @@ const path = require('node:path');
 const tempDataDir = path.join(os.tmpdir(), `local-chat-recovery-${process.pid}-${Date.now()}`);
 process.env.LOCAL_CHAT_DATA_DIR = tempDataDir;
 
+const { readInterruptedSession } = require('../test-support/interrupted-storage');
 const { DATA_DIR, MUTATION_JOURNAL_FILE, STATE_FILE } = require('../src/server/config');
 const { ensureBaseFiles, findSessionFile, withLock, writeJson } = require('../src/server/storage/file-store');
 const { createFolder, deleteFolderAndUnpinSessions, readFolders } = require('../src/server/storage/folder-store');
@@ -116,7 +117,7 @@ test('folder-delete recovery finishes active and trash reference cleanup', async
     (await readFolders()).some((item) => item.id === folder.id),
     false
   );
-  assert.equal((await readSession(activeSession.id)).pinnedFolderId, folder.id);
+  assert.equal((await readInterruptedSession(activeSession.id)).pinnedFolderId, folder.id);
   assert.equal((await listTrash()).find((item) => item.id === trashedSession.id).pinnedFolderId, folder.id);
 
   setMutationFailureInjectorForTests(null);

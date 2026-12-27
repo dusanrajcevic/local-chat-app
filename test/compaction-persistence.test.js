@@ -711,7 +711,8 @@ test('interrupted v2 compaction recovers exact boundaries, links, metadata, sear
     /Injected v2 child failure/
   );
   setMutationFailureInjectorForTests(null);
-  const orphan = (await json('/api/sessions')).data.find(
+  const { collectSessionSummaries } = require('../test-support/interrupted-storage');
+  const orphan = (await collectSessionSummaries()).find(
     (item) => item.parentSessionId === session.id && item.kind === 'compacted'
   );
   assert.ok(orphan);
@@ -914,3 +915,80 @@ for (const operation of ['edit', 'delete', 'V1 replacement']) {
     await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
   });
 }
+
+for (const checkpoint of ['after-journal-write', 'after-child-write']) {
+  test('replacement replay preserves independent child changes ' + checkpoint, async () => {
+    const { parent, child } = await createPair('Replay guard');
+    const requestId = 'handoff:req:replay-' + checkpoint;
+    const next = await plan(child.id, { requestId, rebuildFromParent: true });
+    await interrupt('upsert-compaction:' + checkpoint, () =>
+      upsertCompactedSession(parent.id, {
+        planId: next.data.planId,
+        requestId,
+        memory: memoryFor('Replacement')
+      })
+    );
+    const before = await readActiveSession(child.id);
+    await rewriteSessionFile(child.id, (record) => {
+      record.messages.at(-1).text = 'independent edit';
+    });
+    try {
+      await assert.rejects(coordinator.recoverPendingMutation(), { status: 409, code: 'recovery_conflict' });
+      assert.equal((await readActiveSession(child.id)).session.messages.at(-1).text, 'independent edit');
+      await fs.access(path.join(tempDataDir, '.mutation-journal.json'));
+      await assert.rejects(service.getSessionExport(child.id), { code: 'recovery_conflict' });
+    } finally {
+      await writeJson(before.found.filePath, before.session);
+      await coordinator.recoverPendingMutation();
+    }
+    assert.equal((await service.readSession(child.id)).compaction.requestId, requestId);
+  });
+}
+
+test('ordinary reads and continuation exports recover interrupted paired edits first', { timeout: 15000 }, async () => {
+  const { parent, child, messages } = await createPair('Consistent reads');
+  const tail = messages.at(-1);
+  await interrupt('update-session-message:after-parent-write', () =>
+    service.updateMessage(child.id, tail.id, { text: 'new suffix' })
+  );
+  assert.equal((await service.readSession(child.id)).messages.at(-1).text, 'new suffix');
+  await interrupt('update-session-message:after-parent-write', () =>
+    service.updateMessage(parent.id, messages[0].id, { text: 'changed prefix' })
+  );
+  await assert.rejects(service.getSessionExport(child.id), { code: 'compaction_invalidated' });
+  assert.ok((await service.getSessionExport(parent.id)).text.includes('changed prefix'));
+});
+
+test('a fresh plan cannot reuse a superseded request identity', async () => {
+  const { child, parent, requestId } = await createPair('Superseded request');
+  const secondId = 'handoff:req:second-for-supersession';
+  const second = await plan(parent.id, { requestId: secondId, rebuildFromParent: true });
+  const memory = memoryFor('Current memory');
+  assert.equal((await commit(second.data, secondId, memory, { sessionId: child.id })).res.status, 200);
+  clearCompactionPlansForTests();
+  const fresh = await plan(child.id, { requestId, rebuildFromParent: true });
+  assert.equal(fresh.data.status, 'ready');
+  const stale = await commit(fresh.data, requestId, memoryFor('Changed memory'), { sessionId: parent.id });
+  assert.equal(stale.res.status, 409);
+  assert.equal(stale.data.code, 'request_superseded');
+  assert.equal((await commit(second.data, secondId, memory, { sessionId: child.id })).res.status, 200);
+  assert.deepEqual((await service.readSession(child.id)).compaction.memory, memory);
+});
+
+test('restore replay keeps independently changed trash until resolved', async () => {
+  const { child } = await createPair('Restore replay guard');
+  await service.moveSessionToTrash(child.id);
+  await interrupt('restore-session:after-active-write', () => service.restoreSessionFromTrash(child.id));
+  const trashFile = path.join(tempDataDir, 'trash', child.id + '.json');
+  const trash = await readSessionRecord(trashFile, { trashed: true });
+  const edited = structuredClone(trash);
+  edited.messages[0].text = 'unique change after interruption';
+  await writeJson(trashFile, edited);
+  try {
+    await assert.rejects(coordinator.recoverPendingMutation(), { code: 'recovery_conflict' });
+    assert.deepEqual(await readSessionRecord(trashFile, { trashed: true }), edited);
+  } finally {
+    await writeJson(trashFile, trash);
+    await coordinator.recoverPendingMutation();
+  }
+});

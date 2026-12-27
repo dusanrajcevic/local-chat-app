@@ -7,6 +7,7 @@ const path = require('node:path');
 const tempDataDir = path.join(os.tmpdir(), `local-chat-compacted-lifecycle-${process.pid}-${Date.now()}`);
 process.env.LOCAL_CHAT_DATA_DIR = tempDataDir;
 
+const { readInterruptedSession } = require('../test-support/interrupted-storage');
 const { MUTATION_JOURNAL_FILE } = require('../src/server/config');
 const { ensureBaseFiles } = require('../src/server/storage/file-store');
 const { createFolder } = require('../src/server/storage/folder-store');
@@ -162,8 +163,8 @@ test('an interrupted pair trash operation recovers the compacted child move', as
 
   await assert.rejects(() => moveSessionToTrash(parent.id), /Injected pair trash failure/);
   await fs.access(MUTATION_JOURNAL_FILE);
-  assert.equal((await readSession(parent.id)).trashed, true);
-  assert.equal((await readSession(child.id)).trashed, false);
+  assert.equal((await readInterruptedSession(parent.id)).trashed, true);
+  assert.equal((await readInterruptedSession(child.id)).trashed, false);
 
   setMutationFailureInjectorForTests(null);
   await recoverPendingMutation();
@@ -184,8 +185,8 @@ test('an interrupted parent rename recovers the derived compacted title', async 
     /Injected metadata sync failure/
   );
   await fs.access(MUTATION_JOURNAL_FILE);
-  assert.equal((await readSession(parent.id)).title, 'Recovered parent title');
-  assert.equal((await readSession(child.id)).title, 'Recover metadata sync (compacted)');
+  assert.equal((await readInterruptedSession(parent.id)).title, 'Recovered parent title');
+  assert.equal((await readInterruptedSession(child.id)).title, 'Recover metadata sync (compacted)');
 
   setMutationFailureInjectorForTests(null);
   await recoverPendingMutation();
