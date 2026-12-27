@@ -12,7 +12,7 @@
 - `middleware/security-headers.js`: Content Security Policy, Permissions Policy, frame/referrer, and MIME-sniffing headers;
 - `http/collection-response.js`: offset pagination metadata, `Link` headers, and ETag/conditional-response helpers;
 - `routes/`: route-level HTTP wiring for health, extension pairing, active-session, folders, sessions/messages/search, and trash;
-- `services/`: session orchestration, extension pairing/authentication, search, export formatting, and summary formatting;
+- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, and pure rolling-compaction planning;
 - `storage/`: symlink-resistant JSON reads/writes, atomic writes, file locks, mutation recovery, folder/state/session queries, storage-change events, and the derived session index;
 - `validation.js`, `ids.js`, and `errors.js`: shared validation, ID/date helpers, and error handling.
 

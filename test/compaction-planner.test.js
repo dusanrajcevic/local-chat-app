@@ -1,0 +1,456 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  DEFAULT_PLANNER_CONFIG,
+  estimateMessageTokens,
+  estimateTokens,
+  planCompaction,
+  serializeCompactionPrompt
+} = require('../src/server/services/compaction-planner');
+
+function message(number, sender, text) {
+  return {
+    id: `msg_${String(number).padStart(4, '0')}_deadbeef`,
+    sender,
+    text,
+    createdAt: new Date(1_700_000_000_000 + number * 1000).toISOString()
+  };
+}
+
+function pairedMessages(startPair, endPair, textFor) {
+  const messages = [];
+  for (let pair = startPair; pair <= endPair; pair += 1) {
+    messages.push(message((pair - 1) * 2 + 1, 'me', textFor('me', pair)));
+    messages.push(message((pair - 1) * 2 + 2, 'bot', textFor('bot', pair)));
+  }
+  return messages;
+}
+
+function uniformText() {
+  return 'Synthetic fixture message with enough text to exercise deterministic token estimates.';
+}
+
+function strictConfig(overrides = {}) {
+  return {
+    inputTokenLimit: 500_000,
+    retainTokens: 10_000,
+    minimumRetainedExchanges: 3,
+    summaryTargetTokens: 3_000,
+    summaryTargetMinTokens: 2_000,
+    summaryTargetMaxTokens: 4_000,
+    ...overrides
+  };
+}
+
+function planLoop(messages, { config, summaryFactory = () => 'Short cumulative summary.' }) {
+  const batches = [];
+  const coveredIds = [];
+  let boundary = null;
+  let lastResult = null;
+
+  for (let iteration = 0; iteration < 100; iteration += 1) {
+    const result = planCompaction(messages, { boundary, config });
+    lastResult = result;
+    if (result.status === 'noop') break;
+    assert.equal(result.status, 'ready');
+    assert.ok(result.batch);
+    assert.ok(result.batch.messages.length > 0);
+    assert.equal(result.estimates.totalRequestTokens <= config.inputTokenLimit, true);
+    assert.equal(result.lastCoveredMessageId, result.batch.messages.at(-1).id);
+    batches.push(result.batch);
+    coveredIds.push(...result.batch.messages.map((item) => item.id));
+    boundary = {
+      throughMessageId: result.lastCoveredMessageId,
+      text: summaryFactory(batches.length, result)
+    };
+  }
+
+  assert.ok(lastResult);
+  return { batches, coveredIds, lastResult };
+}
+
+test('rolling fixture covers 1-180, then 181-280 with previous summary and repeats as a no-op', () => {
+  const messages = pairedMessages(1, 100, uniformText);
+  const retainTokens = messages.slice(-20).reduce((total, item) => total + estimateMessageTokens(item), 0);
+  const config = strictConfig({ retainTokens });
+
+  assert.equal(
+    retainTokens < messages.slice(-22).reduce((total, item) => total + estimateMessageTokens(item), 0),
+    true
+  );
+
+  const first = planCompaction(messages, { config });
+  assert.equal(first.status, 'ready');
+  assert.equal(first.reason, null);
+  assert.equal(first.previousSummary.throughMessageId, null);
+  assert.equal(first.previousSummary.text, '');
+  assert.equal(first.coveredRange.startNumber, 1);
+  assert.equal(first.coveredRange.endNumber, 180);
+  assert.equal(first.coveredRange.count, 180);
+  assert.equal(first.lastCoveredMessageId, messages[179].id);
+  assert.deepEqual(
+    first.batch.messages.map((item) => item.id),
+    messages.slice(0, 180).map((item) => item.id)
+  );
+  assert.deepEqual(
+    first.batch.messages.map((item) => item.sender),
+    messages.slice(0, 180).map((item) => item.sender)
+  );
+  assert.deepEqual(
+    first.batch.messages.map((item) => item.text),
+    messages.slice(0, 180).map((item) => item.text)
+  );
+  assert.equal(first.retainedRange.startNumber, 181);
+  assert.equal(first.retainedRange.endNumber, 200);
+  assert.equal(first.retainedRange.count, 20);
+  assert.deepEqual(
+    first.retainedRange.messages.map((item) => item.id),
+    messages.slice(180).map((item) => item.id)
+  );
+  assert.equal(first.estimates.batchMessages, 180);
+  assert.equal(first.estimates.retainedMessages, 20);
+
+  const appended = [...messages, ...pairedMessages(101, 150, uniformText)];
+  const second = planCompaction(appended, {
+    config,
+    boundary: {
+      throughMessageId: first.lastCoveredMessageId,
+      text: 'Cumulative summary of messages 1 through 180.'
+    }
+  });
+
+  assert.equal(second.status, 'ready');
+  assert.equal(second.previousSummary.throughMessageId, first.lastCoveredMessageId);
+  assert.equal(second.previousSummary.text, 'Cumulative summary of messages 1 through 180.');
+  assert.equal(second.coveredRange.startNumber, 181);
+  assert.equal(second.coveredRange.endNumber, 280);
+  assert.equal(second.coveredRange.count, 100);
+  assert.equal(second.lastCoveredMessageId, appended[279].id);
+  assert.deepEqual(
+    second.batch.messages.map((item) => item.id),
+    appended.slice(180, 280).map((item) => item.id)
+  );
+  assert.equal(second.retainedRange.startNumber, 281);
+  assert.equal(second.retainedRange.endNumber, 300);
+  assert.equal(second.retainedRange.count, 20);
+  assert.equal(second.estimates.previousSummaryTokens > 0, true);
+
+  const repeated = planCompaction(appended, {
+    config,
+    boundary: {
+      throughMessageId: second.lastCoveredMessageId,
+      text: 'Cumulative summary of messages 1 through 280.'
+    }
+  });
+
+  assert.equal(repeated.status, 'noop');
+  assert.equal(repeated.reason, 'no_eligible_messages');
+  assert.equal(repeated.batch, null);
+  assert.equal(repeated.coveredRange, null);
+  assert.equal(repeated.lastCoveredMessageId, null);
+  assert.equal(repeated.retainedRange.startNumber, 281);
+  assert.equal(repeated.retainedRange.endNumber, 300);
+  assert.equal(repeated.retainedRange.count, 20);
+  assert.equal(repeated.estimates.retainedMessages, 20);
+});
+
+test('retention works backwards on complete exchanges and protects the newest exchange', () => {
+  const messages = [
+    message(1, 'me', 'u'.repeat(20)),
+    message(2, 'bot', 'a'.repeat(20)),
+    message(3, 'me', 'u'.repeat(20)),
+    message(4, 'bot', 'a'.repeat(20)),
+    message(5, 'me', 'u'.repeat(20)),
+    message(6, 'bot', 'a'.repeat(20)),
+    message(7, 'me', 'u'.repeat(20)),
+    message(8, 'bot', 'a'.repeat(20))
+  ];
+  const exchangeCost = estimateMessageTokens(messages[6]) + estimateMessageTokens(messages[7]);
+
+  const threeRetained = planCompaction(messages, {
+    config: strictConfig({ retainTokens: exchangeCost * 3 })
+  });
+  assert.equal(threeRetained.retainedRange.startNumber, 3);
+  assert.equal(threeRetained.retainedRange.endNumber, 8);
+  assert.equal(threeRetained.retainedRange.count, 6);
+  assert.equal(threeRetained.coveredRange.endNumber, 2);
+
+  const onlyNewest = planCompaction(
+    [...messages.slice(0, 6), message(7, 'me', 'oversized '.repeat(500)), message(8, 'bot', 'reply')],
+    {
+      config: strictConfig({ retainTokens: 1 })
+    }
+  );
+  assert.equal(onlyNewest.retainedRange.startNumber, 7);
+  assert.equal(onlyNewest.retainedRange.endNumber, 8);
+  assert.equal(onlyNewest.retainedRange.count, 2);
+  assert.equal(onlyNewest.retainedRange.messages[0].id, messages[6].id);
+});
+
+test('unmatched messages stay preserved and batches never split an exchange', () => {
+  const messages = [
+    message(1, 'bot', 'Leading unmatched reply'),
+    message(2, 'me', 'Question one'),
+    message(3, 'bot', 'Answer one part one'),
+    message(4, 'bot', 'Answer one part two'),
+    message(5, 'me', 'Unanswered follow-up'),
+    message(6, 'me', 'Question three'),
+    message(7, 'bot', 'Answer three'),
+    message(8, 'me', 'Newest question'),
+    message(9, 'bot', 'Newest answer')
+  ];
+  const config = strictConfig({
+    inputTokenLimit: 190,
+    retainTokens: 0,
+    summaryTargetMinTokens: 10,
+    summaryTargetMaxTokens: 20,
+    summaryTargetTokens: 15
+  });
+
+  const { batches, coveredIds, lastResult } = planLoop(messages, { config });
+  assert.equal(batches.length > 1, true);
+  assert.equal(lastResult.reason, 'no_eligible_messages');
+  assert.deepEqual(
+    coveredIds,
+    messages.slice(0, 7).map((item) => item.id)
+  );
+  assert.deepEqual(
+    lastResult.retainedRange.messages.map((item) => item.id),
+    [messages[7].id, messages[8].id]
+  );
+
+  for (const batch of batches) {
+    const last = batch.messages.at(-1);
+    const lastNumber = Number(last.id.slice(4, 8));
+    if (lastNumber === 2) assert.fail('Batch split question one from its replies.');
+    if (lastNumber === 3) assert.fail('Batch split question one from its second reply.');
+    if (lastNumber === 6) assert.fail('Batch split question three from its reply.');
+  }
+});
+
+test('coverage stays disjoint and gap-free across edge-case fixtures', () => {
+  const baseConfig = strictConfig({
+    inputTokenLimit: 420,
+    retainTokens: 60,
+    summaryTargetMinTokens: 10,
+    summaryTargetMaxTokens: 30,
+    summaryTargetTokens: 20
+  });
+
+  const fixtures = {
+    empty: [],
+    tiny: [message(1, 'me', 'Only message')],
+    uneven: [
+      message(1, 'bot', 'Unmatched start'),
+      message(2, 'me', 'One'),
+      message(3, 'bot', 'Reply A'),
+      message(4, 'bot', 'Reply B'),
+      message(5, 'me', 'Two without reply'),
+      message(6, 'me', 'Three'),
+      message(7, 'bot', 'Reply C'),
+      message(8, 'me', 'Four'),
+      message(9, 'bot', 'Reply D')
+    ],
+    unicode: pairedMessages(1, 12, (role, pair) => `${role} ${pair}: café 日本語 😀 e\u0301 ${'λ'.repeat(pair)}`),
+    'code-heavy': pairedMessages(1, 12, (role, pair) =>
+      role === 'me'
+        ? `Refactor function ${pair}:\n\`\`\`js\nfunction f${pair}(x) { return x.map((v) => v + ${pair}); }\n\`\`\``
+        : `Patch ${pair}:\n\`\`\`diff\n- old${pair}()\n+ new${pair}()\n\`\`\`\nKeep ${pair} intact.`
+    ),
+    'multi-batch': pairedMessages(1, 30, uniformText)
+  };
+
+  for (const [name, messages] of Object.entries(fixtures)) {
+    const config = name === 'multi-batch' ? { ...baseConfig, retainTokens: 30 } : baseConfig;
+    const { batches, coveredIds, lastResult } = planLoop(messages, { config });
+    const retainedIds = lastResult.retainedRange.messages.map((item) => item.id);
+
+    if (name === 'empty' || name === 'tiny') {
+      assert.equal(batches.length, 0, name);
+      assert.equal(lastResult.reason, 'no_eligible_messages', name);
+      assert.deepEqual(coveredIds, [], name);
+      assert.deepEqual(
+        [...coveredIds, ...retainedIds],
+        messages.map((item) => item.id),
+        name
+      );
+      continue;
+    }
+
+    assert.equal(lastResult.reason, 'no_eligible_messages', name);
+    if (name === 'multi-batch') assert.equal(batches.length > 1, true);
+    assert.equal(new Set(coveredIds).size, coveredIds.length, `${name} has duplicate coverage`);
+    assert.deepEqual(
+      [...coveredIds, ...retainedIds],
+      messages.map((item) => item.id),
+      `${name} has a coverage gap or reorder`
+    );
+    assert.deepEqual(
+      coveredIds,
+      messages.slice(0, coveredIds.length).map((item) => item.id),
+      `${name} coverage is not a prefix`
+    );
+  }
+});
+
+test('identical text with distinct IDs is preserved exactly once by ID', () => {
+  const messages = [];
+  for (let index = 0; index < 12; index += 1) {
+    messages.push(message(index + 1, index % 2 === 0 ? 'me' : 'bot', 'Exact repeated text'));
+  }
+  const config = strictConfig({
+    inputTokenLimit: 300,
+    retainTokens: 0,
+    summaryTargetMinTokens: 10,
+    summaryTargetMaxTokens: 20,
+    summaryTargetTokens: 15
+  });
+
+  const { coveredIds, lastResult } = planLoop(messages, { config });
+  assert.equal(coveredIds.length, 10);
+  assert.equal(new Set(coveredIds).size, 10);
+  assert.deepEqual(
+    coveredIds,
+    messages.slice(0, 10).map((item) => item.id)
+  );
+  assert.deepEqual(
+    lastResult.retainedRange.messages.map((item) => item.id),
+    messages.slice(10).map((item) => item.id)
+  );
+  assert.equal(new Set(lastResult.retainedRange.messages.map((item) => item.text)).size, 1);
+});
+
+test('oversized required exchange returns actionable no-op warning without advancing coverage', () => {
+  const messages = [
+    message(1, 'me', 'Huge request '.repeat(400)),
+    message(2, 'bot', 'Huge reply '.repeat(400)),
+    message(3, 'me', 'Newest request'),
+    message(4, 'bot', 'Newest reply')
+  ];
+  const config = strictConfig({
+    inputTokenLimit: 120,
+    retainTokens: 10,
+    summaryTargetMinTokens: 5,
+    summaryTargetMaxTokens: 10,
+    summaryTargetTokens: 10
+  });
+
+  const result = planCompaction(messages, { config });
+  assert.equal(result.status, 'noop');
+  assert.equal(result.reason, 'required_exchange_too_large');
+  assert.equal(result.batch, null);
+  assert.equal(result.coveredRange, null);
+  assert.equal(result.lastCoveredMessageId, null);
+  assert.equal(result.warning.code, 'required_exchange_too_large');
+  assert.match(result.warning.message, /input budget/i);
+  assert.deepEqual(result.warning.exchangeMessageIds, [messages[0].id, messages[1].id]);
+  assert.equal(result.warning.requiredPromptTokens > config.inputTokenLimit, true);
+  assert.equal(result.warning.inputTokenLimit, config.inputTokenLimit);
+  assert.deepEqual(
+    result.retainedRange.messages.map((item) => item.id),
+    [messages[2].id, messages[3].id]
+  );
+});
+
+test('summary target is capped by available input space before failing a required exchange', () => {
+  const messages = [
+    message(1, 'me', 'Summarize this earlier request.'),
+    message(2, 'bot', 'Here is the earlier reply that needs to fit.'),
+    message(3, 'me', 'Newest question'),
+    message(4, 'bot', 'Newest answer')
+  ];
+  const probePrompt = serializeCompactionPrompt({
+    instructions: DEFAULT_PLANNER_CONFIG.instructions,
+    previousSummary: '',
+    messages: messages.slice(0, 2),
+    summaryTargetTokens: 0
+  });
+  const inputTokenLimit = estimateTokens(probePrompt) + 25;
+  const config = strictConfig({
+    inputTokenLimit,
+    retainTokens: 0,
+    summaryTargetMinTokens: 10,
+    summaryTargetMaxTokens: 200,
+    summaryTargetTokens: 200
+  });
+
+  const result = planCompaction(messages, { config });
+  assert.equal(result.status, 'ready');
+  assert.equal(result.estimates.requestedSummaryTargetTokens, 200);
+  assert.equal(result.estimates.outputTargetTokens < 200, true);
+  assert.equal(result.estimates.outputTargetTokens <= 25, true);
+  assert.equal(result.estimates.summaryTargetCapped, true);
+  assert.equal(result.estimates.totalRequestTokens <= inputTokenLimit, true);
+});
+
+test('missing or mismatched boundaries fail closed and malformed inputs are rejected', () => {
+  const messages = [message(1, 'me', 'First'), message(2, 'bot', 'Second'), message(3, 'me', 'Third')];
+
+  const missing = planCompaction(messages, {
+    boundary: { throughMessageId: 'msg_missing', text: 'Old summary' }
+  });
+  assert.equal(missing.status, 'noop');
+  assert.equal(missing.reason, 'invalid_boundary');
+  assert.equal(missing.lastCoveredMessageId, null);
+  assert.equal(missing.batch, null);
+
+  const mismatchedCount = planCompaction(messages, {
+    boundary: { throughMessageId: messages[0].id, sourceMessageCount: 2, text: 'Old summary' }
+  });
+  assert.equal(mismatchedCount.status, 'noop');
+  assert.equal(mismatchedCount.reason, 'invalid_boundary');
+
+  assert.throws(() => planCompaction('not-an-array'), /messages must be an array/i);
+  assert.throws(
+    () => planCompaction([{ ...messages[0] }, { ...messages[1], id: messages[0].id }]),
+    /unique message IDs/i
+  );
+  assert.throws(() => planCompaction([{ ...messages[0], sender: 'system' }]), /sender must be "me" or "bot"/i);
+});
+
+test('planner is pure, counts serialized prompt framing, and keeps message objects intact', () => {
+  const messages = [
+    Object.freeze(message(1, 'me', 'First frozen prompt')),
+    Object.freeze(message(2, 'bot', 'Second frozen reply')),
+    Object.freeze(message(3, 'me', 'Middle frozen prompt')),
+    Object.freeze(message(4, 'bot', 'Middle frozen reply')),
+    Object.freeze(message(5, 'me', 'Newest frozen prompt')),
+    Object.freeze(message(6, 'bot', 'Newest frozen reply'))
+  ];
+  Object.freeze(messages);
+  const config = Object.freeze(strictConfig({ retainTokens: 0 }));
+
+  const result = planCompaction(messages, { config });
+  assert.equal(result.status, 'ready');
+  assert.deepEqual(result.batch.messages, messages.slice(0, 4));
+  assert.equal(result.batch.messages[0], messages[0]);
+  assert.equal(result.batch.messages[3], messages[3]);
+  assert.equal(result.estimates.instructionsTokens > 0, true);
+  assert.equal(result.estimates.promptTokens > result.estimates.batchMessageTokens, true);
+  assert.equal(
+    result.estimates.promptTokens,
+    estimateTokens(
+      serializeCompactionPrompt({
+        instructions: config.instructions || DEFAULT_PLANNER_CONFIG.instructions,
+        previousSummary: '',
+        messages: messages.slice(0, 4),
+        summaryTargetTokens: result.estimates.outputTargetTokens
+      })
+    )
+  );
+  assert.equal(estimateTokens('abcd'), estimateTokens('abcd'));
+  assert.equal(estimateTokens(''), 0);
+  assert.equal(estimateMessageTokens(messages[0]) > estimateTokens(messages[0].text), true);
+
+  const withBoundary = planCompaction(messages, {
+    config,
+    boundary: { throughMessageId: messages[1].id, text: 'Prior summary text.' }
+  });
+  assert.equal(withBoundary.status, 'ready');
+  assert.equal(withBoundary.coveredRange.startNumber, 3);
+  assert.equal(withBoundary.coveredRange.endNumber, 4);
+  assert.equal(withBoundary.retainedRange.startNumber, 5);
+  assert.equal(withBoundary.retainedRange.endNumber, 6);
+  assert.match(withBoundary.previousSummary.text, /Prior summary text/);
+});

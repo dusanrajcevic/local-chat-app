@@ -10,7 +10,7 @@ Give an agent this prompt to execute one step.
 
 ## Ordered checklist
 
-- [ ] [01 — Plan bounded rolling compaction](01-planner.md)
+- [x] [01 — Plan bounded rolling compaction](01-planner.md)
 - [ ] [02 — Define structured memory and snapshot contracts](02-contract.md)
 - [ ] [03 — Commit exact boundaries and preserve recent turns](03-persistence.md)
 - [ ] [04 — Run incremental compaction through the extension](04-workflow.md)
