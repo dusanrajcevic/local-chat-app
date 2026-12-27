@@ -725,3 +725,34 @@ test('Compact workflow status can be cleared only after the workflow is terminal
     cancellable: false
   });
 });
+
+test('Compact workflow explicitly requires protocol version 1 responses and rejects V2 replies', async () => {
+  const requestId = 'compact:req:workflow-v2-reject';
+  const v2Reply = [
+    protocol.RESPONSE_START_V2,
+    JSON.stringify({
+      protocol: protocol.COMPACTION_PROTOCOL,
+      version: protocol.COMPACTION_PROTOCOL_VERSION_V2,
+      requestId,
+      memory: {
+        objective: 'Should not be accepted by the V1 workflow.',
+        constraints: [],
+        decisions: [],
+        facts: [],
+        completed: [],
+        openIssues: [],
+        nextActions: [],
+        corrections: []
+      }
+    }),
+    protocol.RESPONSE_END_V2
+  ].join('\n');
+  const harness = createHarness({ requestId, responseText: v2Reply });
+
+  await assert.rejects(() => harness.workflow.startCompaction(), /unsupported protocol version/i);
+  assert.deepEqual(
+    harness.runtimeMessages.map((message) => message.type),
+    ['LOAD_LOCAL_CHAT_EXPORT']
+  );
+  assert.equal(harness.workflow.getState().phase, 'error');
+});

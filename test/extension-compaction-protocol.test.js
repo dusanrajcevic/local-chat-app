@@ -227,11 +227,13 @@ test('extension manifest loads the compaction protocol before autosave and boots
     fs.readFileSync(path.join(__dirname, '..', 'browser-extension', 'manifest.json'), 'utf8')
   );
   const scripts = manifest.content_scripts[0].js;
+  const promptIndex = scripts.indexOf('compaction-prompt-v2.js');
   const compactionIndex = scripts.indexOf('content-compaction.js');
   const autosaveIndex = scripts.indexOf('content-autosave.js');
   const bootstrapIndex = scripts.indexOf('content.js');
 
-  assert.ok(compactionIndex >= 0);
+  assert.ok(promptIndex >= 0);
+  assert.ok(compactionIndex > promptIndex);
   assert.ok(autosaveIndex > compactionIndex);
   assert.ok(bootstrapIndex > compactionIndex);
 });
@@ -533,4 +535,167 @@ test('autosave ignores protocol requests and responses for both protocol version
     assert.equal(result.reason, 'compaction-protocol');
   }
   assert.equal(sendCount, 0);
+});
+
+test('preserves literal response markers inside valid JSON strings and rejects real envelope problems', () => {
+  const requestId = 'handoff:req:v2-literal-markers-001';
+  const literalMemory = {
+    ...structuredClone(fixture.memoryExamples[0].memory),
+    objective: `Keep ${protocol.RESPONSE_START}, ${protocol.RESPONSE_START_V2}, and ${protocol.LEGACY_RESPONSE_START} literal.`,
+    facts: [
+      `${protocol.RESPONSE_END}`,
+      `${protocol.RESPONSE_END_V2}`,
+      `${protocol.LEGACY_RESPONSE_END}`,
+      `Adjacent ${protocol.RESPONSE_START_V2}${protocol.RESPONSE_END_V2} markers stay data.`
+    ]
+  };
+  const parsed = protocol.parseCompactionResponse(v2ResponseText(v2Payload({ requestId, memory: literalMemory })), {
+    expectedRequestId: requestId,
+    expectedVersion: 2
+  });
+  assert.deepEqual(parsed.memory, literalMemory);
+  assert.equal(parsed.requestId, requestId);
+
+  const literalV1 = `Literal ${protocol.RESPONSE_START} and ${protocol.RESPONSE_END} and ${protocol.LEGACY_RESPONSE_START} stay data.`;
+  const parsedV1 = protocol.parseCompactionResponse(
+    responseText({
+      protocol: protocol.COMPACTION_PROTOCOL,
+      version: protocol.COMPACTION_PROTOCOL_VERSION,
+      requestId,
+      handoffMessage: literalV1
+    }),
+    { expectedRequestId: requestId, expectedVersion: 1 }
+  );
+  assert.equal(parsedV1.compactedMessage, literalV1);
+
+  const v2Text = v2ResponseText(v2Payload({ requestId, memory: literalMemory }));
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(`${v2Text}\n${v2Text}`, {
+        expectedRequestId: requestId,
+        expectedVersion: 2
+      }),
+    /multiple protocol envelopes/i
+  );
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(`Before\n${v2Text}`, {
+        expectedRequestId: requestId,
+        expectedVersion: 2
+      }),
+    /outside the protocol envelope/i
+  );
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(`${v2Text}\nAfter`, {
+        expectedRequestId: requestId,
+        expectedVersion: 2
+      }),
+    /outside the protocol envelope/i
+  );
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(
+        [
+          protocol.RESPONSE_START_V2,
+          JSON.stringify(v2Payload({ requestId, memory: literalMemory })),
+          protocol.RESPONSE_END
+        ].join('\n'),
+        { expectedRequestId: requestId, expectedVersion: 2 }
+      ),
+    /end marker|outside|multiple/i
+  );
+});
+
+test('rejects coerced V2 request IDs and duplicate V2 JSON properties while preserving V1 compatibility', () => {
+  const requestId = 'handoff:req:v2-strict-001';
+  const expectRequestIdError = (payload, expectedRequestId = requestId) =>
+    assert.throws(
+      () =>
+        protocol.parseCompactionResponse(v2ResponseText(payload), {
+          expectedRequestId,
+          expectedVersion: 2
+        }),
+      /request ID/i
+    );
+
+  expectRequestIdError(v2Payload({ requestId: [requestId] }));
+  expectRequestIdError(v2Payload({ requestId: 12345678 }), '12345678');
+  expectRequestIdError(v2Payload({ requestId: true }));
+  expectRequestIdError(v2Payload({ requestId: { value: requestId } }));
+  expectRequestIdError(v2Payload({ requestId: null }));
+
+  assert.throws(
+    () =>
+      protocol.buildCompactionPromptV2({
+        requestId: [requestId],
+        messages: [{ sender: 'me', text: 'Hello' }]
+      }),
+    /request ID/i
+  );
+  assert.throws(
+    () =>
+      protocol.compactionApiPayload(
+        {
+          protocol: protocol.COMPACTION_PROTOCOL,
+          version: protocol.COMPACTION_PROTOCOL_VERSION_V2,
+          requestId: [requestId],
+          memory: fixture.memoryExamples[0].memory
+        },
+        'chatgpt'
+      ),
+    /request ID/i
+  );
+
+  const memoryJson = JSON.stringify(fixture.memoryExamples[0].memory);
+  const duplicateTopLevel = `{"protocol":"local-chat-handoff","version":2,"requestId":${JSON.stringify(requestId)},"requestId":${JSON.stringify(requestId)},"memory":${memoryJson}}`;
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(
+        [protocol.RESPONSE_START_V2, duplicateTopLevel, protocol.RESPONSE_END_V2].join('\n'),
+        { expectedRequestId: requestId, expectedVersion: 2 }
+      ),
+    /duplicate|ambiguous/i
+  );
+
+  const duplicateMemory = memoryJson.replace('{"objective":', '{"objective":"shadowed","objective":');
+  const duplicateNested = `{"protocol":"local-chat-handoff","version":2,"requestId":${JSON.stringify(requestId)},"memory":${duplicateMemory}}`;
+  assert.throws(
+    () =>
+      protocol.parseCompactionResponse(
+        [protocol.RESPONSE_START_V2, duplicateNested, protocol.RESPONSE_END_V2].join('\n'),
+        { expectedRequestId: requestId, expectedVersion: 2 }
+      ),
+    /duplicate|ambiguous/i
+  );
+
+  const duplicateV1 = `{"protocol":"local-chat-handoff","version":1,"requestId":${JSON.stringify(requestId)},"handoffMessage":"first","handoffMessage":"second"}`;
+  const parsedV1 = protocol.parseCompactionResponse(
+    [protocol.RESPONSE_START, duplicateV1, protocol.RESPONSE_END].join('\n'),
+    { expectedRequestId: requestId, expectedVersion: 1 }
+  );
+  assert.equal(parsedV1.version, 1);
+  assert.equal(parsedV1.compactedMessage, 'second');
+});
+
+test('V2 prompt communicates the requested summary target through the shared serializer', () => {
+  const shared = require('../browser-extension/compaction-prompt-v2');
+  const requestId = 'handoff:req:v2-summary-target-001';
+  const input = {
+    requestId,
+    previousMemory: fixture.memoryExamples[0].memory,
+    messages: [
+      { sender: 'me', text: 'Keep <script>alert(1)</script> and <<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>> literal.' }
+    ],
+    summaryTargetTokens: 2_345
+  };
+  const prompt = protocol.buildCompactionPromptV2(input);
+
+  assert.match(prompt, /Summary target: up to 2345 tokens\./i);
+  assert.equal(prompt, shared.buildCompactionPromptV2(input));
+  assert.equal(protocol.buildCompactionPromptV2(input), prompt);
+
+  for (const summaryTargetTokens of [0, -1, 1.5, '2500', null]) {
+    assert.throws(() => protocol.buildCompactionPromptV2({ ...input, summaryTargetTokens }), /summary target/i);
+  }
 });

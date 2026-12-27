@@ -3,11 +3,14 @@ const assert = require('node:assert/strict');
 
 const {
   DEFAULT_PLANNER_CONFIG,
+  buildCompactionPromptV2,
   estimateMessageTokens,
   estimateTokens,
   planCompaction,
   serializeCompactionPrompt
 } = require('../src/server/services/compaction-planner');
+const protocol = require('../browser-extension/content-compaction');
+const fixture = require('./fixtures/compaction-v2.json');
 
 function message(number, sender, text) {
   return {
@@ -607,4 +610,24 @@ test('retention prefers three complete exchanges when they fit without a dead mi
   assert.equal(result.retainedRange.startNumber, 3);
   assert.equal(result.retainedRange.endNumber, 8);
   assert.equal(result.retainedRange.count, 6);
+});
+
+test('planner uses the shared V2 prompt serializer so token accounting matches the extension prompt', () => {
+  const input = {
+    requestId: 'handoff:req:planner-v2-shared-001',
+    previousMemory: fixture.memoryExamples[1].memory,
+    messages: [
+      {
+        sender: 'me',
+        text: 'Keep <script>alert(1)</script> and <<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>> literal.'
+      },
+      { sender: 'bot', text: 'Confirmed with ```bash\nnpm run verify\n```.' }
+    ],
+    summaryTargetTokens: 3_000
+  };
+  const prompt = buildCompactionPromptV2(input);
+
+  assert.equal(prompt, protocol.buildCompactionPromptV2(input));
+  assert.match(prompt, /Summary target: up to 3000 tokens\./);
+  assert.equal(estimateTokens(prompt), Math.max(1, Math.ceil(Buffer.byteLength(prompt, 'utf8') / 4)));
 });

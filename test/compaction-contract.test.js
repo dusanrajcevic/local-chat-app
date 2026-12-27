@@ -447,3 +447,37 @@ test('record validation fails closed on tampered or inconsistent v2 compaction d
   delete missingMemory.compaction.memory;
   assert.throws(() => validateSessionRecord(missingMemory, CHILD_ID), /memory must be an object/i);
 });
+
+test('bindCompactionRequestToPlan defensively copies and deeply freezes the validated snapshot', () => {
+  const input = structuredClone(fixture.snapshotExample.expectedSnapshot);
+  const binding = bindCompactionRequestToPlan({
+    planId: 'plan:1700000000000:deadbeef',
+    requestId: 'handoff:req:binding-copy-001',
+    snapshot: input
+  });
+
+  assert.notEqual(binding.snapshot, input);
+  assert.notEqual(binding.snapshot.plannedCutoff, input.plannedCutoff);
+  assert.equal(Object.isFrozen(binding), true);
+  assert.equal(Object.isFrozen(binding.snapshot), true);
+  assert.equal(Object.isFrozen(binding.snapshot.plannedCutoff), true);
+
+  input.parentSessionId = 'chat_1700000000001_22222222';
+  input.baseChildRevision = 'child:mutated';
+  input.coveredMessageCount = 99;
+  input.coveredDigest = `sha256:${'0'.repeat(64)}`;
+  input.plannedCutoff.messageCount = 999;
+  input.plannedCutoff.lastMessageId = 'msg_1700000000099_ffffffff';
+
+  assert.deepEqual(binding.snapshot, fixture.snapshotExample.expectedSnapshot);
+  assert.equal(binding.snapshot.parentSessionId, fixture.snapshotExample.parentSessionId);
+  assert.equal(binding.snapshot.plannedCutoff.messageCount, fixture.snapshotExample.plannedCutoff.messageCount);
+
+  binding.snapshot.parentSessionId = 'chat_1700000000002_33333333';
+  binding.snapshot.coveredDigest = `sha256:${'0'.repeat(64)}`;
+  binding.snapshot.plannedCutoff.messageCount = 888;
+  binding.snapshot.plannedCutoff.lastMessageId = 'msg_1700000000099_ffffffff';
+
+  assert.deepEqual(binding.snapshot, fixture.snapshotExample.expectedSnapshot);
+  assert.equal(input.parentSessionId, 'chat_1700000000001_22222222');
+});

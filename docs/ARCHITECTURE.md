@@ -64,7 +64,8 @@ The extension is split into:
 - `content-providers.js`: provider adapter registry used by Node tests and the browser runtime;
 - `content-dom.js`: shared DOM/extraction orchestration used by tests and the runtime;
 - `content-diagnostics.js`: privacy-preserving provider health reporting for selector hits, message discovery, sender inference, and extraction coverage;
-- `content-compaction.js`: versioned provider compaction prompt/response contracts for V1 and V2, request-ID generation, strict matching-envelope parsing with V2 structured-memory validation, and local API payload conversion;
+- `compaction-prompt-v2.js`: shared, dependency-free V2 prompt serializer used by both the extension protocol and server planner token accounting, including escaped data blocks, structured previous memory, instructions, request ID, and optional requested summary token target;
+- `content-compaction.js`: versioned provider compaction prompt/response contracts for V1 and V2, request-ID generation, strict matching-envelope parsing with V2 structured-memory and duplicate-property validation, and local API payload conversion;
 - `content-compaction-workflow.js`: Compact orchestration across provider composer send, structured response detection, persistence, active-session switching, and protocol-turn hiding;
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;

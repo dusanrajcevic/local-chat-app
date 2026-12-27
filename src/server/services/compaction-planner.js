@@ -12,7 +12,15 @@
  * continuation budget is configured separately and is not a provider input
  * limit. Retention greedily keeps the newest complete exchanges that fit, so
  * at least three complete exchanges are preferred whenever they fit.
+ *
+ * V2 prompt serialization is shared with the browser extension through
+ * browser-extension/compaction-prompt-v2.js. Future V2 planner integration must
+ * estimate tokens from that exact serialized prompt, including JSON escaping,
+ * structured previous memory, instructions, request ID, and the reserved output
+ * target; do not duplicate the V2 prompt text here.
  */
+
+const { buildCompactionPromptV2 } = require('../../../browser-extension/compaction-prompt-v2');
 
 const ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
 
@@ -513,6 +521,7 @@ module.exports = {
   DEFAULT_COMPACTION_INSTRUCTIONS,
   DEFAULT_PLANNER_CONFIG,
   ESTIMATOR_ID,
+  buildCompactionPromptV2,
   estimateMessageTokens,
   estimateTokens,
   groupExchanges,

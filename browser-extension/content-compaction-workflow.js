@@ -297,7 +297,8 @@
         if (!streaming && !providerStillGenerating && copyControlReady && stable) {
           const parseResponse = protocol.parseCompactionResponseOrPlainText || protocol.parseCompactionResponse;
           const parsed = parseResponse(candidate.text, {
-            expectedRequestId: expected.requestId
+            expectedRequestId: expected.requestId,
+            expectedVersion: 1
           });
           return { response: parsed, container: candidate.container };
         }

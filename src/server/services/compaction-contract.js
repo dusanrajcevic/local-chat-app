@@ -329,10 +329,22 @@ function bindCompactionRequestToPlan({ planId, requestId, snapshot } = {}) {
     throw new Error('Compaction request ID is invalid.');
   }
   const validatedSnapshot = validateCompactionSnapshot(snapshot);
+  const snapshotCopy = Object.freeze({
+    version: validatedSnapshot.version,
+    parentSessionId: validatedSnapshot.parentSessionId,
+    baseChildRevision: validatedSnapshot.baseChildRevision,
+    coveredMessageCount: validatedSnapshot.coveredMessageCount,
+    lastCoveredMessageId: validatedSnapshot.lastCoveredMessageId,
+    coveredDigest: validatedSnapshot.coveredDigest,
+    plannedCutoff: Object.freeze({
+      messageCount: validatedSnapshot.plannedCutoff.messageCount,
+      lastMessageId: validatedSnapshot.plannedCutoff.lastMessageId
+    })
+  });
   return Object.freeze({
     planId: planId.trim(),
     requestId: requestId.trim(),
-    snapshot: validatedSnapshot
+    snapshot: snapshotCopy
   });
 }
 
