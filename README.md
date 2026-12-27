@@ -100,6 +100,8 @@ The extension communicates with the local API only through its background worker
 
 ## Compacted conversations
 
+See the [rolling compaction implementation plan](specs/README.md) for proposed improvements and their acceptance tests.
+
 Long conversations can be compacted from the Local Chat sidebar on a supported AI provider.
 
 Click **Compact** on the active local chat. The extension first reads the complete Local Chat archive for that conversation, sends the handoff instructions together with that full source transcript through the provider composer, and waits for the provider to finish generating the response. Only after the response is complete and valid does Local Chat persist it through the compaction API and open the compacted child session. If a compacted child already exists it is reused; otherwise the API creates it.
