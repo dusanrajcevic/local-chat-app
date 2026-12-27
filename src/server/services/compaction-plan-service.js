@@ -39,7 +39,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
     const relationship = await resolveCompactionRelationship(sessionId);
     const { parent, parentDateDir, child, childFound, childSessionId } = relationship;
     const messages = Array.isArray(parent.messages) ? parent.messages : [];
-    if (messages.length === 0) {
+    if (messages.length === 0 && !child?.compaction?.invalidatedAt) {
       throw appError(409, 'Cannot plan compaction for a session with no messages.', {
         code: 'no_messages',
         action: 'replan'
@@ -58,7 +58,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
     let rebuildRequired = false;
     if (child && childVersion === 2) {
       const verification = verifyV2SnapshotAgainstParent(parent, child);
-      if (verification.valid) {
+      if (verification.valid && !options.rebuildFromParent) {
         boundary = {
           throughMessageId: child.compaction.throughMessageId,
           sourceMessageCount: child.compaction.snapshot.coveredMessageCount,
@@ -104,6 +104,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
         estimates: result.estimates,
         previousMemory: result.previousSummary?.memory ?? null,
         nextBatch: null,
+        ...(rebuildRequired && result.reason === 'no_eligible_messages' ? { continuationSessionId: parent.id } : {}),
         rebuildRequired
       };
     }

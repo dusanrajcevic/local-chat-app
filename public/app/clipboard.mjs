@@ -3,6 +3,7 @@ function createClipboardController({
   el,
   doc = document,
   win = window,
+  api,
   navigatorRef,
   exportService,
   getBotName,
@@ -93,7 +94,12 @@ function createClipboardController({
 
   async function copyEntireChat() {
     if (!state.currentSession) return;
-    const text = exportService.buildChatExportText(state.currentSession, { getBotName });
+    const session = state.currentSession;
+    // Another window may have edited the parent since this child was opened.
+    const text =
+      session.kind === 'compacted'
+        ? (await api(`/api/sessions/${session.id}/export`)).text
+        : exportService.buildChatExportText(session, { getBotName });
     await copyTextToClipboard(text);
     flashButtonText(el.copyChatBtn);
     announceStatus('Chat copied to clipboard.');

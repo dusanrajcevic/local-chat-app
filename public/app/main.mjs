@@ -57,6 +57,7 @@ export function createRuntime({
     el,
     doc,
     win,
+    api,
     navigatorRef: win.navigator,
     exportService,
     getBotName,

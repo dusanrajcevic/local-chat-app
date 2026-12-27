@@ -41,6 +41,10 @@ function appendMessages(lines, session, messages, botName, emptyLabel = '[No mes
 function buildCompactedChatExportText(session, botName) {
   const messages = Array.isArray(session.messages) ? session.messages : [];
   const compaction = session.compaction || {};
+  if (compaction.invalidatedAt)
+    throw new Error(
+      'This summary is out of date. Rebuild it from the original chat or copy the original chat instead.'
+    );
   const sourceCount = Number.isInteger(compaction.sourceMessageCount) ? compaction.sourceMessageCount : null;
   const contextHeading = sourceCount
     ? `Compacted context (${sourceCount} source message${sourceCount === 1 ? '' : 's'}):`

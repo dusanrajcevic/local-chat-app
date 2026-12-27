@@ -748,3 +748,82 @@ test('interrupted v2 compaction recovers exact boundaries, links, metadata, sear
   assert.equal(await findSessionFile(session.id, true), null);
   assert.equal(await findSessionFile(childId, true), null);
 });
+
+const service = require('../src/server/services/session-service');
+
+async function createPair(label, objective = 'Initial memory') {
+  const { parent, messages } = await createLongParent(label);
+  const requestId = 'handoff:req:' + parent.id;
+  const first = await plan(parent.id, { requestId });
+  const saved = await commit(first.data, requestId, memoryFor(objective), { sessionId: parent.id });
+  assert.equal(saved.res.status, 201);
+  return { parent, messages, child: (await readActiveSession(saved.data.id)).session, requestId };
+}
+
+test('covered deletion blocks stale server, web and desktop continuation including a cached copy', async (t) => {
+  const marker = 'synthetic-erased-874ae';
+  const { parent, child, messages } = await createPair('Delete marker', marker);
+  await service.updateMessage(parent.id, messages[0].id, { text: marker });
+  const requestId = 'handoff:req:marker-rebuild';
+  const ready = await plan(parent.id, { requestId });
+  assert.equal((await commit(ready.data, requestId, memoryFor(marker), { sessionId: parent.id })).res.status, 200);
+  const cached = await service.readSession(child.id);
+  assert.ok((await service.getSessionExport(child.id)).text.includes(marker));
+  await service.deleteMessage(parent.id, messages[0].id);
+  const invalid = await service.readSession(child.id);
+  assert.ok(invalid.compaction.invalidatedAt);
+  assert.ok(!(await service.getSessionExport(parent.id)).text.includes(marker));
+  await t.test('HTTP', async () => {
+    const response = await json('/api/sessions/' + child.id + '/export');
+    assert.equal(response.res.status, 409);
+    assert.equal(response.data.action, 'rebuild_from_parent');
+    assert.equal(response.data.details.parentSessionId, parent.id);
+    assert.ok(!JSON.stringify(response.data).includes(marker));
+  });
+  for (const exporter of [require('../src/server/services/export-service'), await import('../public/app/export.mjs')]) {
+    await t.test('formatter', () => {
+      assert.throws(() => exporter.buildChatExportText(invalid), /rebuild/i);
+      assert.throws(() => exporter.buildCompactedChatExportText(invalid, () => 'AI'), /rebuild/i);
+    });
+  }
+  await t.test('shared web and Electron clipboard', async () => {
+    const { createClipboardController } = await import('../public/app/clipboard.mjs');
+    const { createApiClient } = await import('../public/app/api.mjs');
+    const writes = [];
+    const clipboard = createClipboardController({
+      state: { currentSession: cached },
+      el: {},
+      doc: {},
+      win: {},
+      api: createApiClient({ baseUrl }),
+      exportService: await import('../public/app/export.mjs'),
+      navigatorRef: { clipboard: { writeText: (text) => writes.push(text) } }
+    });
+    await assert.rejects(clipboard.copyEntireChat(), /rebuild/i);
+    assert.deepEqual(writes, []);
+  });
+});
+
+test('forced rebuild discards valid previous memory and coverage', async () => {
+  const { child, messages } = await createPair('Forced rebuild');
+  const next = await plan(child.id, { rebuildFromParent: true });
+  assert.equal(next.data.previousMemory, null);
+  assert.equal(next.data.rebuildRequired, true);
+  assert.equal(next.data.nextBatch.messages[0].id, messages[0].id);
+});
+
+test('short or empty invalidated archive offers parent continuation without a provider batch', async () => {
+  const { child, parent, messages } = await createPair('Short archive');
+  for (const message of messages) {
+    await service.deleteMessage(parent.id, message.id);
+    if (message !== messages.at(-2) && message !== messages.at(-1)) continue;
+    const next = await plan(child.id, { rebuildFromParent: true });
+    assert.equal(next.data.status, 'noop');
+    assert.equal(next.data.previousMemory, null);
+    assert.equal(next.data.nextBatch, null);
+    assert.equal(next.data.continuationSessionId, parent.id);
+    const { text } = await service.getSessionExport(next.data.continuationSessionId);
+    assert.ok(!text.includes('Initial memory'));
+    assert.equal(text.includes(messages.at(-1).text), message === messages.at(-2));
+  }
+});

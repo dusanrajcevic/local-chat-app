@@ -1,3 +1,4 @@
+const { appError } = require('../errors');
 const { botNameForSession, summarizeSession } = require('./session-format');
 
 const CONTINUATION_CONTEXT_PROMPT = [
@@ -43,6 +44,16 @@ function appendMessages(lines, session, messages, emptyLabel = '[No messages yet
 function buildCompactedChatExportText(session) {
   const messages = Array.isArray(session.messages) ? session.messages : [];
   const compaction = session.compaction || {};
+  if (compaction.invalidatedAt)
+    throw appError(
+      409,
+      'This summary is out of date. Rebuild it from the original chat or copy the original chat instead.',
+      {
+        code: 'compaction_invalidated',
+        action: 'rebuild_from_parent',
+        details: { parentSessionId: session.parentSessionId }
+      }
+    );
   const sourceCount = Number.isInteger(compaction.sourceMessageCount) ? compaction.sourceMessageCount : null;
   const contextHeading = sourceCount
     ? `Compacted context (${sourceCount} source message${sourceCount === 1 ? '' : 's'}):`

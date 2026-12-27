@@ -146,6 +146,9 @@ function createRenderer({
 
   function renderCompactedContext(session = state.currentSession) {
     if (!hasCompactedContext(session)) return '';
+    if (session.compaction.invalidatedAt) {
+      return '<p role="status">Summary out of date. Open the original chat to continue or rebuild the summary.</p>';
+    }
 
     const expanded = expandedCompactedContexts.has(session.id);
     const sourceCount = session.compaction.sourceMessageCount;
