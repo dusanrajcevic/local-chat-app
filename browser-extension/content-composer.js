@@ -73,6 +73,9 @@
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
     const requestContextBudgetAdjustment = deps.requestContextBudgetAdjustment || null;
     let contextBudgetAdjusted = false;
+    let currentLoad = null;
+    let dismissLoadModal = null;
+    let cancelBudget = null;
 
     function extensionChrome() {
       if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
@@ -579,7 +582,7 @@
           resolve(null);
           return;
         }
-        document.getElementById(CONTEXT_BUDGET_MODAL_ID)?.remove();
+        cancelBudget?.();
         const previousFocus = document.activeElement;
         const suggested = Math.max(measurement.estimatedTokens, measurement.budgetTokens);
         const overlay = document.createElement('div');
@@ -614,6 +617,7 @@
         const cleanup = (value) => {
           if (settled) return;
           settled = true;
+          cancelBudget = null;
           document.removeEventListener('keydown', onKeyDown, true);
           overlay.remove();
           if (previousFocus?.focus && document.documentElement.contains(previousFocus)) {
@@ -623,6 +627,7 @@
           }
           resolve(value);
         };
+        cancelBudget = () => cleanup(null);
         const submit = () => {
           const value = Number(input.value);
           if (!Number.isInteger(value) || value <= 0) {
@@ -753,12 +758,16 @@
         return true;
       }
       if (typeof text !== 'string' || !text.trim()) throw new Error('The continuation export is empty.');
-      const input = await waitForComposerInput();
+      const input = options.input || (await waitForComposerInput());
+      options.checkCurrent?.();
       const composer = findComposerContainer({ visibleOnly: true });
       checkContinuationComposer(input, composer);
       await ensureSerializedContextFits(text, options);
       await sleep(config.composerClearSettleMs);
-      const checkEmpty = () => checkContinuationComposer(input, composer);
+      const checkEmpty = () => {
+        options.checkCurrent?.();
+        checkContinuationComposer(input, composer);
+      };
       checkEmpty();
       input.focus();
       checkEmpty();
@@ -766,6 +775,7 @@
       insertContinuation(input, text, checkEmpty);
       // Controlled editors may truncate, rerender or convert the paste after the input event.
       await sleep(config.continuationSettleMs);
+      options.checkCurrent?.();
       checkContinuationComposer(input, composer, true);
       const normalizeLineEndings = (value) => value.replace(/\r\n?/g, '\n');
       if (normalizeLineEndings(rawComposerText(input)) !== normalizeLineEndings(text)) {
@@ -819,6 +829,85 @@
       }
       setNativeValue(input, text);
       dispatchComposerInputEvents(input, text);
+    }
+
+    // Both entry points share one pending operation. Once the conditional PUT is
+    // dispatched, wait for its result before accepting another selection.
+    async function loadContinuation(sessionId, modal = null) {
+      if (currentLoad?.activating) throw new Error('Wait for the current selection to finish.');
+      cancelBudget?.();
+      const load = {
+        modal,
+        input: chooseComposerInput(),
+        page: location.href,
+        active: getSidebarData().activeSessionId
+      };
+      currentLoad = load;
+      const cancel = () => {
+        if (currentLoad === load) {
+          currentLoad = null;
+          cancelBudget?.();
+        }
+      };
+      const checkCurrent = () => {
+        if (
+          currentLoad !== load ||
+          location.href !== load.page ||
+          (modal && !modal.isConnected) ||
+          (load.input && load.input !== chooseComposerInput())
+        ) {
+          throw new Error('The page or composer changed. Load the conversation again.');
+        }
+        const active = getSidebarData().activeSessionId;
+        if (active !== load.active && !(load.activating && active === sessionId)) {
+          throw new Error('The active local session changed. Load the conversation again.');
+        }
+      };
+      window.addEventListener('pagehide', cancel);
+      try {
+        const response = await extensionChrome().runtime.sendMessage({
+          type: 'LOAD_LOCAL_CHAT_EXPORT',
+          payload: { sessionId, activate: false }
+        });
+        checkCurrent();
+        if (!response?.ok) throw new Error(response?.error || 'Could not load the selected conversation.');
+        if (!response.text) throw new Error('The continuation export is empty.');
+        const expectedSessionId = response.expectedSessionId;
+        if (
+          expectedSessionId === undefined ||
+          (load.active && expectedSessionId !== load.active) ||
+          (response.sessionId && response.sessionId !== sessionId)
+        ) {
+          scheduleLocalSidebarRefresh(true);
+          throw new Error('The active local session changed. Refresh and try again.');
+        }
+        await replaceComposerWithText(response.text, {
+          budgetTokens: response.context?.budgetTokens,
+          input: load.input,
+          checkCurrent
+        });
+        checkCurrent();
+        load.activating = true;
+        const activation = await extensionChrome().runtime.sendMessage({
+          type: 'SET_ACTIVE_LOCAL_CHAT_SESSION',
+          payload: { sessionId, expectedSessionId }
+        });
+        checkCurrent();
+        if (!activation?.ok || activation.sessionId !== sessionId) {
+          throw new Error(activation?.error || 'Could not confirm the selected session.');
+        }
+        setActiveSessionFromExport(response, sessionId);
+        return response;
+      } catch (error) {
+        if (load.activating) scheduleLocalSidebarRefresh(true);
+        if (currentLoad !== load) return null;
+        if (load.activating)
+          throw new Error(`Text inserted. Check the active session before sending. ${error.message}`, { cause: error });
+        throw error;
+      } finally {
+        window.removeEventListener('pagehide', cancel);
+        if (currentLoad === load) currentLoad = null;
+      }
     }
 
     function renderLocalChatList(listEl, chats, query = '') {
@@ -905,42 +994,36 @@
         button.classList.add('loading');
 
         try {
-          const exportResponse = await extensionChrome().runtime.sendMessage({
-            type: 'LOAD_LOCAL_CHAT_EXPORT',
-            payload: { sessionId, activate: true }
-          });
-
-          if (!exportResponse?.ok)
-            throw new Error(exportResponse?.error || 'Could not load the selected conversation.');
-
-          if (!exportResponse.text) throw new Error('The continuation export is empty.');
-          await replaceComposerWithText(exportResponse.text, {
-            budgetTokens: exportResponse.context?.budgetTokens
-          });
-          setActiveSessionFromExport(exportResponse, sessionId);
-          closeLoadPastModal();
+          const exportResponse = await loadContinuation(sessionId, listEl.closest('#' + LOAD_PAST_MODAL_ID));
+          if (!exportResponse) return;
+          closeLoadPastModal(false);
           updateLoadPastControls();
           scheduleLocalSidebarRefresh(true);
           showToast(
             `Selected local conversation → ${exportResponse.session?.title || previousText}. Future saves go there.`
           );
         } catch (error) {
+          showToast(error.message || 'Could not paste local conversation.', true);
+        } finally {
           button.disabled = false;
           button.classList.remove('loading');
-          showToast(error.message || 'Could not paste local conversation.', true);
+          if (button.isConnected && !listEl.closest('[role="dialog"]')?.contains(document.activeElement))
+            button.focus();
         }
       });
 
       await runSearch(searchInput?.value || '');
     }
 
-    function closeLoadPastModal() {
-      if (typeof document === 'undefined') return;
-      document.getElementById(LOAD_PAST_MODAL_ID)?.remove();
+    function closeLoadPastModal(restoreFocus = true) {
+      dismissLoadModal?.(restoreFocus);
     }
 
     function openLoadPastModal() {
+      if (currentLoad?.activating) return;
+      deps.cancelPendingSidebarLoad?.();
       closeLoadPastModal();
+      const opener = document.activeElement;
 
       const overlay = document.createElement('div');
       overlay.id = LOAD_PAST_MODAL_ID;
@@ -952,7 +1035,7 @@
           <div>
             <div class="local-chat-modal-eyebrow">Local Chat</div>
             <h2>Load past conversations</h2>
-            <p>Pick a local conversation. It becomes the active Local Chat target, and its “Copy entire chat” text is pasted into this chat box without sending.</p>
+            <p>Load a conversation into an empty textbox without sending. It becomes the save target after the full text is verified.</p>
           </div>
           <button type="button" class="local-chat-modal-close" aria-label="Close">×</button>
         </div>
@@ -965,15 +1048,36 @@
         if (event.target === overlay || event.target.closest?.('.local-chat-modal-close')) closeLoadPastModal();
       });
 
-      document.addEventListener(
-        'keydown',
-        function handleEscape(event) {
-          if (event.key !== 'Escape') return;
+      const handleKeys = (event) => {
+        if (cancelBudget) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
           closeLoadPastModal();
-          document.removeEventListener('keydown', handleEscape, true);
-        },
-        true
-      );
+        }
+        if (event.key === 'Tab') {
+          const controls = overlay.querySelectorAll('button:enabled, input:enabled');
+          const edge = event.shiftKey ? controls[0] : controls[controls.length - 1];
+          if (document.activeElement === edge || !overlay.contains(document.activeElement)) {
+            event.preventDefault();
+            (event.shiftKey ? controls[controls.length - 1] : controls[0])?.focus();
+          }
+        }
+      };
+      dismissLoadModal = (restoreFocus) => {
+        if (currentLoad?.modal === overlay) {
+          if (currentLoad.activating) {
+            showToast('Finishing session selection…');
+            return;
+          }
+          currentLoad = null;
+          cancelBudget?.();
+        }
+        document.removeEventListener('keydown', handleKeys, true);
+        overlay.remove();
+        dismissLoadModal = null;
+        if (restoreFocus && opener?.isConnected) opener.focus();
+      };
+      document.addEventListener('keydown', handleKeys, true);
 
       document.body.appendChild(overlay);
 
@@ -1311,6 +1415,7 @@
       ensureSerializedContextFits,
       openContextBudgetDialog,
       replaceComposerWithText,
+      loadContinuation,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,
       renderLocalChatList,

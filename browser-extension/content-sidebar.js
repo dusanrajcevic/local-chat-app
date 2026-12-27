@@ -56,6 +56,7 @@
     const isLocalChatAppConnectionError = deps.isLocalChatAppConnectionError || (() => false);
     const setLocalChatAppAvailability = deps.setLocalChatAppAvailability || (() => {});
     const replaceComposerWithText = deps.replaceComposerWithText || createNoopDependency('replaceComposerWithText');
+    const loadContinuation = deps.loadContinuation || createNoopDependency('loadContinuation');
     const updateLoadPastControls = deps.updateLoadPastControls || (() => {});
     const showToast = deps.showToast || (() => {});
     const startCompaction = deps.startCompaction || createNoopDependency('startCompaction');
@@ -72,6 +73,7 @@
     let localSidebarData = { folders: [], sessions: [], activeSessionId: null };
     let localSidebarError = '';
     let localSidebarPendingSessionId = '';
+    let pendingLoadTimer = null;
     let localPinSelectInteractionUntil = 0;
 
     function isChatGptProvider() {
@@ -104,7 +106,17 @@
     function storePendingLocalSidebarLoad(sessionId) {
       if (!sessionId) return false;
       try {
-        sessionStorage.setItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY, String(sessionId));
+        const url = new URL(location.href);
+        url.searchParams.set('temporary-chat', 'true');
+        sessionStorage.setItem(
+          LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY,
+          JSON.stringify({
+            sessionId,
+            url: url.href,
+            active: getData().activeSessionId,
+            createdAt: Date.now()
+          })
+        );
         return true;
       } catch {
         return false;
@@ -114,16 +126,29 @@
     function consumePendingLocalSidebarLoad() {
       if (!isTopLevelChatGptPage() || !isTemporaryChatUrl()) return;
 
-      let sessionId = '';
+      let pending;
       try {
-        sessionId = sessionStorage.getItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY) || '';
-        if (sessionId) sessionStorage.removeItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        const stored = sessionStorage.getItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        if (!stored) return;
+        sessionStorage.removeItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        pending = JSON.parse(stored);
       } catch {
-        sessionId = '';
+        return;
       }
+      if (!pending?.sessionId || pending.url !== location.href) return;
+      pendingLoadTimer = setTimeout(() => {
+        if (
+          pending.url === location.href &&
+          Date.now() - pending.createdAt < 30000 &&
+          pending.active === getData().activeSessionId
+        )
+          selectLocalSidebarSession(pending.sessionId);
+      }, config.pendingLoadDelayMs);
+    }
 
-      if (!sessionId) return;
-      setTimeout(() => selectLocalSidebarSession(sessionId), config.pendingLoadDelayMs);
+    function cancelPendingSidebarLoad() {
+      clearTimeout(pendingLoadTimer);
+      pendingLoadTimer = null;
     }
 
     function currentLocalChatTarget() {
@@ -926,12 +951,13 @@
       if (!force && localSidebarRefreshPromise) return localSidebarRefreshPromise;
       if (!force && now - localSidebarLastFetchAt < LOCAL_SIDEBAR_REFRESH_MS) return localSidebarData;
 
-      localSidebarRefreshPromise = chromeApi.runtime
+      const request = chromeApi.runtime
         .sendMessage({
           type: 'LIST_LOCAL_SIDEBAR',
           payload: { limit: 500 }
         })
         .then((response) => {
+          if (request !== localSidebarRefreshPromise) return localSidebarData;
           if (!response?.ok) throw new Error(response?.error || 'Could not load local sidebar.');
           localSidebarData = {
             folders: Array.isArray(response.folders) ? response.folders : [],
@@ -944,6 +970,7 @@
           return localSidebarData;
         })
         .catch((error) => {
+          if (request !== localSidebarRefreshPromise) return localSidebarData;
           localSidebarError = error.message || 'Could not load local folders and chats.';
           if (isLocalChatAppConnectionError(error?.message)) {
             setLocalChatAppAvailability(false, localSidebarError);
@@ -951,10 +978,11 @@
           throw error;
         })
         .finally(() => {
-          localSidebarRefreshPromise = null;
+          if (request === localSidebarRefreshPromise) localSidebarRefreshPromise = null;
         });
 
-      return localSidebarRefreshPromise;
+      localSidebarRefreshPromise = request;
+      return request;
     }
 
     function invalidateLocalSidebarCache() {
@@ -1111,6 +1139,7 @@
     }
 
     async function selectLocalSidebarSession(sessionId) {
+      cancelPendingSidebarLoad();
       if (!sessionId) return;
 
       if (ensureTemporaryChatUrlForLocalMode({ force: true, pendingSessionId: sessionId })) return;
@@ -1124,42 +1153,15 @@
       const fallbackTitle = sidebarSession?.title || 'selected conversation';
 
       try {
-        const response = await chromeApi.runtime.sendMessage({
-          type: 'LOAD_LOCAL_CHAT_EXPORT',
-          payload: { sessionId, activate: true }
-        });
-
-        if (!response?.ok) throw new Error(response?.error || 'Could not load the selected local chat.');
-
-        localSidebarData.activeSessionId = response.sessionId || sessionId;
-        if (response.session) localSidebarData.activeSession = response.session;
-        localSidebarLastFetchAt = 0;
-
+        const response = await loadContinuation(sessionId);
+        if (!response) return;
         const title = response.session?.title || response.sessionTitle || fallbackTitle;
-        const exportText = response.text;
-        if (!exportText) throw new Error('The continuation export is empty.');
-
-        try {
-          await replaceComposerWithText(exportText, {
-            budgetTokens: response.context?.budgetTokens
-          });
-          showToast(
-            exportText.trim()
-              ? `Loaded local chat → ${title}. Future saves go there.`
-              : `Selected empty local chat → ${title}. Future saves go there.`
-          );
-        } catch (pasteError) {
-          showToast(
-            `Selected local chat → ${title}, but could not update the textbox: ${pasteError.message || 'textbox not found'}`,
-            true
-          );
-        }
-
+        showToast(`Loaded local chat → ${title}. Future saves go there.`);
         scheduleLocalSidebarRefresh(true);
       } catch (error) {
         showToast(error.message || 'Could not select local chat.', true);
       } finally {
-        localSidebarPendingSessionId = '';
+        if (localSidebarPendingSessionId === sessionId) localSidebarPendingSessionId = '';
         renderLocalSidebarReplacement();
       }
     }
@@ -1729,8 +1731,9 @@
     }
 
     function setActiveSessionFromExport(response = {}, fallbackSessionId = '') {
+      localSidebarRefreshPromise = null;
       localSidebarData.activeSessionId = response.sessionId || fallbackSessionId || null;
-      if (response.session) localSidebarData.activeSession = response.session;
+      localSidebarData.activeSession = response.session || null;
       localSidebarLastFetchAt = 0;
     }
 
@@ -1808,6 +1811,7 @@
       isLocalPinSelectInteracting,
       handleLocalPinSelectInteractionEvent,
       consumePendingLocalSidebarLoad,
+      cancelPendingSidebarLoad,
       storePendingLocalSidebarLoad,
       setActiveSessionFromExport,
       getData,

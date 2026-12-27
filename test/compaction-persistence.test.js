@@ -1152,3 +1152,14 @@ test('another tab changing the active session blocks a pending extension batch',
   assert.equal((await plan(parent.id, { requireActive: true })).data.code, 'active_session_changed');
   assert.equal((await readActiveSession(parent.id)).session.compactedSessionId, null);
 });
+
+test('conditional activation distinguishes an empty selection from an unconditional request', async () => {
+  const first = await createParent('Initial selection');
+  const second = await createParent('Concurrent selection');
+  const select = (sessionId) =>
+    json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId, expectedSessionId: null }) });
+  await json('/api/active-session', { method: 'DELETE' });
+  assert.equal((await select(first.id)).res.status, 200);
+  assert.equal((await select(second.id)).res.status, 409);
+  assert.equal((await json('/api/active-session')).data.sessionId, first.id);
+});

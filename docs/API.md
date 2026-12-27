@@ -20,7 +20,7 @@ Paired tokens are bound to the extension ID. The server persists only a SHA-256 
 ## Active session
 
 - `GET /api/active-session`
-- `PUT /api/active-session` with `{ "sessionId": "chat_..." }` and optional `expectedSessionId`. A mismatch under the state lock returns `409 active_session_changed`.
+- `PUT /api/active-session` with `{ "sessionId": "chat_..." }` and optional `expectedSessionId`. Explicit `null` requires an empty selection. Omit the field for unconditional activation. A mismatch under the state lock returns `409 active_session_changed`.
 - `DELETE /api/active-session`
 
 The browser extension uses this to determine where manual saves should go when no explicit target session is supplied.

@@ -57,7 +57,7 @@ The newest response after the matching request must stop generating, expose its 
 
 Internal requests and replies are hidden and excluded from manual Save, autosave and provider diagnostics, including after a refresh when the provider renders the turns again. **Compact** changes local working context only. The current provider conversation keeps its history, including requests already sent before cancellation.
 
-Load past conversations inserts the server's continuation export text without sending it. The final serialized text is measured before insertion; when it exceeds the context budget, Local Chat explains the estimated size and offers to raise the budget instead of dropping required context. A non-empty composer draft is never overwritten automatically, and stale or invalidated compaction exports report an explicit error.
+Load past conversations inserts the server's continuation export text without sending it. The final serialized text is measured before insertion; when it exceeds the context budget, Local Chat explains the estimated size and offers to raise the budget instead of dropping required context. Resolve drafts and attachments first. Both Load past and sidebar selection verify the complete inserted text before changing the active save target. A cancelled load, stale export, or partial paste leaves the selection unchanged. If activation cannot be confirmed, check the textbox and active chat before sending. Local Chat leaves the textbox intact so you can recover any edits.
 
 ## Provider diagnostics
 

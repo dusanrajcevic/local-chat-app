@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 
+const { createComposerController } = require('../browser-extension/content-composer');
 const sidebar = require('../browser-extension/content-sidebar');
 const contentDom = require('../browser-extension/content-dom');
 
@@ -28,6 +29,8 @@ function installSidebarDom() {
   global.window = window;
   global.document = window.document;
   global.Node = window.Node;
+  global.Event = window.Event;
+  global.InputEvent = window.InputEvent;
   global.Element = window.Element;
   global.HTMLElement = window.HTMLElement;
   global.navigator = window.navigator;
@@ -94,6 +97,14 @@ function createController(chromeApi, overrides = {}) {
   const pasted = [];
   const loadPastUpdates = [];
   const availability = [];
+  const composer = createComposerController({
+    chromeApi,
+    getSidebarData: () => controller.getData(),
+    setActiveSessionFromExport: (...args) => controller.setActiveSessionFromExport(...args),
+    sleep: async () => {}
+  });
+  const input = document.querySelector('#composer');
+  input.addEventListener('input', () => pasted.push(input.value));
   const controller = sidebar.createSidebarController(
     {
       markers: contentDom.markers,
@@ -115,9 +126,8 @@ function createController(chromeApi, overrides = {}) {
       ensureTemporaryChatUrlForLocalMode: () => false,
       isLocalChatAppConnectionError: (message) => /failed|network/i.test(String(message || '')),
       setLocalChatAppAvailability: (available, error) => availability.push({ available, error }),
-      replaceComposerWithText: async (text) => {
-        pasted.push(text);
-      },
+      replaceComposerWithText: composer.replaceComposerWithText,
+      loadContinuation: composer.loadContinuation,
       updateLoadPastControls: (options) => loadPastUpdates.push(options || {}),
       showToast: (message, isError = false) => toasts.push({ message, isError }),
       chromeApi,
@@ -133,6 +143,8 @@ test.afterEach(() => {
   delete global.window;
   delete global.document;
   delete global.Node;
+  delete global.Event;
+  delete global.InputEvent;
   delete global.Element;
   delete global.HTMLElement;
   delete global.navigator;
@@ -206,10 +218,17 @@ test('content sidebar selects a session, loads its export, and updates active st
             : { id: 'chat_alpha', title: 'Alpha', pinnedFolderId: 'folder_work' }
       }
     }),
-    LOAD_LOCAL_CHAT_EXPORT: () => {
-      activeId = 'chat_beta';
+    SET_ACTIVE_LOCAL_CHAT_SESSION: ({ payload }) => {
+      assert.equal(payload.expectedSessionId, activeId);
+      assert.equal(document.querySelector('#composer').value, 'Previously saved Beta transcript');
+      activeId = payload.sessionId;
+      return { ok: true, sessionId: activeId };
+    },
+    LOAD_LOCAL_CHAT_EXPORT: ({ payload }) => {
+      assert.equal(payload.activate, false);
       return {
         ok: true,
+        expectedSessionId: activeId,
         sessionId: 'chat_beta',
         sessionTitle: 'Beta',
         text: 'Previously saved Beta transcript',
@@ -349,6 +368,8 @@ test('content sidebar mounts inside the current ChatGPT conversation scroll host
   global.window = window;
   global.document = window.document;
   global.Node = window.Node;
+  global.Event = window.Event;
+  global.InputEvent = window.InputEvent;
   global.Element = window.Element;
   global.HTMLElement = window.HTMLElement;
   global.navigator = window.navigator;
@@ -396,4 +417,53 @@ test('content sidebar mounts inside the current ChatGPT conversation scroll host
 
   await controller.refreshLocalSidebarReplacement(false);
   assert.equal(panel.parentElement, scrollHost, 'refresh must not move the panel back to the outer shell');
+});
+
+test('sidebar keeps the autosave target when insertion fails', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock({
+    LOAD_LOCAL_CHAT_EXPORT: {
+      ok: true,
+      expectedSessionId: 'chat_alpha',
+      sessionId: 'chat_beta',
+      session: { id: 'chat_beta' },
+      text: 'Beta'
+    }
+  });
+  document.querySelector('#composer').value = 'My draft';
+  const { controller, toasts } = createController(chromeApi);
+  controller.setStateForTest({ data: sidebarPayload });
+  await controller.selectLocalSidebarSession('chat_beta');
+  assert.equal(controller.currentLocalChatTarget().sessionId, 'chat_alpha');
+  assert.equal(chromeApi.calls[0].payload.activate, false);
+  assert.ok(!chromeApi.calls.some((c) => c.type === 'SET_ACTIVE_LOCAL_CHAT_SESSION'));
+  assert.ok(toasts.some((t) => t.isError && /draft/i.test(t.message)));
+});
+
+test('a late sidebar response cannot roll back verified activation', async () => {
+  installSidebarDom();
+  let finish;
+  const chromeApi = createChromeMock({
+    LIST_LOCAL_SIDEBAR: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+  });
+  const { controller } = createController(chromeApi);
+  const pending = controller.requestLocalSidebarData(true);
+  controller.setActiveSessionFromExport({ sessionId: 'chat_beta', session: sidebarPayload.sessions[1] });
+  finish(sidebarPayload);
+  await pending;
+  assert.equal(controller.currentLocalChatTarget().sessionId, 'chat_beta');
+});
+
+test('a delayed temporary-chat load cannot follow navigation to a different conversation', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock({});
+  const { controller } = createController(chromeApi);
+  controller.storePendingLocalSidebarLoad('chat_beta');
+  window.history.pushState({}, '', '/c/other?temporary-chat=true');
+  controller.consumePendingLocalSidebarLoad();
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.deepEqual(chromeApi.calls, []);
 });

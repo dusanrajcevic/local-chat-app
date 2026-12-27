@@ -112,6 +112,7 @@ function showToast(message, isError = false) {
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'local-chat-save-toast';
+    toast.setAttribute('role', 'status');
     document.documentElement.appendChild(toast);
   }
 
@@ -340,6 +341,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   isLocalChatAppConnectionError,
   setLocalChatAppAvailability,
   replaceComposerWithText,
+  loadContinuation: (...args) => requireComposerController().loadContinuation(...args),
   updateLoadPastControls,
   showToast,
   startCompaction: () => compactionWorkflow?.startCompaction?.(),
@@ -371,6 +373,7 @@ composerController = LocalChatContentComposer.createComposerController({
   providerInfo,
   resetComposerSnapshot: () => autosaveController?.resetComposerSnapshot?.(),
   getSidebarData: () => sidebarController.getData(),
+  cancelPendingSidebarLoad: () => sidebarController.cancelPendingSidebarLoad(),
   getActiveLocalSidebarSession: () => sidebarController.getActiveLocalSidebarSession(),
   setActiveSessionFromExport: (...args) => sidebarController.setActiveSessionFromExport(...args),
   requestLocalSidebarData: (force = false) => sidebarController.requestLocalSidebarData(force),

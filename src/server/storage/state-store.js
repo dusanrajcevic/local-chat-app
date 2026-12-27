@@ -9,8 +9,11 @@ async function getAppState() {
 }
 
 async function assertActiveSession(expectedSessionId, state = null) {
-  if (expectedSessionId && (state || (await getAppState())).activeSessionId !== expectedSessionId) {
-    throw appError(409, 'The active Local Chat session changed during compaction.', { code: 'active_session_changed' });
+  if (
+    expectedSessionId !== undefined &&
+    ((state || (await getAppState())).activeSessionId ?? null) !== expectedSessionId
+  ) {
+    throw appError(409, 'The active Local Chat session changed. Try again.', { code: 'active_session_changed' });
   }
 }
 

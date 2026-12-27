@@ -55,6 +55,9 @@ function createChromeMock(responses) {
         calls.push(message);
         const handler = responses[message.type];
         if (typeof handler === 'function') return handler(message, calls);
+        if (message.type === 'LOAD_LOCAL_CHAT_EXPORT') return { expectedSessionId: 'chat_alpha', ...handler };
+        if (message.type === 'SET_ACTIVE_LOCAL_CHAT_SESSION')
+          return handler || { ok: true, sessionId: message.payload.sessionId };
         return handler || { ok: true };
       }
     }
@@ -731,3 +734,64 @@ test('an empty Load past export cannot trigger explicit draft deletion', async (
   assert.equal(activeExports.length, 0);
   assert.match(toasts[0].message, /empty/i);
 });
+
+for (const scenario of ['close', 'navigation', 'switch', 'overlap', 'activation failure', 'truncation']) {
+  test(`Load past guards active selection during ${scenario}`, async () => {
+    installComposerDom('<button id="opener">Load</button><form><textarea id="prompt"></textarea></form>');
+    const input = document.querySelector('textarea');
+    let active = 'chat_alpha';
+    let finish;
+    const pending = new Promise((resolve) => {
+      finish = resolve;
+    });
+    const chromeApi = createChromeMock({
+      LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_beta' }, { id: 'chat_gamma' }] },
+      LOAD_LOCAL_CHAT_EXPORT: async ({ payload }) => {
+        if (payload.sessionId === 'chat_beta') await pending;
+        return { ok: true, text: payload.sessionId, sessionId: payload.sessionId, expectedSessionId: 'chat_alpha' };
+      },
+      SET_ACTIVE_LOCAL_CHAT_SESSION: ({ payload }) => {
+        assert.equal(payload.expectedSessionId, 'chat_alpha');
+        assert.equal(input.value, payload.sessionId);
+        return scenario === 'activation failure'
+          ? { ok: false, error: 'Activation refused' }
+          : { ok: true, sessionId: payload.sessionId };
+      }
+    });
+    const { controller, activeExports, toasts } = createController({
+      chromeApi,
+      getSidebarData: () => ({ activeSessionId: active })
+    });
+    document.querySelector('#opener').focus();
+    controller.openLoadPastModal();
+    const button = (id) => document.querySelector('[data-local-chat-session-id="chat_' + id + '"]');
+    await waitFor(() => button('beta'));
+    button('beta').click();
+    if (scenario === 'close') controller.closeLoadPastModal();
+    if (scenario === 'navigation') window.history.pushState({}, '', '/c/changed');
+    if (scenario === 'switch') active = 'chat_gamma';
+    if (scenario === 'overlap') button('gamma').click();
+    if (scenario === 'truncation')
+      input.addEventListener('input', () => {
+        input.value = input.value.slice(0, 1);
+      });
+    finish();
+    await waitFor(() => !button('beta') || !button('beta').disabled);
+    if (scenario === 'overlap') await waitFor(() => activeExports.length);
+    assert.ok(
+      chromeApi.calls.filter((c) => c.type === 'LOAD_LOCAL_CHAT_EXPORT').every((c) => c.payload.activate === false)
+    );
+    const activations = chromeApi.calls.filter((c) => c.type === 'SET_ACTIVE_LOCAL_CHAT_SESSION');
+    assert.deepEqual(
+      activations.map((c) => c.payload.sessionId),
+      scenario === 'overlap' ? ['chat_gamma'] : scenario === 'activation failure' ? ['chat_beta'] : []
+    );
+    assert.deepEqual(
+      activeExports.map(([, id]) => id),
+      scenario === 'overlap' ? ['chat_gamma'] : []
+    );
+    if (scenario === 'activation failure') assert.ok(toasts.some((t) => t.isError && /refused/i.test(t.message)));
+    if (scenario === 'close') assert.equal(document.activeElement.id, 'opener');
+    if (['close', 'switch', 'navigation'].includes(scenario)) assert.equal(input.value, '');
+  });
+}

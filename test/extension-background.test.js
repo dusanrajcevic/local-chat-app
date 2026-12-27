@@ -373,7 +373,9 @@ test('background folder/session/list/export helpers call the expected API endpoi
 
   const exportData = await background.loadLocalChatExport({ sessionId });
   assert.equal(exportData.sessionId, sessionId);
-  assert.equal(exportData.sessionTitle, 'Activated');
+  assert.equal(exportData.sessionTitle, 'Exported');
+  assert.equal(exportData.expectedSessionId, sessionId);
+  assert.equal(calls.filter((c) => c.pathname === '/api/active-session' && c.options.method === 'PUT').length, 1);
   assert.equal(exportData.text, 'Export text');
 
   const noActivateExport = await background.loadLocalChatExport({ sessionId, activate: false });
@@ -615,4 +617,22 @@ test('paired V2 bridge sends only the planned fields and reports incompatible se
   ]);
   global.fetch = async () => jsonResponse({}, 404);
   assert.match((await route('PLAN_LOCAL_CHAT_COMPACTION')).error, /update/i);
+});
+
+test('a 409 invalidated export of B leaves A active and makes no activation request', async () => {
+  installChromeStorage();
+  let active = 'chat_a';
+  const writes = [];
+  global.fetch = async (url, options = {}) => {
+    if (options.method === 'PUT') {
+      active = JSON.parse(options.body).sessionId;
+      writes.push(active);
+    }
+    if (url.endsWith('/chat_b/export'))
+      return jsonResponse({ error: 'Invalidated', code: 'compaction_invalidated' }, 409);
+    return jsonResponse({ ok: true, sessionId: active });
+  };
+  await assert.rejects(background.loadLocalChatExport({ sessionId: 'chat_b' }), { status: 409 });
+  assert.equal(active, 'chat_a');
+  assert.deepEqual(writes, []);
 });

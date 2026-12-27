@@ -467,7 +467,7 @@ async function setActiveLocalChatSession(payload = {}) {
 
   return {
     ok: true,
-    sessionId: active.sessionId || sessionId,
+    sessionId: active.sessionId,
     sessionTitle: active.session?.title || 'active session',
     active
   };
@@ -533,22 +533,17 @@ async function loadLocalChatExport(payload = {}) {
   const { localAppUrl } = await getSettings();
   await fetchJson(`${localAppUrl}/api/health`);
 
-  let active = null;
-  if (payload.activate !== false) {
-    active = await fetchJson(`${localAppUrl}/api/active-session`, {
-      method: 'PUT',
-      body: JSON.stringify({ sessionId })
-    });
-  }
-
+  // Export retrieval is read-only, including for older callers that requested activation.
+  const previous = await fetchJson(`${localAppUrl}/api/active-session`);
   const exportData = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/export`);
-
+  if (exportData.session?.id !== sessionId) throw new Error('The selected export changed. Try again.');
   return {
     ok: true,
     ...exportData,
-    active,
-    sessionId: active?.sessionId || sessionId,
-    sessionTitle: active?.session?.title || exportData.session?.title || 'active session'
+    active: null,
+    expectedSessionId: previous.sessionId,
+    sessionId,
+    sessionTitle: exportData.session.title || 'selected session'
   };
 }
 

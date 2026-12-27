@@ -44,8 +44,8 @@ function registerActiveSessionRoutes(app) {
 
       const session = await readSessionRecord(found.filePath, { expectedId: sessionId });
       const expectedSessionId =
-        req.body.expectedSessionId === undefined
-          ? null
+        req.body.expectedSessionId == null
+          ? req.body.expectedSessionId
           : validateId(req.body.expectedSessionId, SESSION_ID_PATTERN, 'Expected session ID');
       await setActiveSessionId(sessionId, expectedSessionId);
       res.json({
