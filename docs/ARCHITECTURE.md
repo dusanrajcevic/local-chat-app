@@ -85,6 +85,7 @@ The content-script runtime remains the largest maintenance risk because provider
 
 ```text
 data/
+  .compaction-conflicts/  # private copies preserved during explicit conflict resolution
   .session-index.json     # derived summary/Bloom search index; safe to delete and rebuild
   .mutation-journal.json  # present only while a recoverable multi-file mutation is in progress
   extension-auth.json     # paired extension IDs and SHA-256 token hashes

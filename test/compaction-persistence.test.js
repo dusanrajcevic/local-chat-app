@@ -668,6 +668,10 @@ test('conflicting legacy copies require an explicit rebuild-from-parent resoluti
     { sessionId: parent.id }
   );
   assert.equal(resolved.res.status, 200, JSON.stringify(resolved.data));
+  const backups = path.join(tempDataDir, '.compaction-conflicts');
+  const backup = (await fs.readdir(backups)).find((name) => name.startsWith(childId));
+  const preserved = await readSessionRecord(path.join(backups, backup), { expectedId: childId });
+  assert.equal(preserved.messages[0].text, 'Child-only legacy message');
   const { session: repairedChild } = await readActiveSession(childId);
   assert.equal(repairedChild.compaction.version, 2);
   const { session: parentAfter } = await readActiveSession(parent.id);
@@ -827,3 +831,86 @@ test('short or empty invalidated archive offers parent continuation without a pr
     assert.equal(text.includes(messages.at(-1).text), message === messages.at(-2));
   }
 });
+
+const coordinator = require('../src/server/storage/mutation-coordinator');
+async function interrupt(checkpoint, operation) {
+  coordinator.setMutationFailureInjectorForTests((name) => {
+    if (name === checkpoint) throw new Error('synthetic interruption');
+  });
+  try {
+    await assert.rejects(operation, /synthetic interruption/);
+  } finally {
+    coordinator.setMutationFailureInjectorForTests(null);
+  }
+}
+
+test('detached deletion cannot be resurrected by retrying the original key', async () => {
+  const { parent, child } = await createPair('Deleted retry');
+  const body = { text: 'detached-deleted-marker', idempotencyKey: 'detached-delete-0001' };
+  const { message } = await service.addMessage(child.id, body);
+  await service.moveSessionToTrash(child.id);
+  await service.deleteMessage(parent.id, message.id);
+  await service.restoreSessionFromTrash(child.id);
+  const retry = await service.addMessage(child.id, body).catch((error) => error);
+  for (const id of [parent.id, child.id]) {
+    assert.ok(!(await service.readSession(id)).messages.some((item) => item.text === body.text));
+  }
+  assert.equal(retry.status, 409);
+  assert.equal(retry.code, 'message_deleted');
+  await assert.rejects(service.addMessage(parent.id, body), { code: 'message_deleted' });
+});
+
+test('detached restoration reconciles the parent after interrupted restore', async () => {
+  const { parent, child, messages } = await createPair('Detached edits');
+  await service.moveSessionToTrash(child.id);
+  await service.updateMessage(parent.id, messages[0].id, { text: 'changed prefix' });
+  await service.deleteMessage(parent.id, messages.at(-1).id);
+  const { message } = await service.addMessage(parent.id, { text: 'new arrival', idempotencyKey: 'new-detached-key' });
+  await interrupt('compacted-lifecycle:after-child-restore', () => service.restoreSessionFromTrash(child.id));
+  await coordinator.recoverPendingMutation();
+  const restored = await service.readSession(child.id);
+  const archive = await service.readSession(parent.id);
+  assert.equal(archive.compactedSessionId, child.id);
+  assert.equal(restored.messages.at(-1).id, message.id);
+  assert.deepEqual(restored.messages, archive.messages.slice(child.compaction.sourceMessageCount));
+  assert.ok(restored.compaction.invalidatedAt);
+  await assert.rejects(service.getSessionExport(child.id), { status: 409 });
+});
+
+test('detached child with an independent change stays intact in trash until reconciled', async () => {
+  const { parent, child } = await createPair('Independent edit');
+  await service.moveSessionToTrash(child.id);
+  await rewriteSessionFile(child.id, (record) => {
+    record.messages[0].text = 'unique copy';
+  });
+  await assert.rejects(service.restoreSessionFromTrash(child.id), { status: 409, action: 'resolve_legacy_conflict' });
+  assert.equal((await service.readSession(parent.id)).compactedSessionId, null);
+  const kept = await service.readSession(child.id);
+  assert.equal(kept.trashed, true);
+  assert.equal(kept.messages[0].text, 'unique copy');
+});
+
+for (const operation of ['edit', 'delete', 'V1 replacement']) {
+  test('divergent legacy copies survive attempted ' + operation, async () => {
+    const parent = await createParent('Diverged');
+    await addApiMessage(parent.id, 'Initial message');
+    const { session: child } = await upsertCompactedSession(parent.id, {
+      requestId: 'compact:req:legacy-before',
+      compactedMessage: 'legacy'
+    });
+    const { message } = await service.addMessage(child.id, { text: 'parent version' });
+    await rewriteSessionFile(child.id, (record) => {
+      record.messages[0].text = 'child version';
+    });
+    const before = await Promise.all([parent.id, child.id].map(service.readSession));
+    const attempt = {
+      edit: () => service.updateMessage(parent.id, message.id, { text: 'replacement' }),
+      delete: () => service.deleteMessage(child.id, message.id),
+      'V1 replacement': () =>
+        upsertCompactedSession(parent.id, { requestId: 'compact:req:legacy-after', compactedMessage: 'another' })
+    }[operation];
+    await assert.rejects(attempt, { status: 409, action: 'resolve_legacy_conflict' });
+    assert.deepEqual(await Promise.all([parent.id, child.id].map(service.readSession)), before);
+    await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+  });
+}

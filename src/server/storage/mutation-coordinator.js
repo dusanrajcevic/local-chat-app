@@ -28,7 +28,12 @@ const {
   findSessionFile,
   ensureBaseFiles
 } = require('./file-store');
-const { readFoldersDocument, readSessionRecord, storedDataError } = require('./record-validation');
+const {
+  validateDetachEvidence,
+  readFoldersDocument,
+  readSessionRecord,
+  storedDataError
+} = require('./record-validation');
 const { clearActiveSessionIf } = require('./state-store');
 const {
   COMPACTION_PLAN_ID_PATTERN,
@@ -38,6 +43,10 @@ const {
 } = require('../services/compaction-contract');
 const { deleteCompactionPlan, getCompactionPlan } = require('../services/compaction-plan-store');
 const {
+  assertConsistentCopies,
+  detachEvidence,
+  recordDigest,
+  reconcileDetachedChild,
   childRevisionMatches,
   compactedBoundaryIndex,
   compactionVersion,
@@ -148,6 +157,9 @@ function validateCompactionMutationPayload(payload, startedAt) {
   }
   assertJournalId(payload.parentDateDir, DATE_DIR_PATTERN, 'payload.parentDateDir');
   assertJournalId(payload.childDateDir, DATE_DIR_PATTERN, 'payload.childDateDir');
+  if (payload.conflictBackup !== undefined) {
+    assertJournalId(payload.conflictBackup, IDEMPOTENCY_FINGERPRINT_PATTERN, 'payload.conflictBackup');
+  }
   if (payload.planId !== undefined) {
     assertJournalId(payload.planId, COMPACTION_PLAN_ID_PATTERN, 'payload.planId');
   }
@@ -318,6 +330,7 @@ function validateCompactedLifecycleMutationPayload(payload) {
       throw storedDataError('mutation journal', 'trash-pair parent must be active');
     }
   } else if (payload.action === 'trash-child') {
+    if (payload.detached !== undefined) validateDetachEvidence(payload.detached);
     validateSessionLocation(payload, 'parent');
     validateSessionLocation(payload, 'child');
     if (payload.childLocation !== 'active') {
@@ -476,6 +489,7 @@ async function applyTrashSession(mutation) {
 
     if (!trashSession && sourceSession) {
       sourceSession = { ...sourceSession, deletedAt: mutation.startedAt };
+      if (mutation.payload.detached) sourceSession.detached = mutation.payload.detached;
       await writeJson(trashFile, sourceSession);
       await checkpoint('trash-session:after-trash-write', mutation);
     }
@@ -801,6 +815,7 @@ async function prepareTrashMutationPlan(sessionId, sourceDateDir) {
   }
   const payload = {
     action: 'trash-child',
+    detached: detachEvidence(parent, target),
     parentSessionId: parent.id,
     childSessionId: target.id
   };
@@ -877,6 +892,8 @@ async function prepareRestoreMutationPlan(sessionId) {
   if (parent.compactedSessionId && parent.compactedSessionId !== target.id) {
     throw appError(409, 'Parent session already has a different compacted session.');
   }
+  // Fail before journaling if the trash file contains independent content.
+  reconcileDetachedChild(parent, structuredClone(target), new Date().toISOString());
   const payload = {
     action: 'restore-child',
     requestedSessionId: target.id,
@@ -962,7 +979,7 @@ async function applyCompactedSessionLifecycle(mutation) {
   if (action === 'trash-child') {
     await applyTrashSession({
       ...mutation,
-      payload: { sessionId: childSessionId, sourceDateDir: payload.childDateDir }
+      payload: { sessionId: childSessionId, sourceDateDir: payload.childDateDir, detached: payload.detached }
     });
     await checkpoint('compacted-lifecycle:after-child-trash', mutation);
     const parentFile = sessionFileForLocation(parentSessionId, payload.parentLocation, payload.parentDateDir);
@@ -1028,6 +1045,7 @@ async function applyCompactedSessionLifecycle(mutation) {
       if (parent.compactedSessionId && parent.compactedSessionId !== childSessionId) {
         throw storedDataError('mutation journal', 'parent references a different compacted session');
       }
+      reconcileDetachedChild(parent, child, mutation.startedAt);
       parent.compactedSessionId = childSessionId;
       parent.updatedAt = mutation.startedAt;
       await writeJson(parentFile, parent);
@@ -1160,6 +1178,13 @@ async function applyMirrorCompactedMessage(mutation) {
   });
 }
 
+function rememberDeletedKey(parent, messageId) {
+  const key = parent.messages.find((item) => item.id === messageId)?.clientIdempotencyKey;
+  if (!key) return;
+  parent.deletedMessageKeys ??= [];
+  parent.deletedMessageKeys.push(recordDigest(key));
+}
+
 function findIdempotentMessage(session, idempotencyKey) {
   if (!idempotencyKey) return null;
   return session.messages.find((message) => message.clientIdempotencyKey === idempotencyKey) || null;
@@ -1168,6 +1193,7 @@ function findIdempotentMessage(session, idempotencyKey) {
 function isMessageAtOrBeforeCompactionBoundary(parent, child, messageId) {
   const boundary = compactedBoundaryIndex(parent, child);
   if (boundary === null) {
+    if (child.compaction.invalidatedAt) return true;
     throw storedDataError('session', 'compacted session boundary message is missing from its parent');
   }
   const messageIndex = parent.messages.findIndex((message) => message.id === messageId);
@@ -1302,6 +1328,10 @@ async function addSessionMessageRecoverably(sessionId, request) {
     await recoverPendingMutationUnlocked();
     const resolved = await resolveActivePairForMutation(sessionId);
 
+    const archive = resolved.single ? resolved.target : resolved.parent;
+    if (request.idempotencyKey && archive.deletedMessageKeys?.includes(recordDigest(request.idempotencyKey))) {
+      throw appError(409, 'This message was deleted. Use a new key for a new message.', { code: 'message_deleted' });
+    }
     if (resolved.single) {
       const session = resolved.target;
       if (request.idempotencyKey) {
@@ -1327,6 +1357,7 @@ async function addSessionMessageRecoverably(sessionId, request) {
       return { message: nextMessage, created: true };
     }
 
+    if (request.idempotencyKey) assertConsistentCopies(resolved.parent, resolved.child);
     const prepared = prepareMirroredMessageForPair(resolved, request);
     if (prepared.result) return prepared.result;
 
@@ -1349,8 +1380,8 @@ async function addCompactedSessionMessageRecoverably(sessionId, request) {
   return addSessionMessageRecoverably(sessionId, request);
 }
 
-function invalidateV2ChildSummary(child, payload, startedAt) {
-  if (!payload.invalidatesSummary || compactionVersion(child) !== 2) return false;
+function invalidateChildSummary(child, payload, startedAt) {
+  if (!payload.invalidatesSummary) return false;
   let changed = false;
   if (!child.compaction.invalidatedAt) {
     child.compaction.invalidatedAt = startedAt;
@@ -1396,7 +1427,7 @@ async function applyUpdateSessionMessage(mutation) {
       await checkpoint('update-session-message:after-parent-write', mutation);
     }
 
-    let childChanged = invalidateV2ChildSummary(child, mutation.payload, mutation.startedAt);
+    let childChanged = invalidateChildSummary(child, mutation.payload, mutation.startedAt);
     if (childMessage) {
       childMessage.text = text;
       if (sender !== undefined) childMessage.sender = sender;
@@ -1429,6 +1460,7 @@ async function applyDeleteSessionMessage(mutation) {
       throw storedDataError('mutation journal', 'message delete child relationship is inconsistent');
     }
 
+    rememberDeletedKey(parent, messageId);
     const parentBefore = parent.messages.length;
     parent.messages = parent.messages.filter((message) => message.id !== messageId);
     if (parent.messages.length !== parentBefore) {
@@ -1441,7 +1473,7 @@ async function applyDeleteSessionMessage(mutation) {
     child.messages = child.messages.filter((message) => message.id !== messageId);
     let childChanged = child.messages.length !== childBefore;
     if (childChanged) child.updatedAt = mutation.startedAt;
-    if (invalidateV2ChildSummary(child, mutation.payload, mutation.startedAt)) childChanged = true;
+    if (invalidateChildSummary(child, mutation.payload, mutation.startedAt)) childChanged = true;
     if (childChanged) {
       await writeJson(childFile, child);
       await checkpoint('delete-session-message:after-child-write', mutation);
@@ -1453,14 +1485,14 @@ async function preparePairedMessageUpdate(sessionId, messageId, updates) {
   const resolved = await resolveActivePairForMutation(sessionId);
   if (resolved.single) return { single: true, resolved };
   const { parent, parentFound, child, childFound, targetIsChild } = resolved;
+  assertConsistentCopies(parent, child);
   const target = targetIsChild ? child : parent;
   if (!target.messages.some((message) => message.id === messageId)) {
     throw appError(404, 'Message not found.');
   }
   const parentIndex = parent.messages.findIndex((message) => message.id === messageId);
   const boundary = compactedBoundaryIndex(parent, child);
-  const invalidatesSummary =
-    compactionVersion(child) === 2 && parentIndex >= 0 && boundary !== null && parentIndex < boundary;
+  const invalidatesSummary = parentIndex >= 0 && boundary !== null && parentIndex < boundary;
   return {
     single: false,
     payload: {
@@ -1481,14 +1513,14 @@ async function preparePairedMessageDelete(sessionId, messageId) {
   const resolved = await resolveActivePairForMutation(sessionId);
   if (resolved.single) return { single: true, resolved };
   const { parent, parentFound, child, childFound, targetIsChild } = resolved;
+  assertConsistentCopies(parent, child);
   const target = targetIsChild ? child : parent;
   if (!target.messages.some((message) => message.id === messageId)) {
     throw appError(404, 'Message not found.');
   }
   const parentIndex = parent.messages.findIndex((message) => message.id === messageId);
   const boundary = compactedBoundaryIndex(parent, child);
-  const invalidatesSummary =
-    compactionVersion(child) === 2 && parentIndex >= 0 && boundary !== null && parentIndex < boundary;
+  const invalidatesSummary = parentIndex >= 0 && boundary !== null && parentIndex < boundary;
   return {
     single: false,
     payload: {
@@ -1543,6 +1575,7 @@ async function deleteSessionMessageRecoverably(sessionId, messageId) {
     const prepared = await preparePairedMessageDelete(sessionId, messageId);
     if (prepared.single) {
       const { target, targetFound } = prepared.resolved;
+      rememberDeletedKey(target, messageId);
       const originalLength = target.messages.length;
       target.messages = target.messages.filter((message) => message.id !== messageId);
       if (target.messages.length === originalLength) throw appError(404, 'Message not found.');
@@ -1636,6 +1669,12 @@ async function applyUpsertCompaction(mutation) {
         compaction: { ...compaction, createdAt },
         messages: suffixMessagesForCoverage(parent, compaction.snapshot.coveredMessageCount)
       };
+      if (mutation.payload.conflictBackup) {
+        const digest = mutation.payload.conflictBackup;
+        if (recordDigest(child) !== digest) throw appError(409, 'Conflicting child changed before backup.');
+        const backup = path.join(DATA_DIR, '.compaction-conflicts', childSessionId + '-' + digest.slice(7) + '.json');
+        await writeJson(backup, child);
+      }
       await writeJson(childFile, desiredChild);
       await checkpoint('upsert-compaction:after-child-write', mutation);
       child = desiredChild;
@@ -1901,6 +1940,7 @@ async function upsertCompactedSessionRecoverably(sessionId, request) {
         throw appError(409, 'Cannot compact a session with no messages.');
       }
 
+      if (child) assertConsistentCopies(parent, child);
       const throughMessage = parent.messages.at(-1);
       return {
         parentSessionId: parent.id,
@@ -1989,28 +2029,7 @@ async function upsertCompactedSessionRecoverably(sessionId, request) {
       }
     }
 
-    if (child && compactionVersion(child) === 1) {
-      if (!plan.allowLegacyConflict) {
-        const conflicts = detectCompactedCopyConflicts(parent, child);
-        if (conflicts.length > 0) {
-          throw appError(
-            409,
-            'Existing compacted copies conflict with the parent transcript and were not overwritten.',
-            {
-              code: 'legacy_conflict',
-              action: 'resolve_legacy_conflict',
-              details: {
-                conflicts,
-                resolution: {
-                  action: 'rebuild_from_parent',
-                  retry: { rebuildFromParent: true }
-                }
-              }
-            }
-          );
-        }
-      }
-    }
+    if (child && !plan.allowLegacyConflict) assertConsistentCopies(parent, child);
 
     const cutoff = snapshot.plannedCutoff;
     const parentMessages = Array.isArray(parent.messages) ? parent.messages : [];
@@ -2065,6 +2084,9 @@ async function upsertCompactedSessionRecoverably(sessionId, request) {
       parentDateDir,
       childDateDir: childFound?.dateDir || parentDateDir,
       planId: plan.id,
+      ...(child && plan.allowLegacyConflict && detectCompactedCopyConflicts(parent, child).length
+        ? { conflictBackup: recordDigest(child) }
+        : {}),
       compaction: {
         version: 2,
         memory: request.memory,

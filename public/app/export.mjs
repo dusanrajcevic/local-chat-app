@@ -41,7 +41,7 @@ function appendMessages(lines, session, messages, botName, emptyLabel = '[No mes
 function buildCompactedChatExportText(session, botName) {
   const messages = Array.isArray(session.messages) ? session.messages : [];
   const compaction = session.compaction || {};
-  if (compaction.invalidatedAt)
+  if (compaction.invalidatedAt || session.detached)
     throw new Error(
       'This summary is out of date. Rebuild it from the original chat or copy the original chat instead.'
     );

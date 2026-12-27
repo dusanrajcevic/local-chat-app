@@ -163,18 +163,14 @@ function validateCompactionRecord(compaction, { parentSessionId } = {}) {
     }
   }
 
-  if (version === COMPACTION_MEMORY_VERSION) {
-    if (compaction.invalidatedAt !== undefined) {
-      assertTimestamp(compaction.invalidatedAt, kind, 'compaction.invalidatedAt');
+  if (compaction.invalidatedAt !== undefined) {
+    assertTimestamp(compaction.invalidatedAt, kind, 'compaction.invalidatedAt');
+  }
+  if (compaction.invalidatedReason !== undefined) {
+    assertRequiredString(compaction.invalidatedReason, kind, 'compaction.invalidatedReason', 120);
+    if (compaction.invalidatedAt === undefined) {
+      throw storedDataError(kind, 'compaction.invalidatedReason requires compaction.invalidatedAt');
     }
-    if (compaction.invalidatedReason !== undefined) {
-      assertRequiredString(compaction.invalidatedReason, kind, 'compaction.invalidatedReason', 120);
-      if (compaction.invalidatedAt === undefined) {
-        throw storedDataError(kind, 'compaction.invalidatedReason requires compaction.invalidatedAt');
-      }
-    }
-  } else if (compaction.invalidatedAt !== undefined || compaction.invalidatedReason !== undefined) {
-    throw storedDataError(kind, 'legacy compaction must not contain invalidation fields');
   }
 
   assertPattern(compaction.requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.requestId');
@@ -217,6 +213,16 @@ function validateSessionRelationship(session) {
   validateCompactionRecord(session.compaction, { parentSessionId: session.parentSessionId });
 }
 
+function validateDetachEvidence(evidence) {
+  assertPlainObject(evidence, 'session', 'detached');
+  assertPattern(evidence.sharedRevision, /^rev:\d+:[a-f0-9]{64}$/, 'session', 'detached.sharedRevision', {
+    optional: true
+  });
+  assertPattern(evidence.prefixDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, 'session', 'detached.prefixDigest', {
+    optional: true
+  });
+}
+
 function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
   const kind = 'session';
   assertPlainObject(session, kind);
@@ -238,6 +244,13 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
     optional: true
   });
   validateSessionRelationship(session);
+  if (session.deletedMessageKeys !== undefined) {
+    if (session.kind !== 'normal' || !Array.isArray(session.deletedMessageKeys))
+      throw storedDataError(kind, 'invalid deletedMessageKeys');
+    for (const key of session.deletedMessageKeys)
+      assertPattern(key, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'deletedMessageKeys');
+  }
+  if (session.detached !== undefined) validateDetachEvidence(session.detached);
 
   if (!Array.isArray(session.messages)) throw storedDataError(kind, 'messages must be an array');
   const messageIds = new Set();
@@ -320,6 +333,7 @@ async function readStateDocument(filePath) {
 }
 
 module.exports = {
+  validateDetachEvidence,
   CURRENT_SCHEMA_VERSION,
   CURRENT_SESSION_SCHEMA_VERSION,
   storedDataError,

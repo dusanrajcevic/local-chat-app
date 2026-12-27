@@ -3,7 +3,7 @@ const { computeCoveredMessagesDigest, createCompactionSnapshot } = require('./co
 const {
   compactionVersion,
   computeChildRevision,
-  detectCompactedCopyConflicts,
+  assertConsistentCopies,
   verifyV2SnapshotAgainstParent
 } = require('./compaction-state');
 const { createCompactionPlan } = require('./compaction-plan-store');
@@ -12,26 +12,6 @@ const { withMutationConsistency, resolveCompactionRelationship } = require('../s
 
 function cloneMessages(messages) {
   return messages.map((message) => ({ ...message }));
-}
-
-function legacyConflictError(conflicts) {
-  return appError(
-    409,
-    'Existing compacted copies conflict with the parent transcript; rebuild from the parent before continuing.',
-    {
-      code: 'legacy_conflict',
-      action: 'resolve_legacy_conflict',
-      details: {
-        conflicts,
-        resolution: {
-          action: 'rebuild_from_parent',
-          description:
-            'Plan again with rebuildFromParent: true to replace the conflicting legacy compacted child from the parent transcript.',
-          retry: { rebuildFromParent: true }
-        }
-      }
-    }
-  );
 }
 
 async function createCompactionPlanForSession(sessionId, options = {}) {
@@ -47,12 +27,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
     }
 
     const childVersion = child ? compactionVersion(child) : null;
-    if (child) {
-      const conflicts = detectCompactedCopyConflicts(parent, child);
-      if (conflicts.length > 0 && !options.rebuildFromParent) {
-        throw legacyConflictError(conflicts);
-      }
-    }
+    if (child && !options.rebuildFromParent) assertConsistentCopies(parent, child);
 
     let boundary = null;
     let rebuildRequired = false;

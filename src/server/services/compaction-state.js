@@ -1,3 +1,4 @@
+const { appError } = require('../errors');
 const nodeCrypto = require('node:crypto');
 const { COMPACTION_MEMORY_VERSION, computeCoveredMessagesDigest } = require('./compaction-contract');
 
@@ -210,7 +211,63 @@ function compactedBoundaryIndex(parent, child) {
   return index >= 0 ? index + 1 : null;
 }
 
+function assertConsistentCopies(parent, child, { detached = false } = {}) {
+  const conflicts = detectCompactedCopyConflicts(parent, child);
+  if (!conflicts.length) return;
+  const description = detached
+    ? 'Save both versions, reconcile the conflicting messages in the archive and trash files, then retry restore.'
+    : 'Save both versions and reconcile the copies, or plan again with rebuildFromParent: true to use the parent.';
+  throw appError(409, 'Conflicting compacted messages. ' + description, {
+    code: 'legacy_conflict',
+    action: 'resolve_legacy_conflict',
+    details: {
+      conflicts,
+      resolution: detached
+        ? { action: 'reconcile_copies', description }
+        : { action: 'rebuild_from_parent', description, retry: { rebuildFromParent: true } }
+    }
+  });
+}
+
+function recordDigest(value) {
+  return 'sha256:' + nodeCrypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function detachEvidence(parent, child) {
+  // Only an unchanged, previously shared copy may be discarded after a parent deletion.
+  const consistent = detectCompactedCopyConflicts(parent, child).length === 0;
+  const boundary = compactedBoundaryIndex(parent, child);
+  return {
+    ...(consistent ? { sharedRevision: computeChildRevision(child) } : {}),
+    ...(compactionVersion(child) === 1 && boundary
+      ? { prefixDigest: recordDigest(parent.messages.slice(0, boundary)) }
+      : {})
+  };
+}
+
+function reconcileDetachedChild(parent, child, startedAt) {
+  const evidence = child.detached;
+  if (evidence?.sharedRevision !== computeChildRevision(child)) {
+    assertConsistentCopies(parent, child, { detached: true });
+  }
+  const boundary = compactedBoundaryIndex(parent, child);
+  const valid =
+    compactionVersion(child) === 2
+      ? verifyV2SnapshotAgainstParent(parent, child).valid
+      : boundary && (!evidence || evidence.prefixDigest === recordDigest(parent.messages.slice(0, boundary)));
+  if (!valid && !child.compaction.invalidatedAt) {
+    child.compaction.invalidatedAt = startedAt;
+    child.compaction.invalidatedReason = 'parent-changed-while-detached';
+  }
+  child.messages = suffixMessagesForCoverage(parent, boundary ?? 0);
+  delete child.detached;
+}
+
 module.exports = {
+  assertConsistentCopies,
+  detachEvidence,
+  recordDigest,
+  reconcileDetachedChild,
   childRevisionMatches,
   compactedBoundaryIndex,
   compactionVersion,
