@@ -255,6 +255,7 @@ test('content composer renders load-past modal, searches, loads export, and past
   document.querySelector('[data-local-chat-session-id="chat_beta"]').click();
 
   await waitFor(() => document.querySelector('#prompt').value === 'Exported Beta transcript');
+  await waitFor(() => !document.querySelector('#local-chat-load-past-modal'));
   assert.equal(activeExports.length, 1);
   assert.equal(activeExports[0][1], 'chat_beta');
   assert.deepEqual(scheduledRefreshes, [true]);
@@ -442,6 +443,7 @@ test('content composer load past inserts exact multiline repeated and hostile ex
   await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_child"]'));
   document.querySelector('[data-local-chat-session-id="chat_child"]').click();
   await waitFor(() => document.querySelector('#prompt').value === transcript);
+  await waitFor(() => !document.querySelector('#local-chat-load-past-modal'));
 
   assert.equal(document.querySelector('#prompt').value, transcript);
   assert.equal(document.querySelector('#local-chat-load-past-modal'), null);
@@ -490,6 +492,7 @@ test('content composer load past offers a budget adjustment for oversize export 
   );
   retryDialog.querySelector('[data-local-chat-dialog-submit]').click();
   await waitFor(() => document.querySelector('#prompt').value === transcript);
+  await waitFor(() => !document.querySelector('#local-chat-load-past-modal'));
 
   assert.equal(activeExports.length, 1);
   assert.equal(document.querySelector('#prompt').value, transcript);
@@ -570,6 +573,7 @@ test('content composer load past preserves an older v1 export with no tail exact
   await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_v1"]'));
   document.querySelector('[data-local-chat-session-id="chat_v1"]').click();
   await waitFor(() => document.querySelector('#prompt').value === v1Text);
+  await waitFor(() => !document.querySelector('#local-chat-load-past-modal'));
 
   assert.equal(document.querySelector('#prompt').value, v1Text);
   assert.match(v1Text, /Messages after compaction:/);
@@ -644,4 +648,86 @@ test('a new pasted attachment aborts continuation without deleting text or click
   await assert.rejects(controller.replaceComposerWithText('Continuation'), /attachment/i);
   assert.ok(document.querySelector('[data-attachment]'));
   assert.equal(input.value, 'Continuation');
+});
+
+const literalContinuation = ['Repeated', 'Repeated', '```js', '  const x = "<img onerror=alert(1)>";', '```', ''].join(
+  '\n'
+);
+
+for (const change of ['truncate', 'empty', 'whitespace', 'late edit', 'late attachment', 'disconnected']) {
+  test(`continuation verification rejects ${change} without recovery writes`, async () => {
+    installComposerDom('<form><textarea id="prompt"></textarea></form>');
+    const input = document.querySelector('textarea');
+    let inputEvents = 0;
+    input.addEventListener('input', () => {
+      inputEvents++;
+      if (change === 'truncate') input.value = input.value.slice(0, 5);
+      if (change === 'empty') input.value = '';
+      if (change === 'whitespace') input.value = input.value.replace('  ', ' ');
+    });
+    const { controller } = createController({
+      sleep: async () => {
+        if (!inputEvents) return;
+        if (change === 'late edit') input.value += 'My own text';
+        if (change === 'late attachment')
+          input.insertAdjacentHTML('afterend', '<div data-attachment>Pasted text</div>');
+        if (change === 'disconnected') input.remove();
+      }
+    });
+    await assert.rejects(controller.replaceComposerWithText(literalContinuation), /complete|composer|attachment/i);
+    assert.equal(inputEvents, 1);
+    if (change === 'late edit') assert.equal(input.value, literalContinuation + 'My own text');
+  });
+}
+
+for (const key of ['claude', 'gemini', 'chatgpt', 'deepseek']) {
+  test(`${key} verifies complete literal contenteditable paste and refuses partial acceptance`, async (t) => {
+    installComposerDom('<form><div contenteditable="true" id="prompt-textarea"></div></form>');
+    const input = document.querySelector('[contenteditable]');
+    const { controller } = createController({ providerInfo: () => ({ key }) });
+    global.DataTransfer = class {
+      setData(type, value) {
+        this[type] = value;
+      }
+    };
+    global.ClipboardEvent = class extends window.Event {
+      constructor(type, options) {
+        super(type, options);
+        this.clipboardData = options.clipboardData;
+      }
+    };
+    t.after(() => {
+      delete global.DataTransfer;
+      delete global.ClipboardEvent;
+    });
+    let partial = true;
+    input.addEventListener('paste', (event) => {
+      event.preventDefault();
+      const text = event.clipboardData['text/plain'];
+      input.textContent = partial ? text.slice(0, 8) : text.replaceAll('\r\n', '\n');
+    });
+    await assert.rejects(controller.replaceComposerWithText(literalContinuation), /complete/i);
+    assert.equal(input.textContent, 'Repeated');
+    partial = false;
+    input.textContent = '';
+    await controller.replaceComposerWithText(literalContinuation.replaceAll('\n', '\r\n'));
+    assert.equal(input.textContent, literalContinuation);
+    assert.equal(input.children.length, 0);
+  });
+}
+
+test('an empty Load past export cannot trigger explicit draft deletion', async () => {
+  installComposerDom('<form><textarea id="prompt">Draft</textarea></form>');
+  const chromeApi = createChromeMock({
+    LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_empty' }] },
+    LOAD_LOCAL_CHAT_EXPORT: { ok: true, text: '' }
+  });
+  const { controller, activeExports, toasts } = createController({ chromeApi });
+  controller.openLoadPastModal();
+  await waitFor(() => document.querySelector('[data-local-chat-session-id]'));
+  document.querySelector('[data-local-chat-session-id]').click();
+  await waitFor(() => toasts.length);
+  assert.equal(document.querySelector('textarea').value, 'Draft');
+  assert.equal(activeExports.length, 0);
+  assert.match(toasts[0].message, /empty/i);
 });

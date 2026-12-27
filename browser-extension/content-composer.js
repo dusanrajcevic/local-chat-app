@@ -17,6 +17,7 @@
     composerReadyPollMs: 150,
     modalSearchDebounceMs: 260,
     composerClearSettleMs: 180,
+    continuationSettleMs: 350,
     contextBudgetTokens: 128000
   });
   const CONTINUATION_ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
@@ -751,6 +752,7 @@
         await clearComposerForLocalChatLoad();
         return true;
       }
+      if (typeof text !== 'string' || !text.trim()) throw new Error('The continuation export is empty.');
       const input = await waitForComposerInput();
       const composer = findComposerContainer({ visibleOnly: true });
       checkContinuationComposer(input, composer);
@@ -760,8 +762,15 @@
       checkEmpty();
       input.focus();
       checkEmpty();
+      if (document.activeElement !== input) throw new Error('Could not focus the composer.');
       insertContinuation(input, text, checkEmpty);
+      // Controlled editors may truncate, rerender or convert the paste after the input event.
+      await sleep(config.continuationSettleMs);
       checkContinuationComposer(input, composer, true);
+      const normalizeLineEndings = (value) => value.replace(/\r\n?/g, '\n');
+      if (normalizeLineEndings(rawComposerText(input)) !== normalizeLineEndings(text)) {
+        throw new Error('Could not verify the complete continuation. Check the textbox before sending.');
+      }
       return true;
     }
 
@@ -904,7 +913,8 @@
           if (!exportResponse?.ok)
             throw new Error(exportResponse?.error || 'Could not load the selected conversation.');
 
-          await replaceComposerWithText(exportResponse.text || '', {
+          if (!exportResponse.text) throw new Error('The continuation export is empty.');
+          await replaceComposerWithText(exportResponse.text, {
             budgetTokens: exportResponse.context?.budgetTokens
           });
           setActiveSessionFromExport(exportResponse, sessionId);

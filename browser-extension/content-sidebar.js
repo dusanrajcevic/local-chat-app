@@ -1136,7 +1136,8 @@
         localSidebarLastFetchAt = 0;
 
         const title = response.session?.title || response.sessionTitle || fallbackTitle;
-        const exportText = String(response.text || '');
+        const exportText = response.text;
+        if (!exportText) throw new Error('The continuation export is empty.');
 
         try {
           await replaceComposerWithText(exportText, {
