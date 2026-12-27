@@ -389,6 +389,7 @@ test('content sidebar mounts inside the current ChatGPT conversation scroll host
   const scrollHost = document.querySelector('[data-app-action-sidebar-scroll]');
   assert.ok(panel);
   assert.equal(panel.parentElement, scrollHost);
+  assert.equal(panel.classList.contains('local-chat-sidebar-scrollable'), false);
   assert.equal(scrollHost.firstElementChild, panel);
   assert.match(panel.textContent, /Local chats/);
   assert.match(panel.textContent, /Alpha/);

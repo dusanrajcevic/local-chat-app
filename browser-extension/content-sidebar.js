@@ -852,6 +852,7 @@
   `;
 
       // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const panelScrollTop = panel.scrollTop;
       const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
       const folderKey = localSidebarSelectedFolderId || '';
       const scrollTop = previousList?.dataset.folderKey === folderKey ? previousList.scrollTop : 0;
@@ -886,6 +887,7 @@
     </div>
   `;
       if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
+      if (panelScrollTop) panel.scrollTop = panelScrollTop;
     }
 
     function refreshCompactionUi() {
@@ -947,6 +949,12 @@
       if (!panel) {
         panel = document.createElement('div');
         panel.className = 'local-chat-sidebar-panel';
+        if (['claude', 'gemini'].includes(providerInfo().key)) {
+          panel.classList.add('local-chat-sidebar-scrollable');
+          panel.tabIndex = 0;
+          panel.setAttribute('role', 'region');
+          panel.setAttribute('aria-label', 'Local folders and chats');
+        }
         panel.setAttribute(LOCAL_SIDEBAR_MARKER, 'true');
         panel.addEventListener('pointerdown', handleLocalPinSelectInteractionEvent, true);
         panel.addEventListener('mousedown', handleLocalPinSelectInteractionEvent, true);
@@ -981,10 +989,39 @@
         hiddenSections.find((section) => section.parentElement === root) || hiddenSections[0] || null;
 
       if (insertionTarget?.parentElement) {
-        insertionTarget.parentElement.insertBefore(panel, insertionTarget);
+        if (panel.nextSibling !== insertionTarget) insertionTarget.parentElement.insertBefore(panel, insertionTarget);
       } else if (panel.parentElement !== root) {
         root.appendChild(panel);
       }
+    }
+
+    function fitScrollableSidebar(panel) {
+      if (!panel.classList.contains('local-chat-sidebar-scrollable')) return;
+
+      // Claude and Gemini can clip the history area below their own navigation.
+      // Fit the panel inside the viewport and any smaller clipping ancestors.
+      const rect = panel.getBoundingClientRect();
+      let bottom = window.innerHeight;
+      for (let node = panel.parentElement; node && node !== document.body; node = node.parentElement) {
+        if (window.getComputedStyle(node).overflowY !== 'visible' && node.clientHeight) {
+          bottom = Math.min(bottom, node.getBoundingClientRect().top + node.clientTop + node.clientHeight);
+        }
+      }
+
+      // Leave room for provider controls following the history in normal flow.
+      let footerHeight = 0;
+      for (let next = panel.nextElementSibling; next; next = next.nextElementSibling) {
+        const sibling = next.getBoundingClientRect();
+        if (
+          sibling.height &&
+          sibling.top >= rect.bottom &&
+          !['absolute', 'fixed'].includes(window.getComputedStyle(next).position)
+        ) {
+          footerHeight = Math.max(footerHeight, sibling.bottom - rect.bottom);
+        }
+      }
+      const reserved = Math.ceil(window.innerHeight - bottom + Math.max(0, rect.top) + footerHeight + 8);
+      if (reserved < window.innerHeight) panel.style.maxHeight = `calc(100dvh - ${reserved}px)`;
     }
 
     function renderLocalSidebarReplacement() {
@@ -1010,6 +1047,7 @@
         localSidebarLastFetchAt > 0 && Date.now() - localSidebarLastFetchAt < LOCAL_SIDEBAR_REFRESH_MS;
 
       if (!force && hasRenderedContent && cacheIsFresh && !localSidebarError) {
+        fitScrollableSidebar(panel);
         return;
       }
 
@@ -1022,6 +1060,7 @@
       } catch {}
 
       renderLocalSidebarPanel(panel);
+      fitScrollableSidebar(panel);
       updateLoadPastControls();
     }
 

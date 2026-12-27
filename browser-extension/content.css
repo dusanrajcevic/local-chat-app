@@ -698,6 +698,17 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
     sans-serif;
 }
 
+.local-chat-sidebar-panel.local-chat-sidebar-scrollable {
+  min-height: 0;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.local-chat-sidebar-scrollable > * {
+  flex-shrink: 0;
+}
+
 .local-chat-sidebar-header,
 .local-chat-sidebar-section-row {
   display: flex;
