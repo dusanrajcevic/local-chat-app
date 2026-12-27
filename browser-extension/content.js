@@ -425,6 +425,7 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
   markers: LocalChatContentDom.markers,
   normalizeText,
   providerInfo,
+  currentProviderAdapter: LocalChatContentDom.currentProviderAdapter,
   isVisibleElement,
   findMessageContainer,
   inferSender,

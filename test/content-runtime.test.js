@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 
+const autosave = require('../browser-extension/content-autosave');
 const runtime = require('../browser-extension/content-runtime');
 const contentDom = require('../browser-extension/content-dom');
 
@@ -111,6 +112,7 @@ function createController(overrides = {}, options = {}) {
   const controller = runtime.createRuntimeController(
     {
       markers: contentDom.markers,
+      currentProviderAdapter: contentDom.currentProviderAdapter,
       normalizeText: contentDom.normalizeText,
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       isVisibleElement: visible,
@@ -351,6 +353,87 @@ test('content runtime places Gemini Save local beside the copy component instead
   assert.equal(controller.saveButtonForCopyButton(copyButton), saveButton);
 });
 
+test('ChatGPT waits through thinking and resumed text with Copy visible, then saves once', async () => {
+  installRuntimeDom(`
+    <main data-content-search-turn-key="turn-1">
+      <article data-content-search-unit-key="turn-1:assistant">
+        <div data-markdown-text-style="assistant-message">First part of the answer.</div>
+        <div role="group" aria-label="Response actions">
+          <button data-testid="copy-turn-action-button" aria-label="Copy response">Copy</button>
+        </div>
+      </article>
+      <span class="result-thinking"></span>
+    </main>
+    <button data-testid="stop-button" disabled aria-label="Stop"></button>
+  `);
+  const answer = document.querySelector('article');
+  const body = answer.firstElementChild;
+  const saved = [];
+  const completion = autosave.createAutosaveController(
+    {
+      providerInfo: contentDom.providerInfo,
+      assistantContentSignature: contentDom.assistantContentSignature,
+      hasStreamingMarker: contentDom.hasStreamingMarker,
+      isVisibleElement: visible,
+      isDisabledControl: (button) => button.disabled,
+      extractMessageText: () => body.textContent,
+      sendLocalChatMessage: async ({ text }) => {
+        saved.push(text);
+        return {};
+      },
+      sleep: async () => {}
+    },
+    { autoAssistantSaveDelayMs: 0 }
+  );
+  const { controller } = createController({
+    deps: {
+      isProviderActionBarControl: contentDom.isProviderActionBarControl,
+      providerActionBarForControl: contentDom.providerActionBarForControl,
+      providerActionBarSaveTargets: contentDom.providerActionBarSaveTargets
+    },
+    autosaveController: completion
+  });
+  controller.setStateForTest({
+    localChatAppAvailable: true,
+    localChatAppAvailabilityLoaded: true,
+    localChatAutoSendEnabled: true,
+    autoSendPreferenceLoaded: true
+  });
+  completion.armAssistantAutoSave('Explain this in detail');
+  const saveButton = () => document.querySelector(`[${contentDom.markers.EXT_MARKER}]`);
+  const stop = document.querySelector('[data-testid="stop-button"]');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'Stop remains active even during a pause');
+  stop.remove();
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'a sibling thinking indicator blocks completion');
+  document.querySelector('.result-thinking').remove();
+  const turn = answer.parentElement;
+  turn.setAttribute('data-is-streaming', 'true');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'the outer turn can also report streaming');
+  turn.removeAttribute('data-is-streaming');
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'the pause does not count towards stability');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.ok(saveButton());
+  body.append(' The answer continues.');
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'resuming generation retracts the pending control');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved, []);
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  controller.injectButtons();
+  assert.ok(saveButton());
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved, ['First part of the answer. The answer continues.']);
+});
+
 test('content runtime keeps provider completion toolbars visible and forwards completion to autosave', () => {
   installRuntimeDom(
     `
@@ -533,7 +616,10 @@ test('content runtime only performs completion checks for the newest assistant t
 
   const newestTurn = document.querySelector('[data-testid="conversation-turn-3"]');
   assert.equal(document.querySelectorAll(`[${contentDom.markers.EXT_MARKER}]`).length, 3);
-  assert.equal(readinessCalls.length, 1, 'historical assistant messages should not be reparsed');
+  assert.deepEqual(
+    readinessCalls.map((call) => call.container),
+    [newestTurn, newestTurn]
+  );
   assert.equal(readinessCalls[0].container, newestTurn);
   assert.deepEqual(readinessCalls[0].options, { assumeNewest: true });
   assert.ok(assistantScheduleCalls.every((call) => call[0] === newestTurn));

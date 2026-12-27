@@ -176,17 +176,24 @@
     function isGenerationStopControl(button) {
       if (!button || button.nodeType !== Node.ELEMENT_NODE) return false;
       if (!button.matches?.('button, [role="button"]')) return false;
-      if (!isVisibleElement(button) || isDisabledControl(button)) return false;
       if (hasAnyMarker(button)) return false;
+      // ChatGPT can temporarily disable Stop or localize its label while thinking.
+      if (button.matches('[data-testid="stop-button"]') && providerInfo().key === 'chatgpt')
+        return isVisibleElement(button);
+      if (isDisabledControl(button)) return false;
 
       const label = buttonLabel(button);
       if (!label) return false;
       if (/(copy|close|dismiss|remove|delete|attach|upload|file|new chat|new session)/i.test(label)) return false;
 
       if (/\b(stop generating|stop response|stop streaming|interrupt response|stop generation)\b/i.test(label))
-        return true;
+        return isVisibleElement(button);
 
-      return /^\s*(stop|cancel|interrupt)\s*$/i.test(label) && Boolean(findComposerContainerNear(button));
+      return (
+        /^\s*(stop|cancel|interrupt)\s*$/i.test(label) &&
+        isVisibleElement(button) &&
+        Boolean(findComposerContainerNear(button))
+      );
     }
 
     function hasVisibleGenerationStopControl() {
@@ -235,14 +242,24 @@
       if (!container) return false;
       if (inferSender(container) !== 'bot') return true;
 
+      if (
+        options.providerCompletionSignal ? hasStreamingMarker(container) : hasActiveGenerationSignal(container, options)
+      ) {
+        assistantCompletionStates.delete(container);
+        return false;
+      }
+
       const signature = assistantContentSignature(container);
-      if (!signature) return false;
+      if (!signature) {
+        assistantCompletionStates.delete(container);
+        return false;
+      }
 
       // Some providers only expose their native message action toolbar after
       // the assistant response has completed. When the runtime passes that
       // provider-declared completion signal, trust it once no streaming marker
       // remains instead of applying the generic stability/stop-button heuristic.
-      if (options.providerCompletionSignal && !hasStreamingMarker(container)) {
+      if (options.providerCompletionSignal) {
         assistantCompletionStates.set(container, { signature, stableSince: Date.now() });
         return true;
       }
@@ -253,11 +270,6 @@
       if (!state || state.signature !== signature) {
         state = { signature, stableSince: now };
         assistantCompletionStates.set(container, state);
-        return false;
-      }
-
-      if (hasActiveGenerationSignal(container, options)) {
-        state.stableSince = now;
         return false;
       }
 
@@ -375,6 +387,8 @@
           if (scheduledArmId !== assistantAutoSaveArmId) return;
           if (!document.documentElement.contains(container) || !document.documentElement.contains(button)) return;
 
+          // Finish the render delay before the final check and slot reservation.
+          await sleep(120);
           const isComplete = await waitForAssistantMessageCompletion(container, options);
           if (!isAutoSendEnabled()) return;
           if (
@@ -392,8 +406,6 @@
           if (!reserveAssistantAutoSaveSlot()) return;
           attemptedAssistantContainers.add(container);
 
-          await sleep(120);
-          if (!isAutoSendEnabled()) return;
           await saveContainer(container, button, copyButton, { auto: true });
         } finally {
           pendingAssistantContainers.delete(container);

@@ -70,6 +70,7 @@
     const inferSender = deps.inferSender || (() => 'bot');
     const isCopyButton = deps.isCopyButton || (() => false);
     const isNestedContentCopyButton = deps.isNestedContentCopyButton || (() => false);
+    const currentProviderAdapter = deps.currentProviderAdapter || (() => ({}));
     const isProviderActionBarControl = deps.isProviderActionBarControl || (() => false);
     const providerActionBarForControl = deps.providerActionBarForControl || (() => null);
     const providerActionBarSaveTargets = deps.providerActionBarSaveTargets || (() => []);
@@ -827,20 +828,12 @@
         .filter((target) => {
           if (target.sender !== 'bot') return true;
 
-          // Existing controls belong to already-processed messages. Avoid repeatedly
-          // parsing every historical assistant response on each ChatGPT DOM mutation.
-          if (saveButtonForCopyButton(target.copyButton)) return true;
+          if (!target.isNewestAssistant || target.hasNewerUserTurn) return true;
 
-          // Providers stream the newest assistant turn. Historical turns can receive
-          // their controls immediately; only the newest one needs stability checks.
-          if (!target.isNewestAssistant) return true;
-
-          // Some providers expose their message action toolbar only once the
-          // response is complete. Treat that provider-declared toolbar as a
-          // completion signal so the manual Save local control appears with
-          // the native Copy action instead of waiting for a second stability
-          // polling cycle.
-          if (isProviderActionBarControl(target.copyButton)) return true;
+          // A turn can resume after its toolbar and even our Save button appear.
+          // Only providers with a definitive toolbar can skip further checks.
+          if (currentProviderAdapter().actionBarCompletionSignal && isProviderActionBarControl(target.copyButton))
+            return true;
 
           return Boolean(
             autosaveController()?.isAssistantMessageReadyForButton?.(target.container, { assumeNewest: true })
@@ -904,7 +897,8 @@
           insertionAnchor.insertAdjacentElement('afterend', saveButton);
         }
 
-        const providerCompletionSignal = Boolean(keepProviderActionBarVisible(copyButton));
+        const actionBar = keepProviderActionBarVisible(copyButton);
+        const providerCompletionSignal = Boolean(actionBar && currentProviderAdapter().actionBarCompletionSignal);
 
         if (sender === 'bot' && isNewestAssistant && !hasNewerUserTurn) {
           autosaveController()?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {

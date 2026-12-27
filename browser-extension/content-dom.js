@@ -320,8 +320,6 @@
   }
 
   function isProviderActionBarControl(startNode) {
-    const adapter = currentProviderAdapter();
-    if (!adapter.actionBarCompletionSignal) return false;
     return Boolean(providerActionBarForControl(startNode));
   }
 
@@ -819,9 +817,11 @@
     const adapter = currentProviderAdapter();
     const selectors = adapter.streamingSelectors || [];
     const ancestorSelectors = adapter.streamingAncestorSelectors || [];
+    // ChatGPT renders thinking indicators alongside the answer in some layouts.
+    const turn = adapter.streamingTurnSelector && container.closest(adapter.streamingTurnSelector);
     return (
-      matchesAny(container, selectors) ||
-      hasDescendantMatching(container, selectors) ||
+      matchesAny(turn || container, selectors) ||
+      hasDescendantMatching(turn || container, selectors) ||
       Boolean(closestMatching(container, ancestorSelectors))
     );
   }
