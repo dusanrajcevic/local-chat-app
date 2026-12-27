@@ -40,6 +40,7 @@ Current hardening includes:
 - `state.mjs`: initial state, DOM element lookup, formatting helpers, and sender-name helpers;
 - `render.mjs`: folder/session/trash/message rendering and sidebar state;
 - `message-navigator.mjs`: right-side user-message markers, hover/focus previews, active-turn tracking, and jump navigation;
+- `compaction-copies.mjs` compares parent and compacted message copies for web export, server export and compaction planning.
 - `export.mjs`: deterministic continuation-context assembly and measurement shared with the server exporter, including v1/v2 validated summaries, optional pinned/retrieved sections, retained parent history from the verified cutoff, stale-coverage rejection, and separate full-archive support;
 - `modals.mjs`: shared edit/prompt/search dialog state, focus containment, and focus restoration;
 - `clipboard.mjs`: chat/message Markdown copy helpers and fenced-code copying;
@@ -70,7 +71,7 @@ The extension is split into:
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
 - `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, and session-selection behavior;
-- `content-composer.js`: composer detection, transcript insertion, pasted-text attachment fallbacks, Load past conversations modal/search behavior, draft protection, context-budget measurement/dialog, and top active-folder controls;
+- `content-composer.js`: composer detection, transcript insertion, attachment checks, verified insertion and conditional session activation, Load past conversations modal/search behavior, draft protection, context-budget measurement/dialog, and top active-folder controls;
 - `content-runtime.js`: local-app availability checks, auto-save toggle state/UI, Save local button target selection/injection, and content-script runtime scheduling;
 - `content.js`: small bootstrap/coordinator that wires the DOM, message-save, autosave, sidebar, composer, compaction workflow, and runtime modules together;
 - `popup.*`: loopback local API URL and pairing-code configuration.
@@ -117,7 +118,7 @@ The repo now has public-portfolio quality gates:
 - Prettier config in `.prettierrc.json` with `.prettierignore` for generated/runtime artifacts.
 - `npm run verify` runs linting, format checks, syntax checks, unit/jsdom tests, the required web Playwright smoke test, the real browser-extension compaction E2E workflow, and a packaged-Electron launch smoke test built with `electron-builder --dir`.
 - `e2e/playwright-smoke.mjs` starts the real local server against an isolated temporary data directory and drives the actual web UI in Chromium, including accessible-name/ARIA checks and modal focus containment/restoration.
-- `e2e/compaction-workflow.mjs` loads the real Manifest V3 extension in an isolated Chromium profile, pairs it to an isolated server, and drives the compact/continue/export/render/lifecycle plus malformed-response and cancellation paths against a controlled ChatGPT fixture.
+- `e2e/compaction-workflow.mjs` loads the real Manifest V3 extension in an isolated Chromium profile, pairs it to an isolated server, and drives the compact/continue/export/render/lifecycle plus malformed-response and cancellation paths against a controlled ChatGPT fixture. Load past coverage checks exact text, drafts, attachments, partial insertion, stale exports, competing selections and subsequent autosave routing.
 - The required smoke test fails when Chromium is unavailable and also rejects uncaught page errors, browser `console.error` messages, and failed network requests.
 - `npm run test:smoke:optional` is available only for lightweight local development where a missing browser may be skipped.
 - CI installs Chromium with Playwright and runs `xvfb-run -a npm run verify` on Linux so the packaged Electron smoke test has a display; it never uses the optional smoke command.

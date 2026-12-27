@@ -1,6 +1,6 @@
 const { appError } = require('../errors');
 const { botNameForSession, summarizeSession } = require('./session-format');
-const { verifyV2SnapshotAgainstParent } = require('./compaction-state');
+const { assertConsistentCopies, verifyV2SnapshotAgainstParent } = require('./compaction-state');
 const { renderCompactionMemoryMarkdown, validateCompactionMemory } = require('./compaction-contract');
 
 const CONTINUATION_ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
@@ -254,6 +254,7 @@ function resolveCompactionCoverage(session, options, version) {
       if (!verification.valid) {
         throw staleSummaryError(session, verification.reason || 'invalid-coverage');
       }
+      assertConsistentCopies(parent, session);
       coveredCount = verification.coveredMessageCount;
       retainedMessages = parent.messages.slice(coveredCount);
     }
@@ -283,6 +284,7 @@ function resolveCompactionCoverage(session, options, version) {
     const boundaryIndex = parent.messages.findIndex((message) => message.id === compaction.throughMessageId);
     if (boundaryIndex < 0) throw staleSummaryError(session, 'boundary-mismatch');
     if (boundaryIndex + 1 !== sourceCount) throw staleSummaryError(session, 'coverage-mismatch');
+    assertConsistentCopies(parent, session);
     coveredCount = boundaryIndex + 1;
     retainedMessages = parent.messages.slice(coveredCount);
   }

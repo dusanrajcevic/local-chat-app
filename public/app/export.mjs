@@ -1,3 +1,5 @@
+import { detectCompactedCopyConflicts } from './compaction-copies.mjs';
+
 const CONTINUATION_ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
 const DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS = 128_000;
 const CONTINUATION_CONTEXT_END = '===== END PREVIOUS CONVERSATION CONTEXT =====';
@@ -494,6 +496,16 @@ function validateV2SnapshotShape(session, snapshot) {
   return snapshot;
 }
 
+function verifiedRetainedMessages(parent, session, coveredCount) {
+  if (detectCompactedCopyConflicts(parent, session).length) {
+    throw Object.assign(new Error('Conflicting compacted messages. Save both versions and reconcile the copies.'), {
+      code: 'legacy_conflict',
+      action: 'resolve_legacy_conflict'
+    });
+  }
+  return parent.messages.slice(coveredCount);
+}
+
 function resolveCompactionCoverage(session, options, version) {
   const compaction = session.compaction || {};
   if (compaction.invalidatedAt || session.detached) {
@@ -533,7 +545,7 @@ function resolveCompactionCoverage(session, options, version) {
       }
       if (digest !== snapshot.coveredDigest) throw staleSummaryError(session, 'digest-mismatch');
       coveredCount = snapshot.coveredMessageCount;
-      retainedMessages = parent.messages.slice(coveredCount);
+      retainedMessages = verifiedRetainedMessages(parent, session, coveredCount);
     }
 
     return {
@@ -562,7 +574,7 @@ function resolveCompactionCoverage(session, options, version) {
     if (boundaryIndex < 0) throw staleSummaryError(session, 'boundary-mismatch');
     if (boundaryIndex + 1 !== sourceCount) throw staleSummaryError(session, 'coverage-mismatch');
     coveredCount = boundaryIndex + 1;
-    retainedMessages = parent.messages.slice(coveredCount);
+    retainedMessages = verifiedRetainedMessages(parent, session, coveredCount);
   }
 
   return {

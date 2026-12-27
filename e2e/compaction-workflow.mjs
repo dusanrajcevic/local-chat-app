@@ -93,6 +93,154 @@ async function assertNoCompactedChild(baseUrl, parentId) {
   assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
 }
 
+async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
+  const post = (url, body, method = 'POST') => apiJson(baseUrl, url, { method, body: JSON.stringify(body) });
+  const append = (id, text) => post(`/api/sessions/${id}/messages`, { sender: 'me', text });
+  const literal = [
+    '```js',
+    '  const value = "<img src=x onerror=alert(1)>";',
+    '```',
+    '[link](javascript:alert(1))'
+  ].join('\n');
+  await append(childId, literal);
+  await append(childId, literal);
+  const expected = await apiJson(baseUrl, `/api/sessions/${childId}/export`);
+  assert.equal(expected.text.split(literal).length, 3);
+  const large = await post('/api/sessions', { title: 'Over budget fixture' });
+  await append(large.id, 'Large context '.repeat(40000));
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  const failures = monitorBrowserFailures(page);
+  await page.goto(PROVIDER_URL);
+  await page.locator('#conversation').evaluate((node) => node.replaceChildren());
+  const input = page.locator('#prompt-textarea');
+  const opener = page.getByRole('button', { name: 'Load past conversations' });
+  const modal = page.locator('#local-chat-load-past-modal');
+  const select = (id) => modal.locator(`[data-local-chat-session-id="${id}"]`).click();
+  const sidebar = (id) => page.locator(`button.local-chat-sidebar-chat[data-local-sidebar-session-id="${id}"]`);
+  const active = async (id) => {
+    await page.locator(`button.local-chat-sidebar-chat.active[data-local-sidebar-session-id="${id}"]`).waitFor();
+    assert.equal((await apiJson(baseUrl, '/api/active-session')).sessionId, id);
+  };
+  const error = async (pattern) => {
+    await page.locator('#local-chat-save-toast.error.show[role="status"]').filter({ hasText: pattern }).waitFor();
+    await active(originalId);
+  };
+  await active(originalId);
+  await input.fill('Keep this draft');
+  await opener.click();
+  await select(childId);
+  await error(/draft/i);
+  assert.equal(await input.inputValue(), 'Keep this draft');
+  await page.keyboard.press('Escape');
+  assert.ok(await opener.evaluate((node) => document.activeElement === node));
+  await input.fill('');
+  await page.locator('#composer').evaluate((form) => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.setAttribute('aria-label', 'Remove pasted text attachment');
+    chip.textContent = 'Pasted text';
+    chip.onclick = () => chip.remove();
+    form.append(chip);
+  });
+  await opener.click();
+  await select(childId);
+  await error(/attachment/i);
+  const chip = page.locator('[aria-label="Remove pasted text attachment"]');
+  assert.ok(await chip.isVisible());
+  assert.equal(await input.inputValue(), '');
+  await page.keyboard.press('Escape');
+  await chip.click();
+
+  await opener.click();
+  await select(large.id);
+  await page.locator('#local-chat-context-budget-modal [data-local-chat-dialog-cancel]').click();
+  await error(/too large/i);
+  assert.equal(await input.inputValue(), '');
+  assert.ok(await modal.isVisible());
+  await input.evaluate((node) =>
+    node.addEventListener(
+      'input',
+      () => {
+        setTimeout(() => {
+          node.value = node.value.slice(0, 40);
+        }, 50);
+      },
+      { once: true }
+    )
+  );
+  await select(childId);
+  await error(/complete continuation/i);
+  assert.equal(await input.inputValue(), expected.text.slice(0, 40));
+  await page.keyboard.press('Escape');
+  await input.fill('');
+
+  // Switch in another client while the provider is settling. The conditional
+  // activation must leave that selection intact even if the sidebar is stale.
+  await opener.click();
+  await select(childId);
+  await page.waitForFunction(() => document.querySelector('#prompt-textarea').value.length > 40);
+  await post('/api/active-session', { sessionId: parent.id }, 'PUT');
+  await page
+    .locator('#local-chat-save-toast.error.show')
+    .filter({ hasText: /session changed/i })
+    .waitFor();
+  await page.keyboard.press('Escape');
+  await refreshExtensionSidebar(page);
+  await active(parent.id);
+  await input.fill('');
+
+  await opener.click();
+  await select(childId);
+  await modal.waitFor({ state: 'detached' });
+  assert.equal(await input.inputValue(), expected.text);
+  assert.ok(await input.evaluate((node) => document.activeElement === node));
+  await active(childId);
+  assert.equal(await page.locator('#conversation').textContent(), '');
+
+  await input.fill('');
+  await page.locator('#conversation').evaluate((node) => {
+    node.innerHTML = '<article><div>Can you explain the pasted text?</div></article>';
+  });
+  await sidebar(originalId).click();
+  await active(originalId);
+  assert.equal(await input.inputValue(), (await apiJson(baseUrl, `/api/sessions/${originalId}/export`)).text);
+  await input.fill('');
+  await post(
+    `/api/sessions/${parent.id}/messages/${parent.messages[0].id}`,
+    { text: 'Invalidate the covered prefix' },
+    'PATCH'
+  );
+  const stale = await fetch(`${baseUrl}/api/sessions/${childId}/export`);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, 'compaction_invalidated');
+  await opener.click();
+  await select(childId);
+  await error(/out of date/i);
+  assert.equal(await input.inputValue(), '');
+  await page.keyboard.press('Escape');
+  await page.locator('#local-chat-save-toast.show').waitFor({ state: 'detached' });
+  await sidebar(childId).click();
+  await error(/out of date/i);
+  assert.equal(await input.inputValue(), '');
+  const prompt = 'Check the original autosave destination after the failed load.';
+  await input.fill(prompt);
+  await page.locator('#send-button').click();
+  const saved = await pollUntil(
+    () => apiJson(baseUrl, `/api/sessions/${originalId}`),
+    (session) => session.messages.at(-1)?.text === 'Continuation response for: ' + prompt,
+    { label: 'autosave after failed continuation' }
+  );
+  assert.equal(saved.messages.at(-2).text, prompt);
+  assert.ok(
+    !(await apiJson(baseUrl, `/api/sessions/${childId}`)).messages.some((message) => message.text.includes(prompt))
+  );
+  await active(originalId);
+  assert.deepEqual(failures, []);
+  await page.close();
+}
+
 async function stopServer(serverProcess) {
   if (serverProcess.exitCode !== null) return;
   serverProcess.kill('SIGTERM');
@@ -400,6 +548,9 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       /No compacted session was created/i
     );
     await assertNoCompactedChild(baseUrl, cancelledParent.id);
+
+    await localPage.close();
+    await exerciseLoadPast(context, baseUrl, cancelledParent.id, parent, childId);
 
     assert.deepEqual(providerFailures, [], `Provider browser failures:\n${providerFailures.join('\n')}`);
     assert.deepEqual(localFailures, [], `Local app browser failures:\n${localFailures.join('\n')}`);

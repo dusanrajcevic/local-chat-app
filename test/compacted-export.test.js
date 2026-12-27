@@ -545,3 +545,48 @@ test('shared web clipboard writes the exact compacted continuation text and reje
   assert.match(v1Writes[0], /Messages after compaction:/);
   assert.match(v1Writes[0], /\[No messages after compaction\]/);
 });
+
+test('divergent V1 continuation rejects the same edited copy as planning without modifying either archive', async () => {
+  const { findSessionFile, writeJson } = require('../src/server/storage/file-store');
+  const { parent, child } = await createV1Conversation('Divergent continuation');
+  await addMessage(child.id, { sender: 'me', text: 'Canonical version' });
+  const { filePath } = await findSessionFile(child.id);
+  const divergent = JSON.parse(await fs.readFile(filePath, 'utf8'));
+  divergent.messages[0].text = 'Unique child edit';
+  await writeJson(filePath, divergent);
+  const original = await readSession(parent.id);
+  const edited = await readSession(child.id);
+  const conflict = { status: 409, code: 'legacy_conflict', action: 'resolve_legacy_conflict' };
+  await assert.rejects(
+    planSessionCompaction(parent.id, { requestId: nextRequestId('divergence'), providerKey: 'chatgpt' }),
+    conflict
+  );
+  await assert.rejects(getSessionExport(child.id), conflict);
+  const archive = await getSessionExport(child.id, { scope: 'archive' });
+  assert.equal(archive.session.id, parent.id);
+  assert.match(archive.text, /Canonical version/);
+  assert.doesNotMatch(archive.text, /Unique child edit/);
+  assert.deepEqual(await readSession(parent.id), original);
+  assert.deepEqual(await readSession(child.id), edited);
+});
+
+for (const version of [1, 2]) {
+  test(`V${version} formatters refuse conflicting copies and preserve parent-only appends`, async () => {
+    const { parent, child } = version === 1 ? await createV1Conversation() : await createV2Conversation();
+    await addMessage(child.id, { sender: 'bot', text: 'Shared suffix' });
+    const original = await readSession(parent.id);
+    const copy = await readSession(child.id);
+    const suffix = copy.messages.at(-1);
+    for (const formatter of [serverExport, webExport]) {
+      for (const change of [{ text: 'Unique edit' }, { id: 'msg_1700000000001_deadbeef' }]) {
+        const divergent = { ...copy, messages: [...copy.messages.slice(0, -1), { ...suffix, ...change }] };
+        assert.throws(() => formatter.buildChatExport(divergent, { parent: original }), {
+          code: 'legacy_conflict',
+          action: 'resolve_legacy_conflict'
+        });
+      }
+      const behind = { ...copy, messages: copy.messages.slice(0, -1) };
+      assert.equal(formatter.buildChatExport(behind, { parent: original }).text.split('Shared suffix').length, 2);
+    }
+  });
+}
