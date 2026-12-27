@@ -14,15 +14,22 @@
  * at least three complete exchanges are preferred whenever they fit.
  *
  * V2 prompt serialization is shared with the browser extension through
- * browser-extension/compaction-prompt-v2.js. Future V2 planner integration must
- * estimate tokens from that exact serialized prompt, including JSON escaping,
- * structured previous memory, instructions, request ID, and the reserved output
- * target; do not duplicate the V2 prompt text here.
+ * browser-extension/compaction-prompt-v2.js. Token accounting measures that
+ * exact serialized prompt, including JSON escaping, structured previous memory,
+ * instructions, request ID, and the requested output target; do not duplicate
+ * the V2 prompt text here.
  */
 
-const { buildCompactionPromptV2 } = require('../../../browser-extension/compaction-prompt-v2');
+const {
+  buildCompactionPromptV2,
+  normalizeRequestId,
+  serializeCompactionMessageBatchForPromptV2,
+  serializeCompactionMessageForPromptV2
+} = require('../../../browser-extension/compaction-prompt-v2');
 
 const ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
+const DEFAULT_PLANNER_REQUEST_ID = 'handoff:req:planner-estimate';
+const PROMPT_BASE_SENTINEL = Object.freeze({ sender: 'me', text: 'x' });
 
 const DEFAULT_COMPACTION_INSTRUCTIONS = [
   'You maintain a cumulative summary of a conversation stored in a local chat archive.',
@@ -100,12 +107,13 @@ function serializeCompactionPrompt({
   return `${prefix}\n(none)\n`;
 }
 
-function messageSegmentBytes(message, position) {
-  return Buffer.byteLength(serializeMessageSegment(message, position), 'utf8');
+function messagePromptItemBytes(message) {
+  return Buffer.byteLength(serializeCompactionMessageForPromptV2(message, 0), 'utf8');
 }
 
-function messageListBytesFromSegmentSum(segmentSum, messageCount) {
-  return messageCount > 0 ? segmentSum + (messageCount - 1) * 2 : 0;
+function messageBatchBytesFromItemSum(itemBytesSum, messageCount) {
+  // V2 serializes the batch as one escaped JSON array: '[' + items joined by ',' + ']'.
+  return messageCount > 0 ? itemBytesSum + messageCount + 1 : 0;
 }
 
 function requireNumber(value, label, { min = 0, integer = false, exclusiveMin = false } = {}) {
@@ -176,7 +184,7 @@ function validateMessages(messages) {
 
 function resolveBoundary(boundary, messages) {
   if (boundary === undefined || boundary === null) {
-    return { valid: true, index: -1, prefixCount: 0, throughMessageId: null, text: '' };
+    return { valid: true, index: -1, prefixCount: 0, throughMessageId: null, text: '', memory: null };
   }
   if (typeof boundary !== 'object' || Array.isArray(boundary)) {
     return { valid: false };
@@ -193,10 +201,19 @@ function resolveBoundary(boundary, messages) {
   ) {
     return { valid: false };
   }
-  if (typeof boundary.text !== 'string' || !boundary.text.trim()) {
+  const hasMemory = boundary.memory !== undefined && boundary.memory !== null;
+  const hasText = typeof boundary.text === 'string' && Boolean(boundary.text.trim());
+  if (!hasMemory && !hasText) {
     return { valid: false };
   }
-  return { valid: true, index, prefixCount: index + 1, throughMessageId, text: boundary.text };
+  return {
+    valid: true,
+    index,
+    prefixCount: index + 1,
+    throughMessageId,
+    text: hasText ? boundary.text : '',
+    memory: hasMemory ? boundary.memory : null
+  };
 }
 
 function groupExchanges(messages) {
@@ -269,30 +286,38 @@ function planCompaction(messages, options = {}) {
   const config = normalizeConfig(options.config || options);
   const instructions = config.instructions;
   const instructionsTokens = estimateTokens(instructions.trim());
+  const requestId = normalizeRequestId(options.requestId ?? DEFAULT_PLANNER_REQUEST_ID, { strict: true });
   const desiredSummaryTarget = clampSummaryTarget(config);
   const groups = groupExchanges(messages);
   const globalRetainedStart = computeRetainedStart(groups, config);
   const boundary = resolveBoundary(options.boundary, messages);
 
   const previousSummaryText = boundary.valid ? boundary.text : '';
+  const previousMemory = boundary.valid ? (boundary.memory ?? options.previousMemory ?? null) : null;
+  const sentinelBatchBytes = Buffer.byteLength(
+    serializeCompactionMessageBatchForPromptV2([PROMPT_BASE_SENTINEL]),
+    'utf8'
+  );
   const promptBaseBytesByTarget = new Map();
   const promptBaseBytesFor = (summaryTargetTokens) => {
-    if (!promptBaseBytesByTarget.has(summaryTargetTokens)) {
-      const prefix = promptPrefix({
-        instructions,
-        previousSummary: previousSummaryText,
-        summaryTargetTokens
+    const key = summaryTargetTokens > 0 ? summaryTargetTokens : 0;
+    if (!promptBaseBytesByTarget.has(key)) {
+      const sentinelPrompt = buildCompactionPromptV2({
+        requestId,
+        previousMemory,
+        messages: [PROMPT_BASE_SENTINEL],
+        ...(key > 0 ? { summaryTargetTokens: key } : {})
       });
-      promptBaseBytesByTarget.set(summaryTargetTokens, Buffer.byteLength(`${prefix}\n\n`, 'utf8') + 1);
+      promptBaseBytesByTarget.set(key, Buffer.byteLength(sentinelPrompt, 'utf8') - sentinelBatchBytes);
     }
-    return promptBaseBytesByTarget.get(summaryTargetTokens);
+    return promptBaseBytesByTarget.get(key);
   };
-  const promptTokensForSegments = (segmentSum, messageCount, summaryTargetTokens) =>
+  const promptTokensForItems = (itemBytesSum, messageCount, summaryTargetTokens) =>
     estimateTokensFromBytes(
-      promptBaseBytesFor(summaryTargetTokens) + messageListBytesFromSegmentSum(segmentSum, messageCount)
+      promptBaseBytesFor(summaryTargetTokens) + messageBatchBytesFromItemSum(itemBytesSum, messageCount)
     );
-  const findFittingSummaryTarget = (segmentSum, messageCount) => {
-    const promptTokensFor = (summaryTarget) => promptTokensForSegments(segmentSum, messageCount, summaryTarget);
+  const findFittingSummaryTarget = (itemBytesSum, messageCount) => {
+    const promptTokensFor = (summaryTarget) => promptTokensForItems(itemBytesSum, messageCount, summaryTarget);
     if (
       desiredSummaryTarget > 0 &&
       promptTokensFor(desiredSummaryTarget) + desiredSummaryTarget <= config.inputTokenLimit
@@ -327,7 +352,13 @@ function planCompaction(messages, options = {}) {
     eligibleMessages: 0,
     retainedMessages: 0,
     batchMessages: 0,
-    previousSummaryTokens: boundary.valid ? estimateTokens(boundary.text) : 0,
+    previousSummaryTokens: boundary.valid
+      ? previousSummaryText.trim()
+        ? estimateTokens(previousSummaryText)
+        : previousMemory
+          ? estimateTokens(JSON.stringify(previousMemory))
+          : 0
+      : 0,
     instructionsTokens,
     batchMessageTokens: 0,
     promptTokens: 0,
@@ -362,7 +393,8 @@ function planCompaction(messages, options = {}) {
   }
 
   const previousSummary = { throughMessageId: boundary.throughMessageId, text: boundary.text };
-  const priorSummaryTokens = estimateTokens(boundary.text);
+  if (previousMemory !== null) previousSummary.memory = previousMemory;
+  const priorSummaryTokens = baseEstimates().previousSummaryTokens;
   const retainedStart = Math.max(globalRetainedStart, boundary.prefixCount);
   const retainedRange = makeRange(messages, retainedStart, messages.length);
   const retainedTokens = sumMessageTokens(retainedRange.messages);
@@ -393,12 +425,12 @@ function planCompaction(messages, options = {}) {
 
   const eligibleExchanges = groupExchanges(eligibleMessages);
   const firstExchange = eligibleExchanges[0];
-  let segmentSum = 0;
-  for (let position = 1; position <= firstExchange.messages.length; position += 1) {
-    segmentSum += messageSegmentBytes(firstExchange.messages[position - 1], position);
+  let itemBytesSum = 0;
+  for (const exchangeMessage of firstExchange.messages) {
+    itemBytesSum += messagePromptItemBytes(exchangeMessage);
   }
   let includedCount = firstExchange.messages.length;
-  const fit = findFittingSummaryTarget(segmentSum, includedCount);
+  const fit = findFittingSummaryTarget(itemBytesSum, includedCount);
 
   if (fit.target === null) {
     const requiredPromptTokens = fit.requiredPromptTokens;
@@ -445,23 +477,23 @@ function planCompaction(messages, options = {}) {
   const targetBaseBytes = promptBaseBytesFor(summaryTarget);
   for (let exchangeIndex = 1; exchangeIndex < eligibleExchanges.length; exchangeIndex += 1) {
     const exchange = eligibleExchanges[exchangeIndex];
-    let candidateSegmentSum = segmentSum;
+    let candidateItemBytesSum = itemBytesSum;
     let candidateCount = includedCount;
     for (const exchangeMessage of exchange.messages) {
       candidateCount += 1;
-      candidateSegmentSum += messageSegmentBytes(exchangeMessage, candidateCount);
+      candidateItemBytesSum += messagePromptItemBytes(exchangeMessage);
     }
     const candidatePromptTokens = estimateTokensFromBytes(
-      targetBaseBytes + messageListBytesFromSegmentSum(candidateSegmentSum, candidateCount)
+      targetBaseBytes + messageBatchBytesFromItemSum(candidateItemBytesSum, candidateCount)
     );
     if (candidatePromptTokens + summaryTarget > config.inputTokenLimit) break;
-    segmentSum = candidateSegmentSum;
+    itemBytesSum = candidateItemBytesSum;
     includedCount = candidateCount;
   }
 
   const batchMessages = eligibleMessages.slice(0, includedCount);
   const promptTokens = estimateTokensFromBytes(
-    targetBaseBytes + messageListBytesFromSegmentSum(segmentSum, includedCount)
+    targetBaseBytes + messageBatchBytesFromItemSum(itemBytesSum, includedCount)
   );
   const batchMessageTokens = sumMessageTokens(batchMessages);
   const batchStartIndex = boundary.prefixCount;
@@ -520,6 +552,7 @@ function planCompaction(messages, options = {}) {
 module.exports = {
   DEFAULT_COMPACTION_INSTRUCTIONS,
   DEFAULT_PLANNER_CONFIG,
+  DEFAULT_PLANNER_REQUEST_ID,
   ESTIMATOR_ID,
   buildCompactionPromptV2,
   estimateMessageTokens,

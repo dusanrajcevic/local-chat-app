@@ -14,6 +14,7 @@ const {
   listSessions,
   createSession,
   upsertCompactedSession,
+  planSessionCompaction,
   updateSessionMetadata,
   updateBotName,
   getSessionExport,
@@ -95,6 +96,14 @@ function registerSessionRoutes(app) {
     requireJsonObjectBody,
     asyncRoute(async (req, res) => {
       res.status(201).json(await createSession(req.body));
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/compaction/plan',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.json(await planSessionCompaction(req.params.sessionId, req.body));
     })
   );
 

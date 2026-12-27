@@ -1,0 +1,750 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+
+const tempDataDir = path.join(os.tmpdir(), `local-chat-compaction-persistence-${process.pid}-${Date.now()}`);
+process.env.LOCAL_CHAT_DATA_DIR = tempDataDir;
+process.env.PORT = '0';
+delete process.env.LOCAL_CHAT_AUTH_TOKEN;
+
+const { startServer } = require('../server');
+const { writeJson } = require('../src/server/storage/file-store');
+const { findSessionFile } = require('../src/server/storage/file-store');
+const { readSessionRecord } = require('../src/server/storage/record-validation');
+const { clearCompactionPlansForTests } = require('../src/server/services/compaction-plan-store');
+const { computeCoveredMessagesDigest } = require('../src/server/services/compaction-contract');
+const { upsertCompactedSession } = require('../src/server/services/session-service');
+
+let server;
+let baseUrl;
+
+function memoryFor(objective, extra = {}) {
+  return {
+    objective,
+    constraints: extra.constraints || ['Keep loopback access.'],
+    decisions: extra.decisions || ['Use v2 compaction.'],
+    facts: extra.facts || ['The parent owns the archive.'],
+    completed: extra.completed || ['Planned and committed the batch.'],
+    openIssues: extra.openIssues || [],
+    nextActions: extra.nextActions || ['Continue the conversation.'],
+    corrections: extra.corrections || [],
+    ...(extra.artifacts ? { artifacts: extra.artifacts } : {})
+  };
+}
+
+async function json(pathname, options = {}) {
+  const res = await fetch(`${baseUrl}${pathname}`, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options
+  });
+  const data = await res.json().catch(() => ({}));
+  return { res, data };
+}
+
+async function createParent(title) {
+  const result = await json('/api/sessions', {
+    method: 'POST',
+    body: JSON.stringify({ title, aiName: 'ChatGPT' })
+  });
+  assert.equal(result.res.status, 201, JSON.stringify(result.data));
+  return result.data;
+}
+
+async function addApiMessage(sessionId, text, options = {}) {
+  const result = await json(`/api/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ text, sender: options.sender || 'me', ...(options.body || {}) }),
+    ...(options.headers ? { headers: options.headers } : {})
+  });
+  assert.ok([200, 201].includes(result.res.status), JSON.stringify(result.data));
+  return result.data;
+}
+
+async function createLongParent(title, messageCount = 40, label = 'long') {
+  const parent = await createParent(title);
+  const messages = [];
+  for (let index = 0; index < messageCount; index += 1) {
+    const text = `${label}-${index + 1} ` + 'context details '.repeat(230);
+    messages.push(
+      await addApiMessage(parent.id, text, {
+        sender: index % 2 === 0 ? 'me' : 'bot',
+        body: { providerKey: 'chatgpt' }
+      })
+    );
+  }
+  return { parent, messages };
+}
+
+async function plan(parentOrChildId, body = {}) {
+  return json(`/api/sessions/${parentOrChildId}/compaction/plan`, {
+    method: 'POST',
+    body: JSON.stringify(body)
+  });
+}
+
+async function commit(planResponse, requestId, memory, extra = {}) {
+  return json(`/api/sessions/${extra.sessionId}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      planId: planResponse.planId,
+      requestId,
+      providerKey: 'chatgpt',
+      memory,
+      ...(extra.body || {})
+    })
+  });
+}
+
+async function readActiveSession(id) {
+  const found = await findSessionFile(id, true);
+  assert.ok(found, `session ${id} should exist`);
+  return { found, session: await readSessionRecord(found.filePath, { expectedId: id, trashed: found.trashed }) };
+}
+
+async function rewriteSessionFile(id, mutate) {
+  const { found, session } = await readActiveSession(id);
+  mutate(session);
+  await writeJson(found.filePath, session);
+}
+
+test.before(async () => {
+  await fs.rm(tempDataDir, { recursive: true, force: true });
+  server = await startServer({ port: 0, host: '127.0.0.1' });
+  baseUrl = server.localChatUrl;
+});
+
+test.afterEach(() => {
+  delete process.env.LOCAL_CHAT_COMPACTION_PLAN_TTL_MS;
+  clearCompactionPlansForTests();
+});
+
+test.after(async () => {
+  if (server) await new Promise((resolve) => server.close(resolve));
+  await fs.rm(tempDataDir, { recursive: true, force: true });
+});
+
+test('plan is read-only, works from either session, and hides server snapshot metadata', async () => {
+  const { parent, messages } = await createLongParent('Plan response shape');
+  assert.equal(messages.length, 40);
+
+  const planned = await plan(parent.id, { requestId: 'handoff:req:plan-shape-0001' });
+  assert.equal(planned.res.status, 200, JSON.stringify(planned.data));
+  assert.match(planned.data.planId, /^plan:\d+:[a-f0-9]{16}$/);
+  assert.ok(!Number.isNaN(Date.parse(planned.data.expiresAt)));
+  assert.equal(planned.data.status, 'ready');
+  assert.equal(planned.data.parentSessionId, parent.id);
+  assert.equal(planned.data.previousMemory, null);
+  assert.ok(Array.isArray(planned.data.nextBatch.messages));
+  assert.ok(planned.data.nextBatch.count > 0);
+  assert.ok(planned.data.nextBatch.count < messages.length);
+  assert.equal(planned.data.estimates.estimator, 'utf8-bytes-divided-by-4-v1');
+  assert.ok(planned.data.estimates.totalRequestTokens <= planned.data.estimates.inputTokenLimit);
+
+  const serialized = JSON.stringify(planned.data);
+  for (const hidden of ['snapshot', 'coveredDigest', 'baseChildRevision', 'plannedCutoff', 'lastCoveredMessageId']) {
+    assert.equal(serialized.includes(hidden), false, `plan response must not expose ${hidden}`);
+  }
+
+  const storedParent = await readActiveSession(parent.id);
+  assert.equal(storedParent.session.compactedSessionId, null);
+  const sessions = await json('/api/sessions');
+  assert.equal(
+    sessions.data.some((session) => session.parentSessionId === parent.id),
+    false
+  );
+
+  // A second plan can resolve through the parent. Empty and trashed sessions reject with replan.
+  const empty = await createParent('Empty plan');
+  const emptyPlan = await plan(empty.id);
+  assert.equal(emptyPlan.res.status, 409);
+  assert.equal(emptyPlan.data.action, 'replan');
+
+  const trashedParent = await createParent('Trashed plan');
+  await json(`/api/sessions/${trashedParent.id}`, { method: 'DELETE' });
+  const trashedPlan = await plan(trashedParent.id);
+  assert.equal(trashedPlan.res.status, 409);
+  assert.equal(trashedPlan.data.code, 'session_trashed');
+  assert.equal(trashedPlan.data.action, 'replan');
+});
+
+test('v2 commit creates one linked child, preserves appended messages, and hides snapshot from model output', async () => {
+  const { parent, messages } = await createLongParent('Commit with append');
+  const planned = await plan(parent.id, { requestId: 'handoff:req:commit-append-0001', providerKey: 'chatgpt' });
+  assert.equal(planned.res.status, 200, JSON.stringify(planned.data));
+  const plannedIds = planned.data.nextBatch.messages.map((message) => message.id);
+  const coveredCount = plannedIds.length;
+
+  const appended = await addApiMessage(parent.id, 'post-plan append marker survives compaction', {
+    sender: 'me',
+    body: { providerKey: 'chatgpt' }
+  });
+
+  const memory = memoryFor('Keep the appended marker outside coverage.');
+  const committed = await commit(planned.data, 'handoff:req:commit-append-0001', memory, {
+    sessionId: parent.id
+  });
+  assert.equal(committed.res.status, 201, JSON.stringify(committed.data));
+  assert.equal(committed.data.kind, 'compacted');
+  assert.equal(committed.data.parentSessionId, parent.id);
+
+  const { session: storedParent } = await readActiveSession(parent.id);
+  const { session: child } = await readActiveSession(committed.data.id);
+  assert.equal(storedParent.compactedSessionId, child.id);
+  assert.equal(child.compaction.version, 2);
+  assert.deepEqual(child.compaction.memory, memory);
+  assert.equal(child.compaction.text.includes('## Objective'), true);
+  assert.equal(child.compaction.snapshot.parentSessionId, parent.id);
+  assert.equal(child.compaction.snapshot.coveredMessageCount, coveredCount);
+  assert.equal(child.compaction.snapshot.lastCoveredMessageId, plannedIds.at(-1));
+  assert.equal(
+    child.compaction.snapshot.coveredDigest,
+    computeCoveredMessagesDigest(storedParent.messages.slice(0, coveredCount))
+  );
+  assert.equal(child.compaction.snapshot.plannedCutoff.messageCount, messages.length);
+  assert.equal(child.compaction.snapshot.plannedCutoff.lastMessageId, messages.at(-1).id);
+  assert.equal(child.compaction.sourceMessageCount, coveredCount);
+  assert.equal(child.compaction.throughMessageId, plannedIds.at(-1));
+
+  assert.deepEqual(
+    child.messages.map((message) => message.id),
+    storedParent.messages.slice(coveredCount).map((message) => message.id)
+  );
+  assert.equal(child.messages.at(-1).id, appended.id);
+  assert.equal(child.messages.at(-1).text, 'post-plan append marker survives compaction');
+  assert.equal(child.messages.at(-1).createdAt, appended.createdAt);
+  assert.equal(child.messages.at(-1).providerKey, 'chatgpt');
+
+  // Plan can resolve the child to the same canonical parent and starts from the verified boundary.
+  const secondPlan = await plan(child.id, { requestId: 'handoff:req:commit-rolling-0001', providerKey: 'chatgpt' });
+  assert.equal(secondPlan.res.status, 200, JSON.stringify(secondPlan.data));
+  assert.equal(secondPlan.data.parentSessionId, parent.id);
+  assert.deepEqual(secondPlan.data.previousMemory, memory);
+});
+
+test('rolling v2 commits accept append-only growth after planning and preserve the newest arrival', async () => {
+  const { parent } = await createLongParent('Rolling append acceptance', 40, 'rolling');
+  const firstPlan = await plan(parent.id, { requestId: 'handoff:req:rolling-first-0001', providerKey: 'chatgpt' });
+  assert.equal(firstPlan.res.status, 200, JSON.stringify(firstPlan.data));
+  const firstMemory = memoryFor('First rolling memory.');
+  const first = await commit(firstPlan.data, 'handoff:req:rolling-first-0001', firstMemory, {
+    sessionId: parent.id
+  });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+  const childId = first.data.id;
+
+  for (let index = 0; index < 40; index += 1) {
+    await addApiMessage(childId, `rolling-next-${index + 1} ` + 'more details '.repeat(230), {
+      sender: index % 2 === 0 ? 'me' : 'bot',
+      body: { providerKey: 'chatgpt' }
+    });
+  }
+
+  const secondPlan = await plan(childId, { requestId: 'handoff:req:rolling-second-0001', providerKey: 'chatgpt' });
+  assert.equal(secondPlan.res.status, 200, JSON.stringify(secondPlan.data));
+  assert.equal(secondPlan.data.status, 'ready');
+  assert.deepEqual(secondPlan.data.previousMemory, firstMemory);
+  const secondCoveredCount = secondPlan.data.nextBatch.endNumber;
+
+  // Append-only growth after planning may land through either view.
+  const appended = await addApiMessage(parent.id, 'arrival after rolling plan', {
+    sender: 'bot',
+    body: { providerKey: 'chatgpt', idempotencyKey: 'rolling-late-arrival-0001' }
+  });
+
+  const secondMemory = memoryFor('Updated rolling memory.', { facts: ['The late arrival is retained.'] });
+  const second = await commit(secondPlan.data, 'handoff:req:rolling-second-0001', secondMemory, {
+    sessionId: childId
+  });
+  assert.equal(second.res.status, 200, JSON.stringify(second.data));
+  assert.equal(second.data.id, childId);
+
+  const { session: storedParent } = await readActiveSession(parent.id);
+  const { session: storedChild } = await readActiveSession(childId);
+  assert.deepEqual(storedChild.compaction.memory, secondMemory);
+  assert.equal(storedChild.compaction.snapshot.coveredMessageCount, secondCoveredCount);
+  assert.equal(storedChild.compaction.snapshot.plannedCutoff.messageCount, storedParent.messages.length - 1);
+  assert.equal(storedChild.messages.at(-1).id, appended.id);
+  assert.equal(storedChild.messages.at(-1).text, 'arrival after rolling plan');
+  assert.deepEqual(
+    storedChild.messages.map((message) => message.id),
+    storedParent.messages.slice(secondCoveredCount).map((message) => message.id)
+  );
+  assert.equal(storedParent.compactedSessionId, childId);
+});
+
+test('identical v2 retries survive missing or expired plans without resetting newer child state', async () => {
+  const { parent } = await createLongParent('Idempotent v2 retry');
+  const planned = await plan(parent.id, { requestId: 'handoff:req:v2-retry-0001', providerKey: 'chatgpt' });
+  const memory = memoryFor('Retry safely.');
+  const first = await commit(planned.data, 'handoff:req:v2-retry-0001', memory, { sessionId: parent.id });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+
+  await addApiMessage(first.data.id, 'newer child continuation', {
+    sender: 'me',
+    body: { providerKey: 'chatgpt' }
+  });
+  clearCompactionPlansForTests();
+  const beforeRetry = await readActiveSession(first.data.id);
+  assert.ok(beforeRetry.session.messages.length >= 1);
+  assert.equal(beforeRetry.session.messages.at(-1).text, 'newer child continuation');
+
+  const retry = await commit(planned.data, 'handoff:req:v2-retry-0001', memory, { sessionId: parent.id });
+  assert.equal(retry.res.status, 200, JSON.stringify(retry.data));
+  assert.equal(retry.data.id, first.data.id);
+  const afterRetry = await readActiveSession(first.data.id);
+  assert.equal(afterRetry.session.compaction.createdAt, beforeRetry.session.compaction.createdAt);
+  assert.equal(afterRetry.session.messages.length, beforeRetry.session.messages.length);
+  assert.equal(afterRetry.session.messages.at(-1).text, 'newer child continuation');
+
+  // Changing the payload is rejected before any plan lookup, even with an expired plan.
+  const changed = await commit(planned.data, 'handoff:req:v2-retry-0001', memoryFor('Changed payload.'), {
+    sessionId: parent.id
+  });
+  assert.equal(changed.res.status, 409);
+  assert.equal(changed.data.code, 'request_conflict');
+  const afterConflict = await readActiveSession(first.data.id);
+  assert.deepEqual(afterConflict.session.compaction.memory, memory);
+  assert.equal(afterConflict.session.messages.length, beforeRetry.session.messages.length);
+});
+
+test('identical v2 retries do not consume or delete another active plan', async () => {
+  const { getCompactionPlan } = require('../src/server/services/compaction-plan-store');
+  const { parent } = await createLongParent('Retry plan isolation');
+  const planA = await plan(parent.id, { requestId: 'handoff:req:retry-plan-a-0001', providerKey: 'chatgpt' });
+  const planB = await plan(parent.id, { requestId: 'handoff:req:retry-plan-b-0001', providerKey: 'chatgpt' });
+  assert.equal(planA.res.status, 200, JSON.stringify(planA.data));
+  assert.equal(planB.res.status, 200, JSON.stringify(planB.data));
+
+  const memory = memoryFor('Retry must keep unrelated plans active.');
+  const first = await commit(planA.data, 'handoff:req:retry-plan-a-0001', memory, { sessionId: parent.id });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+  assert.equal(getCompactionPlan(planA.data.planId).status, 'missing');
+  assert.equal(getCompactionPlan(planB.data.planId).status, 'active');
+
+  const retry = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      planId: planB.data.planId,
+      requestId: 'handoff:req:retry-plan-a-0001',
+      providerKey: 'chatgpt',
+      memory
+    })
+  });
+  assert.equal(retry.res.status, 200, JSON.stringify(retry.data));
+  assert.equal(retry.data.id, first.data.id);
+  assert.equal(getCompactionPlan(planB.data.planId).status, 'active');
+});
+
+test('missing, expired, and not-ready plans reject with 409 replan', async () => {
+  const { parent } = await createLongParent('Plan failures');
+  const memory = memoryFor('Should not commit.');
+
+  const unknown = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      planId: 'plan:1700000000000:deadbeefdeadbeef',
+      requestId: 'handoff:req:unknown-plan-0001',
+      memory
+    })
+  });
+  assert.equal(unknown.res.status, 409);
+  assert.equal(unknown.data.code, 'plan_not_found');
+  assert.equal(unknown.data.action, 'replan');
+
+  const missing = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({ requestId: 'handoff:req:missing-plan-0001', memory })
+  });
+  assert.equal(missing.res.status, 409);
+  assert.equal(missing.data.code, 'plan_missing');
+  assert.equal(missing.data.action, 'replan');
+
+  process.env.LOCAL_CHAT_COMPACTION_PLAN_TTL_MS = '10';
+  const planned = await plan(parent.id, { requestId: 'handoff:req:expired-plan-0001' });
+  assert.equal(planned.res.status, 200, JSON.stringify(planned.data));
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  const expired = await commit(planned.data, 'handoff:req:expired-plan-0001', memory, { sessionId: parent.id });
+  assert.equal(expired.res.status, 409);
+  assert.equal(expired.data.code, 'plan_expired');
+  assert.equal(expired.data.action, 'replan');
+  delete process.env.LOCAL_CHAT_COMPACTION_PLAN_TTL_MS;
+
+  const shortParent = await createParent('No eligible plan');
+  for (let index = 0; index < 4; index += 1) {
+    await addApiMessage(shortParent.id, `small message ${index + 1}`, {
+      sender: index % 2 === 0 ? 'me' : 'bot'
+    });
+  }
+  const noop = await plan(shortParent.id);
+  assert.equal(noop.res.status, 200, JSON.stringify(noop.data));
+  assert.equal(noop.data.status, 'noop');
+  assert.match(noop.data.planId, /^plan:/);
+  assert.equal(noop.data.nextBatch, null);
+  assert.equal((await readActiveSession(shortParent.id)).session.compactedSessionId, null);
+  const noopCommit = await commit(noop.data, 'handoff:req:noop-commit-0001', memory, {
+    sessionId: shortParent.id
+  });
+  assert.equal(noopCommit.res.status, 409);
+  assert.equal(noopCommit.data.code, 'plan_not_ready');
+  assert.equal(noopCommit.data.action, 'replan');
+});
+
+test('prefix edits, deletions, and competing commits between plan and PUT are rejected without stale writes', async () => {
+  const { parent } = await createLongParent('Conflict guard');
+  const memory = memoryFor('Stale plan must not commit.');
+
+  const editPlan = await plan(parent.id, { requestId: 'handoff:req:stale-edit-0001' });
+  const editTarget = editPlan.data.nextBatch.messages[0];
+  const edited = await json(`/api/sessions/${parent.id}/messages/${editTarget.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text: 'Edited prefix after planning' })
+  });
+  assert.equal(edited.res.status, 200);
+  const afterEdit = await commit(editPlan.data, 'handoff:req:stale-edit-0001', memory, { sessionId: parent.id });
+  assert.equal(afterEdit.res.status, 409);
+  assert.equal(afterEdit.data.code, 'stale_plan_prefix');
+  assert.equal(afterEdit.data.action, 'replan');
+  assert.equal((await readActiveSession(parent.id)).session.compactedSessionId, null);
+
+  const deletePlan = await plan(parent.id, { requestId: 'handoff:req:stale-delete-0001' });
+  const deleteTarget = deletePlan.data.nextBatch.messages[1];
+  const removed = await json(`/api/sessions/${parent.id}/messages/${deleteTarget.id}`, { method: 'DELETE' });
+  assert.equal(removed.res.status, 200);
+  const afterDelete = await commit(deletePlan.data, 'handoff:req:stale-delete-0001', memory, {
+    sessionId: parent.id
+  });
+  assert.equal(afterDelete.res.status, 409);
+  assert.equal(afterDelete.data.action, 'replan');
+  assert.equal((await readActiveSession(parent.id)).session.compactedSessionId, null);
+
+  // Trashing the parent blocks commit with a replan action too.
+  const trashPlan = await plan(parent.id, { requestId: 'handoff:req:stale-trash-0001' });
+  await json(`/api/sessions/${parent.id}`, { method: 'DELETE' });
+  const afterTrash = await commit(trashPlan.data, 'handoff:req:stale-trash-0001', memory, {
+    sessionId: parent.id
+  });
+  assert.equal(afterTrash.res.status, 409);
+  assert.equal(afterTrash.data.action, 'replan');
+  await json(`/api/trash/${parent.id}/restore`, { method: 'POST', body: '{}' });
+
+  // Competing commits: only the first wins and the second plan must be replanned.
+  const { parent: competeParent } = await createLongParent('Competing commits');
+  const planA = await plan(competeParent.id, { requestId: 'handoff:req:compete-a-0001' });
+  const planB = await plan(competeParent.id, { requestId: 'handoff:req:compete-b-0001' });
+  const first = await commit(planA.data, 'handoff:req:compete-a-0001', memoryFor('First wins.'), {
+    sessionId: competeParent.id
+  });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+  const second = await commit(planB.data, 'handoff:req:compete-b-0001', memoryFor('Second loses.'), {
+    sessionId: competeParent.id
+  });
+  assert.equal(second.res.status, 409);
+  assert.equal(second.data.code, 'stale_base_revision');
+  assert.equal(second.data.action, 'replan');
+  const { session: storedCompete } = await readActiveSession(competeParent.id);
+  const { session: compactedChild } = await readActiveSession(storedCompete.compactedSessionId);
+  assert.equal(compactedChild.compaction.requestId, 'handoff:req:compete-a-0001');
+});
+
+test('parent-only appends, suffix edits, deletes, prefix invalidation, and full replan stay consistent', async () => {
+  const { parent } = await createLongParent('Paired consistency');
+  const firstPlan = await plan(parent.id, { requestId: 'handoff:req:consistency-0001', providerKey: 'chatgpt' });
+  const firstMemory = memoryFor('Initial memory.');
+  const first = await commit(firstPlan.data, 'handoff:req:consistency-0001', firstMemory, {
+    sessionId: parent.id
+  });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+  const childId = first.data.id;
+  const boundary = (await readActiveSession(childId)).session.compaction.snapshot.coveredMessageCount;
+
+  // Parent-only append is mirrored to the shared suffix with exact logical IDs, timestamps and retry keys.
+  const parentAppend = await addApiMessage(parent.id, 'Parent-side suffix append', {
+    sender: 'bot',
+    body: { providerKey: 'chatgpt', idempotencyKey: 'parent-append-key-0001', source: 'browser extension' }
+  });
+  let parentState = (await readActiveSession(parent.id)).session;
+  let childState = (await readActiveSession(childId)).session;
+  assert.equal(parentState.messages.at(-1).id, parentAppend.id);
+  assert.equal(childState.messages.at(-1).id, parentAppend.id);
+  assert.equal(childState.messages.at(-1).createdAt, parentAppend.createdAt);
+  assert.equal(childState.messages.at(-1).clientIdempotencyKey, 'parent-append-key-0001');
+  assert.deepEqual(childState.messages.at(-1), parentState.messages.at(-1));
+
+  // Suffix edit from the child updates the parent copy too.
+  const childEdit = await json(`/api/sessions/${childId}/messages/${parentAppend.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text: 'Edited from child view', sender: 'me' })
+  });
+  assert.equal(childEdit.res.status, 200, JSON.stringify(childEdit.data));
+  parentState = (await readActiveSession(parent.id)).session;
+  childState = (await readActiveSession(childId)).session;
+  assert.equal(parentState.messages.at(-1).text, 'Edited from child view');
+  assert.equal(parentState.messages.at(-1).sender, 'me');
+  assert.deepEqual(childState.messages.at(-1), parentState.messages.at(-1));
+  assert.equal(childState.compaction.invalidatedAt, undefined);
+
+  // Suffix delete from the parent removes both copies.
+  const deleted = await json(`/api/sessions/${parent.id}/messages/${parentAppend.id}`, { method: 'DELETE' });
+  assert.equal(deleted.res.status, 200);
+  parentState = (await readActiveSession(parent.id)).session;
+  childState = (await readActiveSession(childId)).session;
+  assert.equal(
+    parentState.messages.some((message) => message.id === parentAppend.id),
+    false
+  );
+  assert.equal(
+    childState.messages.some((message) => message.id === parentAppend.id),
+    false
+  );
+  assert.equal(childState.compaction.invalidatedAt, undefined);
+
+  // Append enough new long context to make a continuation plan eligible.
+  for (let index = 0; index < 12; index += 1) {
+    await addApiMessage(parent.id, `rolling-${index + 1} ` + 'pending details '.repeat(230), {
+      sender: index % 2 === 0 ? 'me' : 'bot',
+      body: { providerKey: 'chatgpt' }
+    });
+  }
+  parentState = (await readActiveSession(parent.id)).session;
+
+  // Prefix edit invalidates v2 memory and blocks continuation with stale plans.
+  const stalePlan = await plan(parent.id, { requestId: 'handoff:req:before-invalidate-0001' });
+  assert.equal(stalePlan.res.status, 200, JSON.stringify(stalePlan.data));
+  assert.ok(stalePlan.data.planId);
+  const prefixMessage = parentState.messages[0];
+  const prefixEdit = await json(`/api/sessions/${parent.id}/messages/${prefixMessage.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ text: 'Edited covered prefix' })
+  });
+  assert.equal(prefixEdit.res.status, 200);
+  childState = (await readActiveSession(childId)).session;
+  assert.ok(childState.compaction.invalidatedAt);
+  assert.equal(childState.compaction.invalidatedReason, 'prefix-edited');
+  assert.equal(childState.compaction.snapshot.coveredMessageCount, boundary);
+
+  const staleCommit = await commit(stalePlan.data, 'handoff:req:before-invalidate-0001', memoryFor('Stale.'), {
+    sessionId: parent.id
+  });
+  assert.equal(staleCommit.res.status, 409);
+  assert.equal(staleCommit.data.action, 'replan');
+
+  const rebuildPlan = await plan(parent.id, { requestId: 'handoff:req:rebuild-after-edit-0001' });
+  assert.equal(rebuildPlan.res.status, 200, JSON.stringify(rebuildPlan.data));
+  assert.equal(rebuildPlan.data.rebuildRequired, true);
+  assert.equal(rebuildPlan.data.previousMemory, null);
+  assert.equal(rebuildPlan.data.nextBatch.messages[0].id, parentState.messages[0].id);
+
+  const rebuilt = await commit(rebuildPlan.data, 'handoff:req:rebuild-after-edit-0001', memoryFor('Rebuilt memory.'), {
+    sessionId: parent.id
+  });
+  assert.equal(rebuilt.res.status, 200, JSON.stringify(rebuilt.data));
+  assert.equal(rebuilt.data.id, childId);
+  childState = (await readActiveSession(childId)).session;
+  assert.equal(childState.compaction.invalidatedAt, undefined);
+  assert.equal(childState.compaction.invalidatedReason, undefined);
+  assert.equal(childState.compaction.memory.objective, 'Rebuilt memory.');
+  assert.equal(childState.compaction.snapshot.coveredMessageCount, rebuildPlan.data.nextBatch.endNumber);
+});
+
+test('prefix deletion invalidates memory and a subsequent rebuild starts from the new parent beginning', async () => {
+  const { parent } = await createLongParent('Prefix deletion');
+  const firstPlan = await plan(parent.id, { requestId: 'handoff:req:delete-first-0001' });
+  const first = await commit(firstPlan.data, 'handoff:req:delete-first-0001', memoryFor('Before delete.'), {
+    sessionId: parent.id
+  });
+  assert.equal(first.res.status, 201, JSON.stringify(first.data));
+  const childId = first.data.id;
+  const { session: parentBefore } = await readActiveSession(parent.id);
+  const prefixMessage = parentBefore.messages[0];
+  const deleted = await json(`/api/sessions/${parent.id}/messages/${prefixMessage.id}`, { method: 'DELETE' });
+  assert.equal(deleted.res.status, 200);
+  const childAfterDelete = (await readActiveSession(childId)).session;
+  assert.equal(childAfterDelete.compaction.invalidatedReason, 'prefix-deleted');
+
+  const rebuild = await plan(parent.id, { requestId: 'handoff:req:delete-rebuild-0001' });
+  assert.equal(rebuild.res.status, 200, JSON.stringify(rebuild.data));
+  assert.equal(rebuild.data.rebuildRequired, true);
+  assert.equal(rebuild.data.previousMemory, null);
+  const { session: parentAfterDelete } = await readActiveSession(parent.id);
+  assert.equal(rebuild.data.nextBatch.messages[0].id, parentAfterDelete.messages[0].id);
+  assert.notEqual(rebuild.data.nextBatch.messages[0].id, prefixMessage.id);
+});
+
+test('legacy v1 exports stay readable, first upgrade rebuilds from parent, and stale v1 overwrites are rejected', async () => {
+  const { parent } = await createLongParent('Legacy upgrade', 40, 'legacy');
+
+  const legacy = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: 'compact:req:legacy-upgrade-0001',
+      compactedMessage: 'Legacy plain-text context.',
+      providerKey: 'chatgpt'
+    })
+  });
+  assert.equal(legacy.res.status, 201, JSON.stringify(legacy.data));
+  const childId = legacy.data.id;
+
+  const exported = await json(`/api/sessions/${childId}/export`);
+  assert.equal(exported.res.status, 200);
+  assert.equal(exported.data.text.includes('Legacy plain-text context.'), true);
+
+  const upgradePlan = await plan(parent.id, { requestId: 'handoff:req:legacy-upgrade-0001' });
+  assert.equal(upgradePlan.res.status, 200, JSON.stringify(upgradePlan.data));
+  assert.equal(upgradePlan.data.rebuildRequired, true);
+  assert.equal(upgradePlan.data.previousMemory, null);
+  const { session: parentState } = await readActiveSession(parent.id);
+  assert.equal(upgradePlan.data.nextBatch.messages[0].id, parentState.messages[0].id);
+  assert.ok(upgradePlan.data.nextBatch.endNumber < parentState.messages.length);
+
+  const upgraded = await commit(upgradePlan.data, 'handoff:req:legacy-upgrade-0001', memoryFor('Upgraded v2 memory.'), {
+    sessionId: parent.id
+  });
+  assert.equal(upgraded.res.status, 200, JSON.stringify(upgraded.data));
+  assert.equal(upgraded.data.id, childId);
+  const { session: upgradedChild } = await readActiveSession(childId);
+  assert.equal(upgradedChild.compaction.version, 2);
+  assert.equal(upgradedChild.compaction.snapshot.coveredMessageCount, upgradePlan.data.nextBatch.endNumber);
+  assert.deepEqual(upgradedChild.messages, parentState.messages.slice(upgradePlan.data.nextBatch.endNumber));
+
+  // A stale legacy client cannot overwrite v2 state.
+  const staleV1 = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: 'compact:req:legacy-upgrade-0002',
+      compactedMessage: 'Stale legacy overwrite.'
+    })
+  });
+  assert.equal(staleV1.res.status, 409);
+  assert.equal(staleV1.data.code, 'v2_compaction_requires_plan');
+  assert.equal(staleV1.data.action, 'replan');
+  const afterStale = (await readActiveSession(childId)).session;
+  assert.equal(afterStale.compaction.version, 2);
+  assert.equal(afterStale.compaction.memory.objective, 'Upgraded v2 memory.');
+});
+
+test('conflicting legacy copies require an explicit rebuild-from-parent resolution before overwrite', async () => {
+  const { parent } = await createLongParent('Legacy conflict', 40, 'conflict');
+
+  const legacy = await json(`/api/sessions/${parent.id}/compaction`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: 'compact:req:legacy-conflict-0001',
+      compactedMessage: 'Legacy conflict context.'
+    })
+  });
+  assert.equal(legacy.res.status, 201, JSON.stringify(legacy.data));
+  const childId = legacy.data.id;
+
+  // Simulate a legacy child copy that diverged from the parent.
+  await rewriteSessionFile(childId, (session) => {
+    session.messages = [
+      {
+        id: 'msg_1700000000001_deadbeef',
+        sender: 'me',
+        text: 'Child-only legacy message',
+        createdAt: new Date().toISOString()
+      }
+    ];
+  });
+
+  const blocked = await plan(parent.id, { requestId: 'handoff:req:legacy-conflict-0001' });
+  assert.equal(blocked.res.status, 409);
+  assert.equal(blocked.data.code, 'legacy_conflict');
+  assert.equal(blocked.data.action, 'resolve_legacy_conflict');
+  assert.ok(blocked.data.details.conflicts.some((conflict) => conflict.type === 'child-only'));
+  assert.equal(blocked.data.details.resolution.retry.rebuildFromParent, true);
+
+  const resolvedPlan = await plan(parent.id, {
+    requestId: 'handoff:req:legacy-conflict-0001',
+    rebuildFromParent: true
+  });
+  assert.equal(resolvedPlan.res.status, 200, JSON.stringify(resolvedPlan.data));
+  const resolved = await commit(
+    resolvedPlan.data,
+    'handoff:req:legacy-conflict-0001',
+    memoryFor('Resolved from parent.'),
+    { sessionId: parent.id }
+  );
+  assert.equal(resolved.res.status, 200, JSON.stringify(resolved.data));
+  const { session: repairedChild } = await readActiveSession(childId);
+  assert.equal(repairedChild.compaction.version, 2);
+  const { session: parentAfter } = await readActiveSession(parent.id);
+  assert.equal(parentAfter.messages.length, 40);
+  assert.ok(parentAfter.messages[0].text.startsWith('conflict-1 '));
+  const coveredAfter = repairedChild.compaction.snapshot.coveredMessageCount;
+  assert.deepEqual(
+    repairedChild.messages.map((message) => message.id),
+    parentAfter.messages.slice(coveredAfter).map((message) => message.id)
+  );
+});
+
+test('interrupted v2 compaction recovers exact boundaries, links, metadata, search index, and lifecycle', async () => {
+  const {
+    setMutationFailureInjectorForTests,
+    recoverPendingMutation
+  } = require('../src/server/storage/mutation-coordinator');
+  const { parent: session } = await createLongParent('Recoverable v2');
+  const planned = await plan(session.id, { requestId: 'handoff:req:recover-v2-0001', providerKey: 'chatgpt' });
+  assert.equal(planned.res.status, 200, JSON.stringify(planned.data));
+  const memory = memoryFor('Recovered boundary memory.');
+  const beforeParent = (await readActiveSession(session.id)).session;
+
+  setMutationFailureInjectorForTests((checkpoint) => {
+    if (checkpoint === 'upsert-compaction:after-child-write') {
+      throw new Error('Injected v2 child failure');
+    }
+  });
+  await assert.rejects(
+    () =>
+      upsertCompactedSession(session.id, {
+        planId: planned.data.planId,
+        requestId: 'handoff:req:recover-v2-0001',
+        providerKey: 'chatgpt',
+        memory
+      }),
+    /Injected v2 child failure/
+  );
+  setMutationFailureInjectorForTests(null);
+  const orphan = (await json('/api/sessions')).data.find(
+    (item) => item.parentSessionId === session.id && item.kind === 'compacted'
+  );
+  assert.ok(orphan);
+  assert.equal((await readActiveSession(session.id)).session.compactedSessionId, null);
+
+  await recoverPendingMutation();
+
+  const afterParent = (await readActiveSession(session.id)).session;
+  const childId = afterParent.compactedSessionId;
+  assert.equal(childId, orphan.id);
+  const child = (await readActiveSession(childId)).session;
+  const covered = child.compaction.snapshot.coveredMessageCount;
+  assert.equal(child.compaction.version, 2);
+  assert.deepEqual(child.compaction.memory, memory);
+  assert.equal(child.compaction.snapshot.parentSessionId, session.id);
+  assert.equal(child.compaction.snapshot.plannedCutoff.messageCount, beforeParent.messages.length);
+  assert.deepEqual(
+    child.messages.map((message) => message.id),
+    beforeParent.messages.slice(covered).map((message) => message.id)
+  );
+  assert.deepEqual(child.messages, afterParent.messages.slice(covered));
+
+  // Derived search sees the recovered child and its memory markdown.
+  const search = await json('/api/search-chats?q=Recovered%20boundary%20memory');
+  assert.equal(search.res.status, 200);
+  assert.ok(search.data.results.some((result) => result.id === childId));
+
+  // Trash, restore, and permanent deletion keep the recovered v2 pair together.
+  await json(`/api/sessions/${session.id}`, { method: 'DELETE' });
+  assert.equal((await findSessionFile(session.id, true)).trashed, true);
+  await json(`/api/trash/${session.id}/restore`, { method: 'POST', body: '{}' });
+  assert.equal((await findSessionFile(session.id, true)).trashed, false);
+  assert.equal((await readActiveSession(session.id)).session.compactedSessionId, childId);
+
+  await json(`/api/sessions/${session.id}`, { method: 'DELETE' });
+  const permanent = await json(`/api/trash/${session.id}`, { method: 'DELETE' });
+  assert.equal(permanent.res.status, 200);
+  assert.equal(await findSessionFile(session.id, true), null);
+  assert.equal(await findSessionFile(childId, true), null);
+});

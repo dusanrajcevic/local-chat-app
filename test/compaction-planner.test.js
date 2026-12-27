@@ -6,8 +6,7 @@ const {
   buildCompactionPromptV2,
   estimateMessageTokens,
   estimateTokens,
-  planCompaction,
-  serializeCompactionPrompt
+  planCompaction
 } = require('../src/server/services/compaction-planner');
 const protocol = require('../browser-extension/content-compaction');
 const fixture = require('./fixtures/compaction-v2.json');
@@ -203,7 +202,7 @@ test('unmatched messages stay preserved and batches never split an exchange', ()
     message(9, 'bot', 'Newest answer')
   ];
   const config = strictConfig({
-    inputTokenLimit: 190,
+    inputTokenLimit: 682,
     retainTokens: 0,
     summaryTargetMinTokens: 10,
     summaryTargetMaxTokens: 20,
@@ -233,7 +232,7 @@ test('unmatched messages stay preserved and batches never split an exchange', ()
 
 test('coverage stays disjoint and gap-free across edge-case fixtures', () => {
   const baseConfig = strictConfig({
-    inputTokenLimit: 420,
+    inputTokenLimit: 912,
     retainTokens: 60,
     summaryTargetMinTokens: 10,
     summaryTargetMaxTokens: 30,
@@ -302,7 +301,7 @@ test('identical text with distinct IDs is preserved exactly once by ID', () => {
     messages.push(message(index + 1, index % 2 === 0 ? 'me' : 'bot', 'Exact repeated text'));
   }
   const config = strictConfig({
-    inputTokenLimit: 300,
+    inputTokenLimit: 792,
     retainTokens: 0,
     summaryTargetMinTokens: 10,
     summaryTargetMaxTokens: 20,
@@ -362,11 +361,10 @@ test('summary target is capped by available input space before failing a require
     message(3, 'me', 'Newest question'),
     message(4, 'bot', 'Newest answer')
   ];
-  const probePrompt = serializeCompactionPrompt({
-    instructions: DEFAULT_PLANNER_CONFIG.instructions,
-    previousSummary: '',
-    messages: messages.slice(0, 2),
-    summaryTargetTokens: 0
+  const probePrompt = buildCompactionPromptV2({
+    requestId: 'handoff:req:planner-capped-001',
+    previousMemory: null,
+    messages: messages.slice(0, 2)
   });
   const inputTokenLimit = estimateTokens(probePrompt) + 25;
   const config = strictConfig({
@@ -377,7 +375,7 @@ test('summary target is capped by available input space before failing a require
     summaryTargetTokens: 200
   });
 
-  const result = planCompaction(messages, { config });
+  const result = planCompaction(messages, { config, requestId: 'handoff:req:planner-capped-001' });
   assert.equal(result.status, 'ready');
   assert.equal(result.estimates.requestedSummaryTargetTokens, 200);
   assert.equal(result.estimates.outputTargetTokens < 200, true);
@@ -423,7 +421,8 @@ test('planner is pure, counts serialized prompt framing, and keeps message objec
   Object.freeze(messages);
   const config = Object.freeze(strictConfig({ retainTokens: 0 }));
 
-  const result = planCompaction(messages, { config });
+  const requestId = 'handoff:req:planner-purity-001';
+  const result = planCompaction(messages, { config, requestId });
   assert.equal(result.status, 'ready');
   assert.deepEqual(result.batch.messages, messages.slice(0, 4));
   assert.equal(result.batch.messages[0], messages[0]);
@@ -433,9 +432,9 @@ test('planner is pure, counts serialized prompt framing, and keeps message objec
   assert.equal(
     result.estimates.promptTokens,
     estimateTokens(
-      serializeCompactionPrompt({
-        instructions: config.instructions || DEFAULT_PLANNER_CONFIG.instructions,
-        previousSummary: '',
+      buildCompactionPromptV2({
+        requestId,
+        previousMemory: null,
         messages: messages.slice(0, 4),
         summaryTargetTokens: result.estimates.outputTargetTokens
       })
@@ -470,16 +469,17 @@ test('zero output capacity returns an actionable no-op instead of a ready plan',
     summaryTargetMaxTokens: 10,
     summaryTargetTokens: 10
   };
+  const requestId = 'handoff:req:planner-zero-output-001';
   const zeroPromptTokens = estimateTokens(
-    serializeCompactionPrompt({
-      instructions: DEFAULT_PLANNER_CONFIG.instructions,
-      previousSummary: '',
-      messages: messages.slice(0, 2),
-      summaryTargetTokens: 0
+    buildCompactionPromptV2({
+      requestId,
+      previousMemory: null,
+      messages: messages.slice(0, 2)
     })
   );
 
   const exactFit = planCompaction(messages, {
+    requestId,
     config: strictConfig({ ...configBase, inputTokenLimit: zeroPromptTokens })
   });
   assert.equal(exactFit.status, 'noop');
@@ -491,12 +491,21 @@ test('zero output capacity returns an actionable no-op instead of a ready plan',
   assert.equal(exactFit.lastCoveredMessageId, null);
   assert.equal(exactFit.estimates.outputTargetTokens, 0);
 
+  const oneTokenPromptTokens = estimateTokens(
+    buildCompactionPromptV2({
+      requestId,
+      previousMemory: null,
+      messages: messages.slice(0, 2),
+      summaryTargetTokens: 1
+    })
+  );
   const oneTokenRoom = planCompaction(messages, {
-    config: strictConfig({ ...configBase, inputTokenLimit: zeroPromptTokens + 1 })
+    requestId,
+    config: strictConfig({ ...configBase, inputTokenLimit: oneTokenPromptTokens + 1 })
   });
   assert.equal(oneTokenRoom.status, 'ready');
   assert.equal(oneTokenRoom.estimates.outputTargetTokens > 0, true);
-  assert.equal(oneTokenRoom.estimates.totalRequestTokens <= zeroPromptTokens + 1, true);
+  assert.equal(oneTokenRoom.estimates.totalRequestTokens <= oneTokenPromptTokens + 1, true);
 });
 
 test('boundaries with missing, empty, whitespace, or non-string summary text fail closed', () => {
@@ -569,7 +578,8 @@ test('batch construction is linear for large eligible histories without repeated
       })
   );
   const config = strictConfig({ retainTokens: 0, inputTokenLimit: 1_000_000 });
-  const result = planCompaction(messages, { config });
+  const requestId = 'handoff:req:planner-linear-001';
+  const result = planCompaction(messages, { config, requestId });
 
   assert.equal(result.status, 'ready');
   assert.equal(result.batch.count, 598);
@@ -577,9 +587,9 @@ test('batch construction is linear for large eligible histories without repeated
   assert.equal(
     result.estimates.promptTokens,
     estimateTokens(
-      serializeCompactionPrompt({
-        instructions: DEFAULT_PLANNER_CONFIG.instructions,
-        previousSummary: '',
+      buildCompactionPromptV2({
+        requestId,
+        previousMemory: null,
         messages: rawMessages.slice(0, 598),
         summaryTargetTokens: result.estimates.outputTargetTokens
       })
@@ -630,4 +640,89 @@ test('planner uses the shared V2 prompt serializer so token accounting matches t
   assert.equal(prompt, protocol.buildCompactionPromptV2(input));
   assert.match(prompt, /Summary target: up to 3000 tokens\./);
   assert.equal(estimateTokens(prompt), Math.max(1, Math.ceil(Buffer.byteLength(prompt, 'utf8') / 4)));
+});
+
+test('planner estimates match the actual V2 serialized prompt for escape-heavy Unicode content and previous memory', () => {
+  const requestId = 'handoff:req:planner-v2-escape-001';
+  const previousMemory = fixture.memoryExamples[1].memory;
+  const messages = [
+    message(
+      1,
+      'me',
+      'Escape <script>alert("x")</script> & <<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>> \\ "quoted"\nline\tbreak.'
+    ),
+    message(2, 'bot', 'Unicode café 日本語 😀 e\u0301 λλ && < > & " \\n```bash\nnpm run verify\n```'),
+    message(3, 'me', 'Escape-heavy follow up: \u2028 \u2029 \b \f \r <<<PREVIOUS_MEMORY>>>'),
+    message(4, 'bot', 'Reply with <>& and more unicode 🚀'.repeat(12)),
+    message(5, 'me', 'Newest retained prompt'),
+    message(6, 'bot', 'Newest retained reply')
+  ];
+  const config = strictConfig({
+    retainTokens: 0,
+    inputTokenLimit: 500_000,
+    summaryTargetTokens: 2_731
+  });
+  const result = planCompaction(messages, { config, requestId, boundary: null, previousMemory });
+
+  assert.equal(result.status, 'ready');
+  assert.equal(result.estimates.outputTargetTokens, 2_731);
+  const expectedPrompt = buildCompactionPromptV2({
+    requestId,
+    previousMemory,
+    messages: result.batch.messages,
+    summaryTargetTokens: result.estimates.outputTargetTokens
+  });
+  assert.equal(result.estimates.promptTokens, estimateTokens(expectedPrompt));
+  assert.equal(result.estimates.totalRequestTokens, result.estimates.promptTokens + 2_731);
+  assert.equal(result.estimates.totalRequestTokens <= config.inputTokenLimit, true);
+  assert.match(expectedPrompt, /Summary target: up to 2731 tokens\./);
+  assert.match(expectedPrompt, /LOCAL_CHAT_PREVIOUS_MEMORY_V2/);
+  assert.equal(expectedPrompt.includes('<script>alert'), false);
+});
+
+test('planner accounts for previous structured memory on rolling batches and request ID length', () => {
+  const previousMemory = fixture.memoryExamples[0].memory;
+  const messages = pairedMessages(1, 8, (role, pair) => `${role} ${pair} <>& café 日本語 😀`);
+  const config = strictConfig({ retainTokens: 0, inputTokenLimit: 100_000 });
+
+  const shortId = planCompaction(messages, {
+    config,
+    requestId: 'handoff:req:a',
+    boundary: { throughMessageId: messages[1].id, memory: previousMemory },
+    previousMemory
+  });
+  const longId = planCompaction(messages, {
+    config,
+    requestId: 'handoff:req:this-request-id-is-much-longer-than-the-other-one-001',
+    boundary: { throughMessageId: messages[1].id, memory: previousMemory },
+    previousMemory
+  });
+
+  assert.equal(shortId.status, 'ready');
+  assert.equal(longId.status, 'ready');
+  assert.equal(shortId.previousSummary.throughMessageId, messages[1].id);
+  assert.deepEqual(shortId.previousSummary.memory, previousMemory);
+  assert.equal(
+    shortId.estimates.promptTokens,
+    estimateTokens(
+      buildCompactionPromptV2({
+        requestId: 'handoff:req:a',
+        previousMemory,
+        messages: shortId.batch.messages,
+        summaryTargetTokens: shortId.estimates.outputTargetTokens
+      })
+    )
+  );
+  assert.equal(
+    longId.estimates.promptTokens,
+    estimateTokens(
+      buildCompactionPromptV2({
+        requestId: 'handoff:req:this-request-id-is-much-longer-than-the-other-one-001',
+        previousMemory,
+        messages: longId.batch.messages,
+        summaryTargetTokens: longId.estimates.outputTargetTokens
+      })
+    )
+  );
+  assert.equal(longId.estimates.promptTokens > shortId.estimates.promptTokens, true);
 });

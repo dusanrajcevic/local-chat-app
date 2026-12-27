@@ -141,28 +141,39 @@
     return requestId;
   }
 
+  function normalizePromptMessage(message, index) {
+    if (!isPlainObject(message)) {
+      throw new Error(`Compaction messages[${index}] must be an object.`);
+    }
+    if (message.sender !== 'me' && message.sender !== 'bot') {
+      throw new Error(`Compaction messages[${index}].sender must be "me" or "bot".`);
+    }
+    const text = typeof message.text === 'string' ? message.text : null;
+    if (text === null || !text.trim()) {
+      throw new Error(`Compaction messages[${index}].text must be a non-empty string.`);
+    }
+    if (text.length > MAX_COMPACTED_MESSAGE_LENGTH) {
+      throw new Error(`Compaction messages[${index}].text is too long.`);
+    }
+    return {
+      role: message.sender === 'me' ? 'user' : 'assistant',
+      text: text.trim()
+    };
+  }
+
   function normalizePromptMessages(messages) {
     if (!Array.isArray(messages) || messages.length === 0) {
       throw new Error('Compaction messages must be a non-empty array.');
     }
-    return messages.map((message, index) => {
-      if (!isPlainObject(message)) {
-        throw new Error(`Compaction messages[${index}] must be an object.`);
-      }
-      if (message.sender !== 'me' && message.sender !== 'bot') {
-        throw new Error(`Compaction messages[${index}].sender must be "me" or "bot".`);
-      }
-      if (typeof message.text !== 'string' || !message.text.trim()) {
-        throw new Error(`Compaction messages[${index}].text must be a non-empty string.`);
-      }
-      if (message.text.length > MAX_COMPACTED_MESSAGE_LENGTH) {
-        throw new Error(`Compaction messages[${index}].text is too long.`);
-      }
-      return {
-        role: message.sender === 'me' ? 'user' : 'assistant',
-        text: message.text.trim()
-      };
-    });
+    return messages.map((message, index) => normalizePromptMessage(message, index));
+  }
+
+  function serializeCompactionMessageForPromptV2(message, index = 0) {
+    return escapeJsonForDataBlock(normalizePromptMessage(message, index));
+  }
+
+  function serializeCompactionMessageBatchForPromptV2(messages) {
+    return escapeJsonForDataBlock(normalizePromptMessages(messages));
   }
 
   function normalizeSummaryTargetTokens(value) {
@@ -252,6 +263,10 @@
     escapeJsonForDataBlock,
     isObviousRefusalText,
     normalizeCompactionMemory,
-    normalizeRequestId
+    normalizePromptMessage,
+    normalizePromptMessages,
+    normalizeRequestId,
+    serializeCompactionMessageBatchForPromptV2,
+    serializeCompactionMessageForPromptV2
   };
 });

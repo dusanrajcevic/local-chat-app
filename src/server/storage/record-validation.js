@@ -163,6 +163,20 @@ function validateCompactionRecord(compaction, { parentSessionId } = {}) {
     }
   }
 
+  if (version === COMPACTION_MEMORY_VERSION) {
+    if (compaction.invalidatedAt !== undefined) {
+      assertTimestamp(compaction.invalidatedAt, kind, 'compaction.invalidatedAt');
+    }
+    if (compaction.invalidatedReason !== undefined) {
+      assertRequiredString(compaction.invalidatedReason, kind, 'compaction.invalidatedReason', 120);
+      if (compaction.invalidatedAt === undefined) {
+        throw storedDataError(kind, 'compaction.invalidatedReason requires compaction.invalidatedAt');
+      }
+    }
+  } else if (compaction.invalidatedAt !== undefined || compaction.invalidatedReason !== undefined) {
+    throw storedDataError(kind, 'legacy compaction must not contain invalidation fields');
+  }
+
   assertPattern(compaction.requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.requestId');
   assertTimestamp(compaction.createdAt, kind, 'compaction.createdAt');
   assertOptionalString(compaction.providerKey, kind, 'compaction.providerKey', 80);

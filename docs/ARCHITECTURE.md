@@ -12,7 +12,7 @@
 - `middleware/security-headers.js`: Content Security Policy, Permissions Policy, frame/referrer, and MIME-sniffing headers;
 - `http/collection-response.js`: offset pagination metadata, `Link` headers, and ETag/conditional-response helpers;
 - `routes/`: route-level HTTP wiring for health, extension pairing, active-session, folders, sessions/messages/search, and trash;
-- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, pure rolling-compaction planning, and shared compaction memory/snapshot contracts (`compaction-contract.js`) with deterministic Markdown rendering and digest validation;
+- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, pure rolling-compaction planning (`compaction-planner.js`), server-side expiring plan storage (`compaction-plan-store.js`), compaction relationship/conflict/suffix helpers (`compaction-state.js`), the read-only plan service (`compaction-plan-service.js`), and shared compaction memory/snapshot contracts (`compaction-contract.js`) with deterministic Markdown rendering and digest validation;
 - `storage/`: symlink-resistant JSON reads/writes, atomic writes, file locks, mutation recovery, folder/state/session queries, storage-change events, and the derived session index;
 - `validation.js`, `ids.js`, and `errors.js`: shared validation, ID/date helpers, and error handling.
 
@@ -28,7 +28,7 @@ Current hardening includes:
 - atomic JSON writes;
 - private POSIX storage permissions (`0700` directories and `0600` files), including a startup migration for existing data;
 - per-file write locks around read-modify-write operations;
-- a process-wide mutation coordinator plus a persistent recovery journal for multi-file trash, restore, folder-delete, and permanent-delete workflows;
+- a process-wide mutation coordinator plus a persistent recovery journal for multi-file trash, restore, folder-delete, permanent-delete, compaction commit, paired message mirroring, and paired message edit/delete workflows;
 - payload-bound idempotency keys for extension auto-save messages.
 
 ### Web UI
@@ -98,7 +98,7 @@ data/
 
 The format is intentionally inspectable and portable. Every chat file contains metadata and a `messages` array. A derived `.session-index.json` file stores only summary metadata, filesystem signatures, and a fixed-size Bloom search projection; canonical chat JSON remains authoritative, and a missing or malformed index is rebuilt. In-app file writes/deletes invalidate only the affected index entry, while periodic full reconciliation detects manual edits made outside the app. On macOS and Linux, the app creates data directories with mode `0700`, creates JSON and temporary files with mode `0600`, and tightens existing regular files during startup without following symlinks. Windows does not expose equivalent POSIX mode bits, so access remains governed by the user's Windows account and filesystem ACLs.
 
-Multi-file mutations are serialized through a process-wide coordinator. Before changing more than one storage record, the server writes a small intent journal and flushes atomic file/directory metadata where supported. If the process stops after only part of a trash, restore, folder-delete, or permanent-delete workflow, startup replays the idempotent operation and removes the journal only after the intended state is complete. Corrupted journal data is rejected rather than discarded.
+Multi-file mutations are serialized through a process-wide coordinator. Before changing more than one storage record, the server writes a small intent journal and flushes atomic file/directory metadata where supported. If the process stops after only part of a trash, restore, folder-delete, permanent-delete, compaction commit, paired message mirror, or paired message edit/delete workflow, startup replays the idempotent operation and removes the journal only after the intended state is complete. Compaction journals carry the exact covered boundary and validated V2 snapshot metadata; recovery verifies the snapshot against the current parent before reconstructing the child suffix. Corrupted journal data is rejected rather than discarded.
 
 ## Scaling and future directions
 
