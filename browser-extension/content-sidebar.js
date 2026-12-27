@@ -50,6 +50,7 @@
           (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]
         ));
     const formatLocalDate = deps.formatLocalDate || ((value) => String(value || ''));
+    const hasVisibleComposer = deps.hasVisibleComposer || (() => true);
     const isAutoSendEnabled = deps.isAutoSendEnabled || (() => true);
     const ensureTemporaryChatUrlForLocalMode = deps.ensureTemporaryChatUrlForLocalMode || (() => false);
     const isLocalChatAppConnectionError = deps.isLocalChatAppConnectionError || (() => false);
@@ -850,6 +851,11 @@
     <div class="local-chat-sidebar-empty">No local chats in ${escapeHtml(folderLabelForLocalSidebar(localSidebarSelectedFolderId, folders))}.</div>
   `;
 
+      // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
+      const folderKey = localSidebarSelectedFolderId || '';
+      const scrollTop = previousList?.dataset.folderKey === folderKey ? previousList.scrollTop : 0;
+
       panel.innerHTML = `
     <div class="local-chat-sidebar-header">
       <div>
@@ -876,9 +882,10 @@
       </div>
       ${renderCompactionStatus(compaction)}
       <div class="local-chat-sidebar-subtitle">${escapeHtml(folderLabelForLocalSidebar(localSidebarSelectedFolderId, folders))}</div>
-      <div class="local-chat-sidebar-list local-chat-sidebar-chat-list">${chatButtons}</div>
+      <div class="local-chat-sidebar-list local-chat-sidebar-chat-list" data-folder-key="${escapeHtml(folderKey)}">${chatButtons}</div>
     </div>
   `;
+      if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
     }
 
     function refreshCompactionUi() {
@@ -986,7 +993,7 @@
     }
 
     async function refreshLocalSidebarReplacement(force = false) {
-      if (!shouldShowLocalSidebarReplacement()) {
+      if (!shouldShowLocalSidebarReplacement() || (isChatGptProvider() && !hasVisibleComposer())) {
         removeLocalSidebarReplacement();
         return;
       }

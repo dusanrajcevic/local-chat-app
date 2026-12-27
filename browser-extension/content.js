@@ -245,8 +245,8 @@ function findComposerContainer() {
   return composerControllerOrNull()?.findComposerContainer() || null;
 }
 
-function composerInputs(composer) {
-  return composerControllerOrNull()?.composerInputs(composer) || [];
+function findVisibleComposerContainer() {
+  return composerControllerOrNull()?.findComposerContainer({ visibleOnly: true }) || null;
 }
 
 function findComposerInputFromTarget(target) {
@@ -334,6 +334,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   escapeHtml,
   formatLocalDate,
   isAutoSendEnabled,
+  hasVisibleComposer: () => Boolean(findVisibleComposerContainer()),
   shouldExposeLocalChatUi,
   ensureTemporaryChatUrlForLocalMode,
   isLocalChatAppConnectionError,
@@ -425,7 +426,7 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
   markers: LocalChatContentDom.markers,
   normalizeText,
   providerInfo,
-  isVisibleElement,
+  currentProviderAdapter: LocalChatContentDom.currentProviderAdapter,
   findMessageContainer,
   inferSender,
   isCopyButton,
@@ -434,8 +435,7 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
   providerActionBarForControl,
   providerActionBarSaveTargets,
   buttonLabel,
-  findComposerContainer,
-  composerInputs,
+  findComposerContainer: findVisibleComposerContainer,
   shouldHideMessageSaveTarget: (container, sender) => isCompactionProtocolContainer(container, sender),
   showToast,
   removeLoadPastButtons,

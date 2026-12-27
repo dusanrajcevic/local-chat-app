@@ -613,19 +613,6 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   pointer-events: none !important;
 }
 
-[data-local-chat-auto-send-layout='true'] {
-  display: flex !important;
-  align-items: center !important;
-  gap: 8px !important;
-  max-width: 100% !important;
-  box-sizing: border-box !important;
-}
-
-[data-local-chat-auto-send-composer='true'] {
-  flex: 1 1 auto !important;
-  min-width: 0 !important;
-}
-
 .local-chat-auto-send-mount {
   flex: 0 0 auto;
   display: inline-flex;

@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 
+const autosave = require('../browser-extension/content-autosave');
+const composer = require('../browser-extension/content-composer');
 const runtime = require('../browser-extension/content-runtime');
 const contentDom = require('../browser-extension/content-dom');
 
@@ -111,6 +113,7 @@ function createController(overrides = {}, options = {}) {
   const controller = runtime.createRuntimeController(
     {
       markers: contentDom.markers,
+      currentProviderAdapter: contentDom.currentProviderAdapter,
       normalizeText: contentDom.normalizeText,
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       isVisibleElement: visible,
@@ -180,7 +183,8 @@ test('content runtime injects the auto-save toggle and persists toggle changes',
   const mount = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
   const toggle = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MARKER}]`);
   const checkbox = toggle.querySelector('input[type="checkbox"]');
-  assert.equal(mount.parentElement, document.querySelector('#composer-form').parentElement);
+  assert.equal(mount.parentElement, document.documentElement);
+  assert.equal(document.querySelector('[data-local-chat-auto-send-layout]'), null);
   assert.equal(checkbox.checked, true);
   assert.equal(toggle.querySelector('.local-chat-auto-send-status').textContent, 'On');
 
@@ -193,6 +197,60 @@ test('content runtime injects the auto-save toggle and persists toggle changes',
   );
   assert.ok(toasts.some((toast) => /paused/i.test(toast.message)));
   assert.ok(autosaveCalls.some((call) => call[0] === 'clear'));
+});
+
+test('ChatGPT only shows Local and Load past beside a visible chat composer across Settings navigation', () => {
+  installRuntimeDom(`
+    <main><form data-chatgpt-composer>
+      <div id="prompt-textarea" contenteditable="true"></div><button>Send</button>
+    </form></main>
+    <aside><form><input type="text" placeholder="Search"><button>Search</button></form></aside>
+  `);
+  const chat = composer.createComposerController({
+    markers: contentDom.markers,
+    providerInfo: contentDom.providerInfo,
+    isVisibleElement: visible
+  });
+  const { controller } = createController({
+    deps: {
+      findComposerContainer: () => chat.findComposerContainer({ visibleOnly: true }),
+      injectLoadPastButton: chat.injectLoadPastButton
+    }
+  });
+  controller.setStateForTest({ localChatAppAvailable: true, localChatAppAvailabilityLoaded: true });
+  const prompt = document.querySelector('#prompt-textarea');
+  const toggle = () => document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
+  const load = () => document.querySelector(`[${contentDom.markers.LOAD_PAST_MARKER}]`);
+  controller.injectButtons();
+  assert.equal(toggle().__localChatComposer, prompt.closest('form'));
+  assert.ok(load());
+  assert.equal(document.querySelector('aside [data-local-chat-auto-send-layout]'), null);
+
+  prompt.closest('main').setAttribute('inert', '');
+  document.querySelector('aside input').focus();
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
+
+  prompt.closest('main').removeAttribute('inert');
+  const bounds = prompt.getBoundingClientRect;
+  prompt.getBoundingClientRect = () => ({ ...bounds.call(prompt), top: -90, bottom: -10 });
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  prompt.getBoundingClientRect = bounds;
+  controller.injectButtons();
+  assert.ok(toggle());
+  assert.ok(load());
+
+  window.history.pushState({}, '', '/#settings/Account');
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
+  prompt.closest('main').remove();
+  window.history.pushState({}, '', '/');
+  controller.injectButtons();
+  assert.equal(toggle(), null);
+  assert.equal(load(), null);
 });
 
 test('content runtime keeps the ChatGPT Local toggle outside the native composer surface', () => {
@@ -240,7 +298,7 @@ test('content runtime keeps the ChatGPT Local toggle outside the native composer
   const mount = document.querySelector(`[${contentDom.markers.AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
   assert.equal(mount.parentElement, document.documentElement);
   assert.equal(mount.classList.contains('is-floating'), true);
-  assert.equal(surface.hasAttribute(contentDom.markers.AUTO_SEND_LAYOUT_MARKER), false);
+  assert.equal(surface.hasAttribute('data-local-chat-auto-send-layout'), false);
   assert.equal(document.querySelector('[data-composer-body]').contains(mount), false);
   assert.equal(surface.contains(mount), false);
   assert.equal(mount.style.left, '608px');
@@ -349,6 +407,87 @@ test('content runtime places Gemini Save local beside the copy component instead
   assert.equal(copyHost.contains(saveButton), false);
   assert.equal(document.querySelector('gem-icon-button').contains(saveButton), false);
   assert.equal(controller.saveButtonForCopyButton(copyButton), saveButton);
+});
+
+test('ChatGPT waits through thinking and resumed text with Copy visible, then saves once', async () => {
+  installRuntimeDom(`
+    <main data-content-search-turn-key="turn-1">
+      <article data-content-search-unit-key="turn-1:assistant">
+        <div data-markdown-text-style="assistant-message">First part of the answer.</div>
+        <div role="group" aria-label="Response actions">
+          <button data-testid="copy-turn-action-button" aria-label="Copy response">Copy</button>
+        </div>
+      </article>
+      <span class="result-thinking"></span>
+    </main>
+    <button data-testid="stop-button" disabled aria-label="Stop"></button>
+  `);
+  const answer = document.querySelector('article');
+  const body = answer.firstElementChild;
+  const saved = [];
+  const completion = autosave.createAutosaveController(
+    {
+      providerInfo: contentDom.providerInfo,
+      assistantContentSignature: contentDom.assistantContentSignature,
+      hasStreamingMarker: contentDom.hasStreamingMarker,
+      isVisibleElement: visible,
+      isDisabledControl: (button) => button.disabled,
+      extractMessageText: () => body.textContent,
+      sendLocalChatMessage: async ({ text }) => {
+        saved.push(text);
+        return {};
+      },
+      sleep: async () => {}
+    },
+    { autoAssistantSaveDelayMs: 0 }
+  );
+  const { controller } = createController({
+    deps: {
+      isProviderActionBarControl: contentDom.isProviderActionBarControl,
+      providerActionBarForControl: contentDom.providerActionBarForControl,
+      providerActionBarSaveTargets: contentDom.providerActionBarSaveTargets
+    },
+    autosaveController: completion
+  });
+  controller.setStateForTest({
+    localChatAppAvailable: true,
+    localChatAppAvailabilityLoaded: true,
+    localChatAutoSendEnabled: true,
+    autoSendPreferenceLoaded: true
+  });
+  completion.armAssistantAutoSave('Explain this in detail');
+  const saveButton = () => document.querySelector(`[${contentDom.markers.EXT_MARKER}]`);
+  const stop = document.querySelector('[data-testid="stop-button"]');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'Stop remains active even during a pause');
+  stop.remove();
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'a sibling thinking indicator blocks completion');
+  document.querySelector('.result-thinking').remove();
+  const turn = answer.parentElement;
+  turn.setAttribute('data-is-streaming', 'true');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'the outer turn can also report streaming');
+  turn.removeAttribute('data-is-streaming');
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'the pause does not count towards stability');
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  assert.ok(saveButton());
+  body.append(' The answer continues.');
+  controller.injectButtons();
+  assert.equal(saveButton(), null, 'resuming generation retracts the pending control');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved, []);
+  completion.markAssistantContainerReadyForTest(answer);
+  controller.injectButtons();
+  controller.injectButtons();
+  assert.ok(saveButton());
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(saved, ['First part of the answer. The answer continues.']);
 });
 
 test('content runtime keeps provider completion toolbars visible and forwards completion to autosave', () => {
@@ -533,7 +672,10 @@ test('content runtime only performs completion checks for the newest assistant t
 
   const newestTurn = document.querySelector('[data-testid="conversation-turn-3"]');
   assert.equal(document.querySelectorAll(`[${contentDom.markers.EXT_MARKER}]`).length, 3);
-  assert.equal(readinessCalls.length, 1, 'historical assistant messages should not be reparsed');
+  assert.deepEqual(
+    readinessCalls.map((call) => call.container),
+    [newestTurn, newestTurn]
+  );
   assert.equal(readinessCalls[0].container, newestTurn);
   assert.deepEqual(readinessCalls[0].options, { assumeNewest: true });
   assert.ok(assistantScheduleCalls.every((call) => call[0] === newestTurn));
@@ -637,9 +779,9 @@ test('content runtime keeps the Local toggle floating with the current ChatGPT d
   assert.equal(mounts.length, 1);
   assert.equal(mount.parentElement, document.documentElement);
   assert.equal(mount.classList.contains('is-floating'), true);
-  assert.equal(body.hasAttribute(contentDom.markers.AUTO_SEND_LAYOUT_MARKER), false);
+  assert.equal(body.hasAttribute('data-local-chat-auto-send-layout'), false);
   assert.equal(
-    document.querySelector('#current-composer-footer').hasAttribute(contentDom.markers.AUTO_SEND_COMPOSER_MARKER),
+    document.querySelector('#current-composer-footer').hasAttribute('data-local-chat-auto-send-composer'),
     false
   );
   assert.equal(body.contains(mount), false);

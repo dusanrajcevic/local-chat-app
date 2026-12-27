@@ -27,8 +27,6 @@
     const TOP_PIN_SELECT_MARKER = markers.TOP_PIN_SELECT_MARKER || 'data-local-chat-top-pin-select';
     const AUTO_SEND_TOGGLE_MARKER = markers.AUTO_SEND_TOGGLE_MARKER || 'data-local-chat-auto-send';
     const AUTO_SEND_TOGGLE_MOUNT_MARKER = markers.AUTO_SEND_TOGGLE_MOUNT_MARKER || 'data-local-chat-auto-send-mount';
-    const AUTO_SEND_COMPOSER_MARKER = markers.AUTO_SEND_COMPOSER_MARKER || 'data-local-chat-auto-send-composer';
-    const AUTO_SEND_LAYOUT_MARKER = markers.AUTO_SEND_LAYOUT_MARKER || 'data-local-chat-auto-send-layout';
     const ACTION_BAR_VISIBLE_MARKER = markers.ACTION_BAR_VISIBLE_MARKER || 'data-local-chat-action-bar-visible';
     const LOCAL_SIDEBAR_MARKER = markers.LOCAL_SIDEBAR_MARKER || 'data-local-chat-sidebar';
     const LOAD_PAST_MODAL_ID = markers.LOAD_PAST_MODAL_ID || 'local-chat-load-past-modal';
@@ -60,16 +58,11 @@
           .trim()
           .replace(/\s+/g, ' '));
     const providerInfo = deps.providerInfo || (() => ({ name: 'AI', key: 'unknown' }));
-    const isVisibleElement =
-      deps.isVisibleElement ||
-      ((element) => {
-        const rect = element?.getBoundingClientRect?.();
-        return Boolean(rect && rect.width > 0 && rect.height > 0);
-      });
     const findMessageContainer = deps.findMessageContainer || (() => null);
     const inferSender = deps.inferSender || (() => 'bot');
     const isCopyButton = deps.isCopyButton || (() => false);
     const isNestedContentCopyButton = deps.isNestedContentCopyButton || (() => false);
+    const currentProviderAdapter = deps.currentProviderAdapter || (() => ({}));
     const isProviderActionBarControl = deps.isProviderActionBarControl || (() => false);
     const providerActionBarForControl = deps.providerActionBarForControl || (() => null);
     const providerActionBarSaveTargets = deps.providerActionBarSaveTargets || (() => []);
@@ -88,7 +81,6 @@
           .trim()
           .toLowerCase());
     const findComposerContainer = deps.findComposerContainer || (() => null);
-    const composerInputs = deps.composerInputs || (() => []);
     const shouldHideMessageSaveTarget = deps.shouldHideMessageSaveTarget || (() => false);
     const showToast = deps.showToast || (() => {});
     const removeLoadPastButtons = deps.removeLoadPastButtons || (() => {});
@@ -117,6 +109,7 @@
     let started = false;
     let mutationObserver = null;
     let periodicInjectTimer = null;
+    let composerFrame = null;
 
     function sidebarController() {
       return getSidebarController?.() || null;
@@ -213,14 +206,6 @@
       document
         .querySelectorAll?.(`[${AUTO_SEND_TOGGLE_MARKER}], [${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`)
         .forEach((element) => element.remove());
-
-      document.querySelectorAll?.(`[${AUTO_SEND_LAYOUT_MARKER}]`).forEach((element) => {
-        element.removeAttribute(AUTO_SEND_LAYOUT_MARKER);
-      });
-
-      document.querySelectorAll?.(`[${AUTO_SEND_COMPOSER_MARKER}]`).forEach((element) => {
-        element.removeAttribute(AUTO_SEND_COMPOSER_MARKER);
-      });
     }
 
     function removeSaveLocalButtons() {
@@ -461,40 +446,6 @@
       return label;
     }
 
-    function clearAutoSendLayoutMarkers() {
-      document.querySelectorAll?.(`[${AUTO_SEND_LAYOUT_MARKER}]`).forEach((element) => {
-        const mount = element.querySelector?.(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
-        if (!mount) element.removeAttribute(AUTO_SEND_LAYOUT_MARKER);
-      });
-
-      document.querySelectorAll?.(`[${AUTO_SEND_COMPOSER_MARKER}]`).forEach((element) => {
-        const parent = element.parentElement;
-        const mount = parent?.querySelector?.(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
-        if (!mount) element.removeAttribute(AUTO_SEND_COMPOSER_MARKER);
-      });
-    }
-
-    function removeInlineAutoSendToggles() {
-      document.querySelectorAll?.(`[${AUTO_SEND_TOGGLE_MARKER}]`).forEach((toggle) => {
-        if (!toggle.closest?.(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`)) toggle.remove();
-      });
-    }
-
-    function cleanupAutoSendToggleMounts(activeComposer = null) {
-      document.querySelectorAll?.(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`).forEach((mount) => {
-        const composer = mount.__localChatComposer;
-        const hasComposer = composer && document.documentElement.contains(composer);
-        const keep = hasComposer && (!activeComposer || composer === activeComposer);
-
-        if (!keep) {
-          mount.remove();
-          if (composer?.removeAttribute) composer.removeAttribute(AUTO_SEND_COMPOSER_MARKER);
-        }
-      });
-
-      clearAutoSendLayoutMarkers();
-    }
-
     function isChatGptProvider() {
       return providerInfo().key === 'chatgpt';
     }
@@ -502,9 +453,7 @@
     function chatGptComposerSurface(composer) {
       if (!isChatGptProvider() || !composer) return null;
 
-      // ChatGPT has used several composer wrappers over time. Prefer semantic/data
-      // attributes instead of generated class names so React layout changes do not
-      // make the Local toggle alternate between inline and floating placement.
+      // Anchor to the outer surface even when the input is nested inside a footer.
       const selectors = ['[data-composer-surface="true"]', '[data-composer-body]', 'form[data-chatgpt-composer]'];
 
       for (const selector of selectors) {
@@ -514,39 +463,6 @@
       }
 
       return null;
-    }
-
-    function canUseAutoSendSiblingLayout(composer) {
-      if (!isChatGptProvider()) return false;
-
-      // ChatGPT's current composer body sits inside the rounded surface. Making that
-      // surface a flex layout causes the Local toggle to render inside the native
-      // composer background. Keep the native surface untouched and use the floating
-      // placement path so the toggle can sit just outside its right edge instead.
-      if (chatGptComposerSurface(composer)) return false;
-
-      const parent = composer?.parentElement;
-      if (!parent || parent === document.body || parent === document.documentElement) return false;
-      if (parent.closest?.(`[${EXT_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return false;
-
-      const rect = composer.getBoundingClientRect?.();
-      const parentRect = parent.getBoundingClientRect?.();
-      if (!rect || !parentRect || rect.width < 120 || parentRect.width < 160) return false;
-      if (rect.height > Math.max(260, window.innerHeight * 0.45)) return false;
-
-      const visibleChildren = Array.from(parent.children || []).filter((child) => {
-        if (child === composer) return true;
-        if (child.hasAttribute?.(AUTO_SEND_TOGGLE_MOUNT_MARKER)) return true;
-        return isVisibleElement(child);
-      });
-
-      const parentText = normalizeText(parent.innerText || '');
-      return (
-        visibleChildren.includes(composer) &&
-        visibleChildren.length <= 4 &&
-        parentText.length < 3200 &&
-        parentRect.width >= Math.min(rect.width, 120)
-      );
     }
 
     function getOrCreateAutoSendMount(composer) {
@@ -571,55 +487,20 @@
       return mount;
     }
 
-    function findExistingAutoSendComposer() {
-      const existing = document.querySelector?.(`[${AUTO_SEND_COMPOSER_MARKER}]`);
-      if (!existing || !document.documentElement.contains(existing)) return null;
-      if (!isVisibleElement(existing)) return null;
-      if (!composerInputs(existing).length) return null;
-      return existing;
-    }
-
-    function injectAutoSendToggle() {
-      if (!shouldExposeLocalChatUi()) {
+    function injectAutoSendToggle(composer = findComposerContainer()) {
+      if (!shouldExposeLocalChatUi() || !composer) {
         removeAutoSendToggleUi();
         return;
       }
 
-      const composer = findExistingAutoSendComposer() || findComposerContainer();
-      if (!composer) return;
-
-      removeInlineAutoSendToggles();
-      cleanupAutoSendToggleMounts(composer);
-
+      // Never change a host container's layout to make room for Local.
+      document.querySelectorAll(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`).forEach((mount) => {
+        if (mount.__localChatComposer !== composer) mount.remove();
+      });
       const mount = getOrCreateAutoSendMount(composer);
-      const parent = composer.parentElement;
-
-      if (canUseAutoSendSiblingLayout(composer) && parent) {
-        composer.setAttribute(AUTO_SEND_COMPOSER_MARKER, 'true');
-        parent.setAttribute(AUTO_SEND_LAYOUT_MARKER, 'true');
-
-        if (mount.parentElement !== parent || mount.previousElementSibling !== composer) {
-          composer.insertAdjacentElement('afterend', mount);
-        }
-      } else {
-        composer.removeAttribute(AUTO_SEND_COMPOSER_MARKER);
-        parent?.removeAttribute?.(AUTO_SEND_LAYOUT_MARKER);
-
-        if (mount.parentElement !== document.documentElement) {
-          document.documentElement.appendChild(mount);
-        }
-
-        mount.classList.add('is-floating');
-        positionFloatingAutoSendMount(mount, composer);
-      }
-
-      if (mount.parentElement !== document.documentElement) {
-        mount.classList.remove('is-floating');
-        mount.style.removeProperty('left');
-        mount.style.removeProperty('top');
-        mount.style.removeProperty('right');
-      }
-
+      mount.classList.add('is-floating');
+      if (mount.parentElement !== document.documentElement) document.documentElement.appendChild(mount);
+      positionFloatingAutoSendMount(mount, composer);
       updateAutoSendToggles();
     }
 
@@ -628,7 +509,10 @@
 
       const anchor = chatGptComposerSurface(composer) || composer;
       const rect = anchor.getBoundingClientRect?.();
-      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      if (!rect || rect.width <= 0 || rect.height <= 0) {
+        mount.remove();
+        return;
+      }
 
       const width = mount.offsetWidth || 96;
       const height = mount.offsetHeight || 32;
@@ -827,20 +711,12 @@
         .filter((target) => {
           if (target.sender !== 'bot') return true;
 
-          // Existing controls belong to already-processed messages. Avoid repeatedly
-          // parsing every historical assistant response on each ChatGPT DOM mutation.
-          if (saveButtonForCopyButton(target.copyButton)) return true;
+          if (!target.isNewestAssistant || target.hasNewerUserTurn) return true;
 
-          // Providers stream the newest assistant turn. Historical turns can receive
-          // their controls immediately; only the newest one needs stability checks.
-          if (!target.isNewestAssistant) return true;
-
-          // Some providers expose their message action toolbar only once the
-          // response is complete. Treat that provider-declared toolbar as a
-          // completion signal so the manual Save local control appears with
-          // the native Copy action instead of waiting for a second stability
-          // polling cycle.
-          if (isProviderActionBarControl(target.copyButton)) return true;
+          // A turn can resume after its toolbar and even our Save button appear.
+          // Only providers with a definitive toolbar can skip further checks.
+          if (currentProviderAdapter().actionBarCompletionSignal && isProviderActionBarControl(target.copyButton))
+            return true;
 
           return Boolean(
             autosaveController()?.isAssistantMessageReadyForButton?.(target.container, { assumeNewest: true })
@@ -865,10 +741,19 @@
 
     function refreshAuxiliaryUi(force = false) {
       const currentTime = now();
-      if (!force && currentTime - lastAuxiliaryUiRefreshAt < config.auxiliaryUiRefreshMs) return;
+      const composer = findComposerContainer();
+      const mount = document.querySelector(`[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`);
+      if (
+        !force &&
+        (mount?.__localChatComposer || null) === composer &&
+        currentTime - lastAuxiliaryUiRefreshAt < config.auxiliaryUiRefreshMs
+      ) {
+        if (mount) positionFloatingAutoSendMount(mount, composer);
+        return;
+      }
 
       lastAuxiliaryUiRefreshAt = currentTime;
-      injectAutoSendToggle();
+      injectAutoSendToggle(composer);
       sidebarController()?.scheduleLocalSidebarRefresh?.();
       removeNewSessionButtons();
       injectLoadPastButton();
@@ -904,7 +789,8 @@
           insertionAnchor.insertAdjacentElement('afterend', saveButton);
         }
 
-        const providerCompletionSignal = Boolean(keepProviderActionBarVisible(copyButton));
+        const actionBar = keepProviderActionBarVisible(copyButton);
+        const providerCompletionSignal = Boolean(actionBar && currentProviderAdapter().actionBarCompletionSignal);
 
         if (sender === 'bot' && isNewestAssistant && !hasNewerUserTurn) {
           autosaveController()?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {
@@ -948,7 +834,17 @@
     }
 
     function mutationNeedsInjection(record) {
-      if (!record || record.type !== 'childList') return false;
+      if (!record) return false;
+      if (record.type === 'attributes') {
+        return (
+          !isExtensionOwnedNode(record.target) &&
+          Boolean(
+            record.target.matches?.('textarea, [contenteditable="true"]') ||
+            record.target.querySelector?.('textarea, [contenteditable="true"]')
+          )
+        );
+      }
+      if (record.type !== 'childList') return false;
       if (isExtensionOwnedNode(record.target)) return false;
       if (nodeTouchesRelevantUi(record.target)) return true;
 
@@ -1016,12 +912,27 @@
       });
     }
 
+    function scheduleComposerRefresh(event) {
+      if (composerFrame !== null || !shouldExposeLocalChatUi() || isExtensionOwnedNode(event.target)) return;
+      composerFrame = window.requestAnimationFrame(() => {
+        composerFrame = null;
+        if (shouldExposeLocalChatUi()) refreshAuxiliaryUi();
+      });
+    }
+
+    const composerEvents = ['scroll', 'resize', 'hashchange', 'popstate'];
+
     function startContentScriptRuntime() {
       if (started) return;
       started = true;
 
       mutationObserver = new MutationObserver(handleMutations);
-      mutationObserver.observe(document.documentElement, { childList: true, subtree: true });
+      mutationObserver.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributeFilter: ['hidden', 'inert', 'aria-hidden']
+      });
+      for (const type of composerEvents) window.addEventListener(type, scheduleComposerRefresh, true);
 
       autosaveController()?.installOutgoingPromptAutoSave?.();
       loadAutoSendPreference()
@@ -1079,6 +990,11 @@
       clearLocalChatAppHealthCheckTimer();
       if (scheduledInjectTimer !== null) clearTimeoutImpl(scheduledInjectTimer);
       scheduledInjectTimer = null;
+      if (started) {
+        for (const type of composerEvents) window.removeEventListener(type, scheduleComposerRefresh, true);
+        if (composerFrame !== null) window.cancelAnimationFrame(composerFrame);
+        composerFrame = null;
+      }
       mutationObserver?.disconnect?.();
       mutationObserver = null;
       if (periodicInjectTimer) clearInterval(periodicInjectTimer);

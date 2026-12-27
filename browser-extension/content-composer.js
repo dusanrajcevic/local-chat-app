@@ -5,6 +5,9 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function createLocalChatContentComposer() {
   'use strict';
 
+  const CHATGPT_COMPOSER_SELECTOR =
+    '[data-composer-body], [data-composer-surface="true"], form[data-chatgpt-composer], [data-testid="composer"]';
+
   const DEFAULTS = Object.freeze({
     clipboardCaptureTimeoutMs: 900,
     clipboardCapturePollMs: 80,
@@ -121,6 +124,15 @@
         .join(' ')
         .toLowerCase();
 
+      // Settings search and profile fields can also be textboxes in forms.
+      if (providerInfo().key === 'chatgpt') {
+        if (input.closest('aside, nav, [role="search"], [role="searchbox"]')) return false;
+        return Boolean(
+          input.closest(CHATGPT_COMPOSER_SELECTOR) ||
+          /prompt-textarea|chatgpt-composer|message chatgpt|ask chatgpt/.test(label)
+        );
+      }
+
       if (/prompt|composer|message|ask|textbox/.test(label)) return true;
       if (input.closest?.('form')) return true;
 
@@ -135,17 +147,23 @@
       return currentText.trim().length < 2000;
     }
 
-    function findComposerContainer() {
-      const inputs = Array.from(document.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]'))
-        .filter(
-          (input) =>
-            isVisibleElement(input) ||
-            document.activeElement === input ||
-            /prompt|composer/i.test(`${input.id || ''} ${input.getAttribute?.('data-testid') || ''}`)
-        )
-        .filter(isLikelyComposerInput);
+    function isVisibleComposerInput(input) {
+      if (!isVisibleElement(input) || input.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+      if (input.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false) return false;
+      const rect = input.getBoundingClientRect();
+      return rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth;
+    }
+
+    function findComposerContainer({ visibleOnly = false } = {}) {
+      const chatGpt = providerInfo().key === 'chatgpt';
+      if (chatGpt && [location.pathname, location.hash].some((part) => /^[/#]settings(?:[/?#]|$)/i.test(part)))
+        return null;
+      const inputs = composerInputs(document, { visibleOnly });
 
       for (const input of inputs.reverse()) {
+        if (chatGpt && visibleOnly) {
+          return input.closest(CHATGPT_COMPOSER_SELECTOR) || input.closest('form') || input.parentElement;
+        }
         let node = input;
         let depth = 0;
         const fallback = input.closest?.('form') || input.parentElement || null;
@@ -823,7 +841,10 @@
         return;
       }
 
-      if (!findComposerContainer()) return;
+      if (!findComposerContainer({ visibleOnly: true })) {
+        removeLoadPastButtons();
+        return;
+      }
 
       let controls = document.querySelector(`[${LOAD_PAST_MARKER}]`);
       if (!controls) {
@@ -915,15 +936,16 @@
       return findComposerContainer();
     }
 
-    function composerInputs(composer) {
+    function composerInputs(composer, { visibleOnly = false } = {}) {
       if (!composer) return [];
 
       return Array.from(composer.querySelectorAll('textarea, input[type="text"], [contenteditable="true"]'))
-        .filter(
-          (input) =>
-            isVisibleElement(input) ||
-            document.activeElement === input ||
-            /prompt|composer/i.test(`${input.id || ''} ${input.getAttribute?.('data-testid') || ''}`)
+        .filter((input) =>
+          visibleOnly
+            ? isVisibleComposerInput(input)
+            : isVisibleElement(input) ||
+              document.activeElement === input ||
+              /prompt|composer/i.test(`${input.id || ''} ${input.getAttribute?.('data-testid') || ''}`)
         )
         .filter(isLikelyComposerInput);
     }
@@ -934,7 +956,7 @@
       const direct = target.matches?.('textarea, [contenteditable="true"]')
         ? target
         : target.closest?.('textarea, [contenteditable="true"]');
-      if (direct && isVisibleElement(direct)) return direct;
+      if (direct && isVisibleElement(direct) && isLikelyComposerInput(direct)) return direct;
 
       return null;
     }

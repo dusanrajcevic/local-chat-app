@@ -428,6 +428,9 @@ test('ChatGPT September 2026 search-unit DOM resolves assistant action row and i
   );
 
   content.injectButtons();
+  assert.ok(!content.saveButtonForCopyButton(assistantTarget.copyButton));
+  content.markAssistantContainerReadyForTest(assistantTarget.container);
+  content.injectButtons();
 
   const saveButton = content.saveButtonForCopyButton(assistantTarget.copyButton);
   assert.ok(saveButton?.hasAttribute(content.markers.EXT_MARKER));
@@ -459,6 +462,7 @@ test('ChatGPT September 2026 multi-turn DOM keeps action bars associated with th
     ['Hi! 😊 How can I help you today?', 'I’m doing well too, thanks 😊 What are we working on today?']
   );
 
+  content.markAssistantContainerReadyForTest(assistantTargets.at(-1).container);
   content.injectButtons();
 
   for (const target of targets) {

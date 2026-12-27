@@ -26,7 +26,8 @@
       '[data-testid*="turn-action" i]',
       '.turn-action-controls'
     ],
-    actionBarCompletionSignal: true,
+    // ChatGPT can show Copy between a partial answer and another thinking phase.
+    actionBarCompletionSignal: false,
     actionBarAllowShortTurnText: true,
     actionBarCopySelectors: [
       '[data-testid="copy-turn-action-button"]',
@@ -87,6 +88,7 @@
     ],
     userLabelPattern: /\b(user|human)\b/i,
     assistantLabelPattern: /\b(assistant|bot|ai|chatgpt)\b/i,
+    streamingTurnSelector: '[data-content-search-turn-key], [data-testid^="conversation-turn"]',
     streamingSelectors: [
       '[aria-busy="true"]',
       '[data-is-streaming="true"]',
