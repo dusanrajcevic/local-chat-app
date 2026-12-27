@@ -10,6 +10,12 @@ const {
   CURRENT_SESSION_SCHEMA_VERSION
 } = require('../config');
 const { appError } = require('../errors');
+const {
+  COMPACTION_MEMORY_VERSION,
+  renderCompactionMemoryMarkdown,
+  validateCompactionMemory,
+  validateCompactionSnapshot
+} = require('../services/compaction-contract');
 const { readJson } = require('./file-store');
 
 function storedDataError(kind, detail) {
@@ -110,10 +116,53 @@ function migrateLegacySessionRecord(session) {
   return true;
 }
 
-function validateCompactionRecord(compaction) {
+function validateCompactionRecord(compaction, { parentSessionId } = {}) {
   const kind = 'session';
   assertPlainObject(compaction, kind, 'compaction');
+  const version = compaction.version === undefined ? 1 : compaction.version;
+  if (version !== 1 && version !== COMPACTION_MEMORY_VERSION) {
+    throw storedDataError(kind, `compaction uses unsupported compaction version ${String(compaction.version)}`);
+  }
+  if (version === 1) {
+    for (const field of ['memory', 'snapshot']) {
+      if (compaction[field] !== undefined) {
+        throw storedDataError(kind, `legacy compaction must not contain ${field}`);
+      }
+    }
+  }
+
   assertRequiredString(compaction.text, kind, 'compaction.text', 2_000_000);
+  if (version === COMPACTION_MEMORY_VERSION) {
+    let memory;
+    try {
+      memory = validateCompactionMemory(compaction.memory);
+    } catch (error) {
+      throw storedDataError(kind, `compaction.memory is invalid: ${error.message}`);
+    }
+    if (JSON.stringify(memory) !== JSON.stringify(compaction.memory)) {
+      throw storedDataError(kind, 'compaction.memory must use normalized field order and trimmed strings');
+    }
+    if (compaction.text !== renderCompactionMemoryMarkdown(memory)) {
+      throw storedDataError(kind, 'compaction.text does not match deterministic memory Markdown');
+    }
+
+    let snapshot;
+    try {
+      snapshot = validateCompactionSnapshot(compaction.snapshot);
+    } catch (error) {
+      throw storedDataError(kind, `compaction.snapshot is invalid: ${error.message}`);
+    }
+    if (parentSessionId && snapshot.parentSessionId !== parentSessionId) {
+      throw storedDataError(kind, 'compaction.snapshot.parentSessionId does not match the session parentSessionId');
+    }
+    if (compaction.sourceMessageCount !== snapshot.coveredMessageCount) {
+      throw storedDataError(kind, 'compaction.sourceMessageCount must match compaction.snapshot.coveredMessageCount');
+    }
+    if (compaction.throughMessageId !== snapshot.lastCoveredMessageId) {
+      throw storedDataError(kind, 'compaction.throughMessageId must match compaction.snapshot.lastCoveredMessageId');
+    }
+  }
+
   assertPattern(compaction.requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.requestId');
   assertTimestamp(compaction.createdAt, kind, 'compaction.createdAt');
   assertOptionalString(compaction.providerKey, kind, 'compaction.providerKey', 80);
@@ -151,7 +200,7 @@ function validateSessionRelationship(session) {
   if (session.compactedSessionId !== undefined) {
     throw storedDataError(kind, 'compacted sessions must not contain compactedSessionId');
   }
-  validateCompactionRecord(session.compaction);
+  validateCompactionRecord(session.compaction, { parentSessionId: session.parentSessionId });
 }
 
 function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
@@ -261,6 +310,7 @@ module.exports = {
   CURRENT_SESSION_SCHEMA_VERSION,
   storedDataError,
   isPlainObject,
+  validateCompactionRecord,
   validateSessionRecord,
   validateFoldersDocument,
   validateStateDocument,

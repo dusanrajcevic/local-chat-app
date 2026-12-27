@@ -12,7 +12,7 @@
 - `middleware/security-headers.js`: Content Security Policy, Permissions Policy, frame/referrer, and MIME-sniffing headers;
 - `http/collection-response.js`: offset pagination metadata, `Link` headers, and ETag/conditional-response helpers;
 - `routes/`: route-level HTTP wiring for health, extension pairing, active-session, folders, sessions/messages/search, and trash;
-- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, and pure rolling-compaction planning;
+- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, pure rolling-compaction planning, and shared compaction memory/snapshot contracts (`compaction-contract.js`) with deterministic Markdown rendering and digest validation;
 - `storage/`: symlink-resistant JSON reads/writes, atomic writes, file locks, mutation recovery, folder/state/session queries, storage-change events, and the derived session index;
 - `validation.js`, `ids.js`, and `errors.js`: shared validation, ID/date helpers, and error handling.
 
@@ -64,7 +64,7 @@ The extension is split into:
 - `content-providers.js`: provider adapter registry used by Node tests and the browser runtime;
 - `content-dom.js`: shared DOM/extraction orchestration used by tests and the runtime;
 - `content-diagnostics.js`: privacy-preserving provider health reporting for selector hits, message discovery, sender inference, and extraction coverage;
-- `content-compaction.js`: versioned provider compaction prompt/response contract, request-ID generation, strict response parsing, and local API payload conversion;
+- `content-compaction.js`: versioned provider compaction prompt/response contracts for V1 and V2, request-ID generation, strict matching-envelope parsing with V2 structured-memory validation, and local API payload conversion;
 - `content-compaction-workflow.js`: Compact orchestration across provider composer send, structured response detection, persistence, active-session switching, and protocol-turn hiding;
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;

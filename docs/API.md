@@ -44,6 +44,14 @@ Compacted sessions share lifecycle metadata with their normal parent. Renaming t
 
 `GET /api/sessions/:sessionId/export` keeps normal-session exports as the complete archival transcript. For a compacted session, continuation export uses the stored `compaction.text` as the historical context and then appends only that compacted session's post-compaction messages. This is the text used by the browser extension's Load past conversation flow, so continuing from a compacted child carries forward the condensed history without repasting messages already represented by the compaction.
 
+### Compaction contracts (v2)
+
+Legacy compaction records omit `compaction.version` (or set it to `1`) and keep the existing `compaction.text` handoff behavior. Version `2` records add a structured `memory` object, a server-owned `snapshot`, and deterministic Markdown in `compaction.text`. Unsupported record, memory, or snapshot versions fail closed during validation.
+
+The v2 memory object contains a non-empty string `objective`, required string arrays `constraints`, `decisions`, `facts`, `completed`, `openIssues`, `nextActions`, and `corrections`, plus an optional `artifacts` string array. Empty arrays are allowed. Validation rejects missing or extra fields, non-string items, blank items, oversized fields or lists, total content over the shared budget, obvious refusal-only output, and server-owned metadata inside model output. The server derives `compaction.text` from validated memory as Markdown with fixed section order (`Objective`, `Constraints`, `Decisions`, `Facts`, `Completed`, `Open issues`, `Next actions`, `Corrections`, `Artifacts`), omitting empty sections and keeping literal text unescaped for the existing sanitized Markdown renderer.
+
+The server-owned snapshot version `1` contains `version`, `parentSessionId`, `baseChildRevision` (a revision token or `null` when no child base exists), positive integer `coveredMessageCount`, `lastCoveredMessageId`, `coveredDigest`, and `plannedCutoff` (`messageCount` and `lastMessageId`). It binds a compaction request to its plan through `planId` and `requestId`, and snapshot/plan fields never appear in provider model output. `coveredDigest` is `sha256:` followed by lowercase hex over the UTF-8 canonical serialization `JSON.stringify(messages.map(({ id, sender, text }) => [id, sender, text]))` using the covered messages in stored order, with roles (`me`/`bot`) and exact message text included. This canonical serialization is versioned with the snapshot version.
+
 ## Messages
 
 - `POST /api/sessions/:sessionId/messages`
