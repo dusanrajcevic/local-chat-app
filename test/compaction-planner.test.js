@@ -35,7 +35,6 @@ function strictConfig(overrides = {}) {
   return {
     inputTokenLimit: 500_000,
     retainTokens: 10_000,
-    minimumRetainedExchanges: 3,
     summaryTargetTokens: 3_000,
     summaryTargetMinTokens: 2_000,
     summaryTargetMaxTokens: 4_000,
@@ -453,4 +452,159 @@ test('planner is pure, counts serialized prompt framing, and keeps message objec
   assert.equal(withBoundary.retainedRange.startNumber, 5);
   assert.equal(withBoundary.retainedRange.endNumber, 6);
   assert.match(withBoundary.previousSummary.text, /Prior summary text/);
+});
+
+test('zero output capacity returns an actionable no-op instead of a ready plan', () => {
+  const messages = [
+    message(1, 'me', 'Older request that needs compaction'),
+    message(2, 'bot', 'Older reply that fits the prompt without output room'),
+    message(3, 'me', 'Newest question'),
+    message(4, 'bot', 'Newest reply')
+  ];
+  const configBase = {
+    retainTokens: 0,
+    summaryTargetMinTokens: 5,
+    summaryTargetMaxTokens: 10,
+    summaryTargetTokens: 10
+  };
+  const zeroPromptTokens = estimateTokens(
+    serializeCompactionPrompt({
+      instructions: DEFAULT_PLANNER_CONFIG.instructions,
+      previousSummary: '',
+      messages: messages.slice(0, 2),
+      summaryTargetTokens: 0
+    })
+  );
+
+  const exactFit = planCompaction(messages, {
+    config: strictConfig({ ...configBase, inputTokenLimit: zeroPromptTokens })
+  });
+  assert.equal(exactFit.status, 'noop');
+  assert.equal(exactFit.reason, 'insufficient_output_budget');
+  assert.equal(exactFit.warning.code, 'insufficient_output_budget');
+  assert.match(exactFit.warning.message, /output/i);
+  assert.equal(exactFit.batch, null);
+  assert.equal(exactFit.coveredRange, null);
+  assert.equal(exactFit.lastCoveredMessageId, null);
+  assert.equal(exactFit.estimates.outputTargetTokens, 0);
+
+  const oneTokenRoom = planCompaction(messages, {
+    config: strictConfig({ ...configBase, inputTokenLimit: zeroPromptTokens + 1 })
+  });
+  assert.equal(oneTokenRoom.status, 'ready');
+  assert.equal(oneTokenRoom.estimates.outputTargetTokens > 0, true);
+  assert.equal(oneTokenRoom.estimates.totalRequestTokens <= zeroPromptTokens + 1, true);
+});
+
+test('boundaries with missing, empty, whitespace, or non-string summary text fail closed', () => {
+  const messages = [
+    message(1, 'me', 'First question'),
+    message(2, 'bot', 'First answer'),
+    message(3, 'me', 'Second question'),
+    message(4, 'bot', 'Second answer'),
+    message(5, 'me', 'Newest question'),
+    message(6, 'bot', 'Newest answer')
+  ];
+  const config = strictConfig({ retainTokens: 0 });
+
+  for (const text of [undefined, '', '   \n\t ', null, 42, {}, []]) {
+    const boundary = { throughMessageId: messages[1].id };
+    if (text !== undefined) boundary.text = text;
+    const result = planCompaction(messages, { config, boundary });
+    assert.equal(result.status, 'noop', `Expected no-op for summary text ${JSON.stringify(text)}`);
+    assert.equal(result.reason, 'invalid_boundary');
+    assert.equal(result.batch, null);
+    assert.equal(result.coveredRange, null);
+    assert.equal(result.lastCoveredMessageId, null);
+    assert.deepEqual(result.previousSummary, { throughMessageId: null, text: '' });
+    assert.equal(result.estimates.verifiedCoveredMessages, 0);
+  }
+
+  const valid = planCompaction(messages, {
+    config,
+    boundary: { throughMessageId: messages[1].id, text: 'Summary text.' }
+  });
+  assert.equal(valid.status, 'ready');
+  assert.equal(valid.coveredRange.startNumber, 3);
+  assert.equal(valid.coveredRange.endNumber, 4);
+});
+
+test('no-op continuation estimates include previous summary tokens', () => {
+  const messages = [
+    message(1, 'me', 'Covered question'),
+    message(2, 'bot', 'Covered answer'),
+    message(3, 'me', 'Newest question'),
+    message(4, 'bot', 'Newest answer')
+  ];
+  const boundary = {
+    throughMessageId: messages[1].id,
+    text: 'A previous summary that still counts toward continuation context.'
+  };
+  const result = planCompaction(messages, { config: strictConfig({ retainTokens: 0 }), boundary });
+
+  assert.equal(result.status, 'noop');
+  assert.equal(result.reason, 'no_eligible_messages');
+  assert.equal(result.estimates.previousSummaryTokens > 0, true);
+  assert.equal(result.estimates.retainedTokens > 0, true);
+  assert.equal(
+    result.estimates.estimatedContinuationTokens,
+    result.estimates.retainedTokens + result.estimates.previousSummaryTokens
+  );
+  assert.equal(result.estimates.estimatedContinuationTokens > result.estimates.retainedTokens, true);
+});
+
+test('batch construction is linear for large eligible histories without repeated prompt serialization', () => {
+  const rawMessages = pairedMessages(1, 300, uniformText);
+  let textReads = 0;
+  const messages = rawMessages.map(
+    (item) =>
+      new Proxy(item, {
+        get(target, property, receiver) {
+          if (property === 'text') textReads += 1;
+          return Reflect.get(target, property, receiver);
+        }
+      })
+  );
+  const config = strictConfig({ retainTokens: 0, inputTokenLimit: 1_000_000 });
+  const result = planCompaction(messages, { config });
+
+  assert.equal(result.status, 'ready');
+  assert.equal(result.batch.count, 598);
+  assert.equal(result.lastCoveredMessageId, rawMessages[597].id);
+  assert.equal(
+    result.estimates.promptTokens,
+    estimateTokens(
+      serializeCompactionPrompt({
+        instructions: DEFAULT_PLANNER_CONFIG.instructions,
+        previousSummary: '',
+        messages: rawMessages.slice(0, 598),
+        summaryTargetTokens: result.estimates.outputTargetTokens
+      })
+    )
+  );
+  assert.equal(
+    textReads < messages.length * 25,
+    true,
+    `Expected linear text reads, got ${textReads} for ${messages.length} messages`
+  );
+});
+
+test('retention prefers three complete exchanges when they fit without a dead minimum setting', () => {
+  assert.equal(Object.prototype.hasOwnProperty.call(DEFAULT_PLANNER_CONFIG, 'minimumRetainedExchanges'), false);
+  const messages = [
+    message(1, 'me', 'One?'),
+    message(2, 'bot', 'One.'),
+    message(3, 'me', 'Two?'),
+    message(4, 'bot', 'Two.'),
+    message(5, 'me', 'Three?'),
+    message(6, 'bot', 'Three.'),
+    message(7, 'me', 'Four?'),
+    message(8, 'bot', 'Four.')
+  ];
+  const exchangeCost = estimateMessageTokens(messages[6]) + estimateMessageTokens(messages[7]);
+  const result = planCompaction(messages, { config: strictConfig({ retainTokens: exchangeCost * 3 }) });
+
+  assert.equal(result.retainedRange.startNumber, 3);
+  assert.equal(result.retainedRange.endNumber, 8);
+  assert.equal(result.retainedRange.count, 6);
 });
