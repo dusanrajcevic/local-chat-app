@@ -4,9 +4,10 @@ These instructions apply throughout the repository. Local Chat archives conversa
 
 ## Working with the owner
 
-- Start with `git status -sb` and inspect the relevant code, tests, and recent commits. Preserve existing work, including staged changes. Stay on the current branch unless asked to switch.
+- Start with `git status -sb` and inspect the relevant code, tests, and recent commits. Preserve existing work, including staged changes. Leave the branch unchanged for read-only tasks.
+- **Never commit or push directly to `main`.** If you are on `main`, create and switch to a dedicated branch before editing anything, including documentation. Use `git switch -c <type>/<short-description>`, for example `git switch -c docs/compaction-specs`. On an existing task branch, stay there unless the user asks to switch.
 - For a bug report, trace the cause, reproduce it with a focused regression test where possible, fix it, and verify the result. Respect requests for investigation or discussion only.
-- **Commit completed changes automatically**, including documentation, unless the user asks otherwise. Stage only your changes, review the staged diff, and run `git diff --cached --check`. Keep unrelated changes out of the commit. Never discard someone else's edits to get a clean tree.
+- **Commit completed changes automatically**, including documentation, unless the user asks otherwise. Stage only your changes, review the staged diff, and run `git diff --cached --check`. Immediately before committing, confirm `git branch --show-current` prints the intended task branch. If it prints `main` or nothing, create a task branch first. Keep unrelated changes out of the commit. Never discard someone else's edits to get a clean tree.
 - Match recent commit subjects with a concise imperative Conventional Commit, such as `fix(extension): preserve chat list scroll position on sidebar refresh`. Check `git log --no-merges -8 --oneline` for examples. Leave commits local unless asked to push.
 - Check `git status --short` afterward. Report the cause and fix, checks run, remaining limitations, and commit hash. For extension changes, remind the user to reload the unpacked extension in `chrome://extensions` and refresh affected tabs.
 
