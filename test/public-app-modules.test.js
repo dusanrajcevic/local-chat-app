@@ -940,6 +940,7 @@ test('event wiring delegates sidebar folder clicks and copy buttons to controlle
   let copiedMessage = null;
   let copiedCode = false;
   let compactedContextToggles = 0;
+  const compactedSectionToggles = [];
   eventsModule.wireEvents({
     state: harness.state,
     el: harness.el,
@@ -950,6 +951,9 @@ test('event wiring delegates sidebar folder clicks and copy buttons to controlle
       syncSenderCheckbox() {},
       toggleCompactedContext() {
         compactedContextToggles += 1;
+      },
+      toggleCompactedSection(sectionKey, control) {
+        compactedSectionToggles.push({ sectionKey, control });
       }
     },
     modal: harness.modal,
@@ -1004,6 +1008,13 @@ test('event wiring delegates sidebar folder clicks and copy buttons to controlle
   harness.el.messages.innerHTML = '<button data-toggle-compacted-context>Compacted context</button>';
   harness.el.messages.querySelector('[data-toggle-compacted-context]').click();
   assert.equal(compactedContextToggles, 1);
+
+  harness.el.messages.innerHTML = '<button data-toggle-compacted-section="objective">Objective</button>';
+  const sectionButton = harness.el.messages.querySelector('[data-toggle-compacted-section]');
+  sectionButton.click();
+  assert.equal(compactedSectionToggles.length, 1);
+  assert.equal(compactedSectionToggles[0].sectionKey, 'objective');
+  assert.equal(compactedSectionToggles[0].control, sectionButton);
 
   harness.state.currentSession = {
     id: 's1',

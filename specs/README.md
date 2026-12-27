@@ -14,7 +14,7 @@ Give an agent this prompt to execute one step.
 - [x] [02 — Define structured memory and snapshot contracts](02-contract.md)
 - [x] [03 — Commit exact boundaries and preserve recent turns](03-persistence.md)
 - [x] [04 — Run incremental compaction through the extension](04-workflow.md)
-- [ ] [05 — Assemble and display continuation context](05-continuation.md)
+- [x] [05 — Assemble and display continuation context](05-continuation.md)
 - [ ] [06 — Add Compact & Continue in a fresh chat](06-fresh-chat.md)
 - [ ] [07 — Show estimates and suggest compaction](07-meter.md)
 - [ ] [08 — Keep checkpoints and rebuild from the archive](08-checkpoints.md)

@@ -198,10 +198,46 @@ function withSessionRead(sessionId, consume) {
   });
 }
 
-async function getSessionExport(sessionId) {
-  return withSessionRead(sessionId, (session, found) =>
-    buildSessionExportResponse(session, found.dateDir, found.trashed)
-  );
+async function getSessionExport(sessionId, options = {}) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  const scope = options.scope === undefined ? 'continuation' : options.scope;
+  if (scope !== 'continuation' && scope !== 'archive') {
+    throw appError(400, 'Export scope must be "continuation" or "archive".');
+  }
+
+  return withMutationConsistency(async () => {
+    const found = await findSessionFile(safeSessionId, true);
+    if (!found) throw appError(404, 'Session not found.');
+    const session = await readFoundSession(found, safeSessionId);
+
+    let parent = null;
+    let parentFound = null;
+    if (session.kind === 'compacted' && session.parentSessionId) {
+      parentFound = await findSessionFile(session.parentSessionId, true);
+      if (parentFound) {
+        parent = await readSessionRecord(parentFound.filePath, {
+          expectedId: session.parentSessionId,
+          trashed: parentFound.trashed
+        });
+      }
+    }
+
+    if (scope === 'archive' && session.kind === 'compacted') {
+      if (!parent) {
+        throw appError(409, 'The original archive is missing. Restore the original chat before exporting it.', {
+          code: 'compaction_invalidated',
+          action: 'rebuild_from_parent',
+          details: { parentSessionId: session.parentSessionId || null, reason: 'parent-missing' }
+        });
+      }
+      return buildSessionExportResponse(parent, parentFound.dateDir, parentFound.trashed, { scope: 'archive' });
+    }
+
+    return buildSessionExportResponse(session, found.dateDir, found.trashed, {
+      scope,
+      ...(session.kind === 'compacted' ? { parent } : {})
+    });
+  });
 }
 
 async function readSession(sessionId) {

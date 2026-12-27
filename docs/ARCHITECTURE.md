@@ -40,7 +40,7 @@ Current hardening includes:
 - `state.mjs`: initial state, DOM element lookup, formatting helpers, and sender-name helpers;
 - `render.mjs`: folder/session/trash/message rendering and sidebar state;
 - `message-navigator.mjs`: right-side user-message markers, hover/focus previews, active-turn tracking, and jump navigation;
-- `export.mjs`: chat export text and continuation-context wrapping, including compacted context plus post-compaction messages for compacted sessions;
+- `export.mjs`: deterministic continuation-context assembly and measurement shared with the server exporter, including v1/v2 validated summaries, optional pinned/retrieved sections, retained parent history from the verified cutoff, stale-coverage rejection, and separate full-archive support;
 - `modals.mjs`: shared edit/prompt/search dialog state, focus containment, and focus restoration;
 - `clipboard.mjs`: chat/message Markdown copy helpers and fenced-code copying;
 - `controllers.mjs`: small controller composition root;
@@ -52,7 +52,7 @@ Current hardening includes:
 - `events.mjs`: event delegation and keyboard wiring;
 - `markdown.mjs`: escaping, URL sanitization, tables, lists, language-aware fenced-code headers/copy controls, and inline formatting.
 
-`public/index.html` loads only `<script type="module" src="./app/main.mjs"></script>`, so browser execution no longer depends on global `window.LocalChat*` script ordering.
+`public/index.html` loads only `<script type="module" src="./app/main.mjs"></script>`, so browser execution no longer depends on global `window.LocalChat*` script ordering. Compacted v2 sessions render sanitized memory sections as keyboard-accessible expandable controls with covered and retained counts; v1 summaries remain readable as sanitized Markdown, and stale coverage shows an explicit status instead of stale content.
 
 ### Browser extension
 
@@ -70,7 +70,7 @@ The extension is split into:
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
 - `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, and session-selection behavior;
-- `content-composer.js`: composer detection, transcript insertion, pasted-text attachment fallbacks, Load past conversations modal/search behavior, and top active-folder controls;
+- `content-composer.js`: composer detection, transcript insertion, pasted-text attachment fallbacks, Load past conversations modal/search behavior, draft protection, context-budget measurement/dialog, and top active-folder controls;
 - `content-runtime.js`: local-app availability checks, auto-save toggle state/UI, Save local button target selection/injection, and content-script runtime scheduling;
 - `content.js`: small bootstrap/coordinator that wires the DOM, message-save, autosave, sidebar, composer, compaction workflow, and runtime modules together;
 - `popup.*`: loopback local API URL and pairing-code configuration.

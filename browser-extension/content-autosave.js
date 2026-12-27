@@ -169,7 +169,9 @@
         button?.hasAttribute?.(markers.LOAD_PAST_MARKER) ||
         button?.hasAttribute?.(markers.TOP_PIN_SELECT_MARKER) ||
         button?.hasAttribute?.(markers.AUTO_SEND_TOGGLE_MARKER) ||
-        button?.closest?.(`[${markers.LOAD_PAST_MARKER}], [${markers.LOCAL_SIDEBAR_MARKER}]`)
+        button?.closest?.(
+          `[${markers.LOAD_PAST_MARKER}], [${markers.LOCAL_SIDEBAR_MARKER}], #local-chat-context-budget-modal`
+        )
       );
     }
 

@@ -108,7 +108,7 @@ Open the active local chat with an empty, idle provider composer and click **Com
 
 For multiple requests, review the provider, message range and estimated request count before confirming. You can cancel before saving. A failed or cancelled batch leaves the existing compacted session unchanged. Requests already sent remain in provider history.
 
-After all batches pass validation, Local Chat creates or updates one compacted child and opens it locally. The parent keeps the complete transcript. The child contains the expandable **Compacted context** followed by the recent exchanges and later arrivals. Export and Load past conversations use that context and those messages.
+After all batches pass validation, Local Chat creates or updates one compacted child and opens it locally. The parent keeps the complete transcript. The child contains the expandable **Compacted context** with covered and retained message counts and expandable memory sections, followed by the recent exchanges and later arrivals. Export and Load past conversations use the same deterministic context: continuation instructions, the validated summary, and retained parent messages from the verified cutoff without dropping repeated text. Stale coverage is rejected explicitly. Copy entire chat and Load past never insert oversize context silently: Load past explains the measured size, offers a context-budget adjustment, and keeps a non-empty draft unchanged.
 
 **Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context. Start a fresh provider chat to use a new history.
 

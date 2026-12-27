@@ -817,6 +817,7 @@
             `[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`,
             `[${LOCAL_SIDEBAR_MARKER}]`,
             `#${LOAD_PAST_MODAL_ID}`,
+            '#local-chat-context-budget-modal',
             '#local-chat-save-toast'
           ].join(',')
         )

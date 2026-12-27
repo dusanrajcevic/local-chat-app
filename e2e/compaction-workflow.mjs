@@ -256,12 +256,27 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     const childExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}/export`);
     const parentExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(happyParent.id)}/export`);
+    const archiveExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}/export?scope=archive`);
     assert.match(childExport.text, /Compacted context \(4 source messages\):/);
     assert.match(childExport.text, /testing Local Chat App compaction end to end/i);
+    assert.match(
+      childExport.text,
+      /Retained history \(4 source messages covered by compacted context; \d+ retained\):/
+    );
     assert.match(childExport.text, /Continue after compacting the conversation\./);
     assert.doesNotMatch(childExport.text, /Happy source message 1/);
+    assert.equal(childExport.scope, 'continuation');
+    assert.equal(childExport.context.compactionVersion, 2);
+    assert.equal(childExport.context.coveredMessageCount, 4);
+    assert.ok(childExport.context.estimatedTokens > 0);
+    assert.equal(childExport.context.fitsBudget, true);
     assert.match(parentExport.text, /Happy source message 1/);
     assert.match(parentExport.text, /Continue after compacting the conversation\./);
+    assert.equal(archiveExport.scope, 'archive');
+    assert.equal(archiveExport.format, 'full-archive');
+    assert.equal(archiveExport.session.id, happyParent.id);
+    assert.match(archiveExport.text, /Happy source message 1/);
+    assert.doesNotMatch(archiveExport.text, /Compacted context \(/);
 
     const localPage = await context.newPage();
     const localFailures = monitorBrowserFailures(localPage);
@@ -270,7 +285,8 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     await localPage.getByRole('heading', { name: /Compaction E2E source \(compacted\)/ }).waitFor();
     const contextToggle = localPage.locator('[data-toggle-compacted-context]');
     assert.equal(await contextToggle.getAttribute('aria-expanded'), 'false');
-    assert.match(await contextToggle.textContent(), /4 source messages/);
+    assert.match(await contextToggle.textContent(), /4 source messages covered/);
+    assert.match(await contextToggle.textContent(), /\d+ retained messages?/);
     assert.equal(await localPage.locator('#compactedContextContent').isHidden(), true);
     await contextToggle.click();
     assert.equal(await contextToggle.getAttribute('aria-expanded'), 'true');
@@ -278,8 +294,23 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       .locator('#compactedContextContent')
       .getByText(/testing Local Chat App compaction end to end/i)
       .waitFor();
+    const objectiveToggle = localPage.locator('[data-toggle-compacted-section="objective"]');
+    assert.equal(await objectiveToggle.getAttribute('aria-expanded'), 'true');
+    await objectiveToggle.click();
+    assert.equal(await objectiveToggle.getAttribute('aria-expanded'), 'false');
+    assert.match(await localPage.locator('#appStatus').textContent(), /Objective section collapsed\./);
+    await objectiveToggle.click();
+    assert.equal(await objectiveToggle.getAttribute('aria-expanded'), 'true');
+    assert.match(await localPage.locator('#appStatus').textContent(), /Objective section expanded\./);
     assert.equal(await localPage.locator('.compacted-context .message-actions').count(), 0);
     assert.equal(await localPage.locator('#messageNavigator [data-message-nav-id]').count(), 3);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: baseUrl });
+    await localPage.locator('#copyChatBtn').click();
+    await pollUntil(
+      () => localPage.evaluate(() => navigator.clipboard.readText()),
+      (copied) => copied === childExport.text,
+      { label: 'compacted clipboard content' }
+    );
     for (const sender of ['me', 'bot']) {
       await apiJson(baseUrl, `/api/sessions/${childId}/messages`, {
         method: 'POST',

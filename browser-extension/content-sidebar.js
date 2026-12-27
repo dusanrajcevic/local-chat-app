@@ -216,7 +216,8 @@
     function isLikelyLeftSidebarShape(element) {
       if (!element || !isVisibleElement(element)) return false;
       if (element === document.body || element === document.documentElement) return false;
-      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return false;
+      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal`))
+        return false;
       if (element.querySelector?.('textarea, [contenteditable="true"]')) return false;
 
       const rect = element.getBoundingClientRect?.();
@@ -297,7 +298,8 @@
       const hints = sidebarProviderHints();
       const unique = [...new Set(candidates)].filter((element) => {
         if (!element || !isVisibleElement(element)) return false;
-        if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return false;
+        if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal`))
+          return false;
         if (element.querySelector?.('textarea, [contenteditable="true"]')) return false;
 
         const rect = element.getBoundingClientRect?.();
@@ -406,7 +408,8 @@
     function sidebarSectionScore(element, root) {
       if (!element || !root || !isVisibleElement(element)) return -1;
       if (element === root || element.hasAttribute?.(LOCAL_SIDEBAR_MARKER)) return -1;
-      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return -1;
+      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal`))
+        return -1;
       if (isNativeSidebarControl(element)) return -1;
 
       const rootRect = root.getBoundingClientRect?.();
@@ -1136,7 +1139,9 @@
         const exportText = String(response.text || '');
 
         try {
-          await replaceComposerWithText(exportText);
+          await replaceComposerWithText(exportText, {
+            budgetTokens: response.context?.budgetTokens
+          });
           showToast(
             exportText.trim()
               ? `Loaded local chat → ${title}. Future saves go there.`

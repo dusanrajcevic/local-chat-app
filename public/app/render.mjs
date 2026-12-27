@@ -7,13 +7,25 @@ function createRenderer({
   formatDate,
   getBotName,
   nextMessageSender,
-  messageNavigator
+  messageNavigator,
+  announceStatus = () => {}
 }) {
   const htmlEscape = escapeHtml || ((value) => String(value || ''));
   const markdown = renderMarkdown || htmlEscape;
   const dateFormatter = formatDate || ((value) => String(value || ''));
   const botName = (session = state.currentSession) => (getBotName ? getBotName(session) : 'AI Bot');
   const expandedCompactedContexts = new Set();
+  const collapsedCompactedSections = new Map();
+  const COMPACTED_MEMORY_SECTIONS = [
+    ['constraints', 'Constraints'],
+    ['decisions', 'Decisions'],
+    ['facts', 'Facts'],
+    ['completed', 'Completed'],
+    ['openIssues', 'Open issues'],
+    ['nextActions', 'Next actions'],
+    ['corrections', 'Corrections'],
+    ['artifacts', 'Artifacts']
+  ];
 
   function applySidebarState() {
     el.appShell.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
@@ -144,17 +156,140 @@ function createRenderer({
     );
   }
 
+  function isPlainObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  }
+
+  function coveredMessageCountFor(session) {
+    const compaction = session?.compaction || {};
+    if (compaction.version === 2) {
+      return Number.isInteger(compaction.snapshot?.coveredMessageCount)
+        ? compaction.snapshot.coveredMessageCount
+        : null;
+    }
+    return Number.isInteger(compaction.sourceMessageCount) ? compaction.sourceMessageCount : null;
+  }
+
+  function hasInvalidCompactedCoverage(session) {
+    if (session?.kind !== 'compacted') return false;
+    const compaction = session.compaction || {};
+    if (compaction.version !== 2) return false;
+    const snapshot = compaction.snapshot;
+    if (!isPlainObject(snapshot) || snapshot.version !== 1) return true;
+    if (!Number.isInteger(snapshot.coveredMessageCount) || snapshot.coveredMessageCount < 1) return true;
+    if (typeof snapshot.lastCoveredMessageId !== 'string' || !snapshot.lastCoveredMessageId) return true;
+    if (typeof snapshot.coveredDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(snapshot.coveredDigest)) {
+      return true;
+    }
+    if (
+      !isPlainObject(snapshot.plannedCutoff) ||
+      !Number.isInteger(snapshot.plannedCutoff.messageCount) ||
+      snapshot.plannedCutoff.messageCount < snapshot.coveredMessageCount ||
+      typeof snapshot.plannedCutoff.lastMessageId !== 'string' ||
+      !snapshot.plannedCutoff.lastMessageId
+    ) {
+      return true;
+    }
+    if (compaction.sourceMessageCount !== snapshot.coveredMessageCount) return true;
+    if (compaction.throughMessageId !== snapshot.lastCoveredMessageId) return true;
+    if (session.parentSessionId && snapshot.parentSessionId !== session.parentSessionId) return true;
+    if (!isPlainObject(compaction.memory)) return true;
+    if (typeof compaction.memory.objective !== 'string' || !compaction.memory.objective.trim()) return true;
+    for (const field of [
+      'constraints',
+      'decisions',
+      'facts',
+      'completed',
+      'openIssues',
+      'nextActions',
+      'corrections'
+    ]) {
+      if (!Array.isArray(compaction.memory[field])) return true;
+      if (!compaction.memory[field].every((item) => typeof item === 'string' && item.trim())) return true;
+    }
+    if (
+      compaction.memory.artifacts !== undefined &&
+      (!Array.isArray(compaction.memory.artifacts) ||
+        !compaction.memory.artifacts.every((item) => typeof item === 'string' && item.trim()))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function renderMemoryListItems(items) {
+    return items
+      .map((item) => {
+        const lines = String(item).split('\n');
+        return lines.map((line, index) => (index === 0 ? `- ${line}` : `  ${line}`)).join('\n');
+      })
+      .join('\n');
+  }
+
+  function compactedMemorySections(session) {
+    const memory = session?.compaction?.memory;
+    if (!isPlainObject(memory) || typeof memory.objective !== 'string' || !memory.objective.trim()) return null;
+    const sections = [{ key: 'objective', title: 'Objective', body: memory.objective }];
+    for (const [field, title] of COMPACTED_MEMORY_SECTIONS) {
+      const items = memory[field];
+      if (!Array.isArray(items) || items.length === 0) continue;
+      sections.push({ key: field, title, body: renderMemoryListItems(items) });
+    }
+    return sections;
+  }
+
+  function renderCompactedContextContent(session) {
+    if (session.compaction.version !== 2) return markdown(session.compaction.text);
+    const sections = compactedMemorySections(session);
+    if (!sections) return markdown(session.compaction.text);
+    const collapsed = collapsedCompactedSections.get(session.id) || new Set();
+    return `
+      <div class="compacted-context-sections">
+        ${sections
+          .map((section, index) => {
+            const expanded = !collapsed.has(section.key);
+            const contentId = `compactedSectionContent-${index}`;
+            return `
+          <section class="compacted-context-section" data-compacted-section="${htmlEscape(section.key)}">
+            <button
+              type="button"
+              class="compacted-section-toggle"
+              data-toggle-compacted-section="${htmlEscape(section.key)}"
+              aria-expanded="${expanded}"
+              aria-controls="${contentId}"
+            >
+              <span class="compacted-section-title">${htmlEscape(section.title)}</span>
+              <span class="compacted-context-chevron" aria-hidden="true">›</span>
+            </button>
+            <div id="${contentId}" class="compacted-section-content" ${expanded ? '' : 'hidden'}>
+              ${markdown(section.body)}
+            </div>
+          </section>
+        `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
   function renderCompactedContext(session = state.currentSession) {
     if (!hasCompactedContext(session)) return '';
     if (session.compaction.invalidatedAt) {
       return '<p role="status">Summary out of date. Open the original chat to continue or rebuild the summary.</p>';
     }
+    if (hasInvalidCompactedCoverage(session)) {
+      return '<p role="status">Compacted context coverage is invalid. Rebuild it from the original chat.</p>';
+    }
 
     const expanded = expandedCompactedContexts.has(session.id);
-    const sourceCount = session.compaction.sourceMessageCount;
+    const sourceCount = coveredMessageCountFor(session);
+    const retainedCount = Array.isArray(session.messages) ? session.messages.length : 0;
     const sourceLabel = Number.isInteger(sourceCount)
-      ? `${sourceCount} source message${sourceCount === 1 ? '' : 's'}`
+      ? `${sourceCount} source message${sourceCount === 1 ? '' : 's'} covered`
       : 'Compacted history';
+    const retainedLabel = `${retainedCount} retained message${retainedCount === 1 ? '' : 's'}`;
 
     return `
       <section class="compacted-context" aria-labelledby="compactedContextTitle">
@@ -167,7 +302,7 @@ function createRenderer({
         >
           <span class="compacted-context-heading">
             <span id="compactedContextTitle" class="compacted-context-title">Compacted context</span>
-            <span class="compacted-context-meta">${htmlEscape(sourceLabel)}</span>
+            <span class="compacted-context-meta">${htmlEscape(sourceLabel)} · ${htmlEscape(retainedLabel)}</span>
           </span>
           <span class="compacted-context-chevron" aria-hidden="true">›</span>
         </button>
@@ -176,7 +311,7 @@ function createRenderer({
           class="compacted-context-content"
           ${expanded ? '' : 'hidden'}
         >
-          ${markdown(session.compaction.text)}
+          ${renderCompactedContextContent(session)}
         </div>
       </section>
     `;
@@ -196,6 +331,39 @@ function createRenderer({
 
     if (expanded) expandedCompactedContexts.add(session.id);
     else expandedCompactedContexts.delete(session.id);
+    announceStatus(expanded ? 'Compacted context expanded.' : 'Compacted context collapsed.');
+  }
+
+  function toggleCompactedSection(sectionKey, control = null) {
+    const session = state.currentSession;
+    if (!hasCompactedContext(session)) return;
+    const key = String(sectionKey || '');
+    if (!key) return;
+
+    const buttons = Array.from(el.messages.querySelectorAll('[data-toggle-compacted-section]'));
+    const toggle =
+      control && control.getAttribute?.('data-toggle-compacted-section') === key
+        ? control
+        : buttons.find((button) => button.getAttribute('data-toggle-compacted-section') === key);
+    if (!toggle) return;
+
+    const contentId = toggle.getAttribute('aria-controls');
+    const content = contentId ? el.messages.querySelector(`[id="${contentId}"]`) : null;
+    if (!content) return;
+
+    const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+    toggle.setAttribute('aria-expanded', String(expanded));
+    content.hidden = !expanded;
+
+    let collapsed = collapsedCompactedSections.get(session.id);
+    if (!collapsed) {
+      collapsed = new Set();
+      collapsedCompactedSections.set(session.id, collapsed);
+    }
+    if (expanded) collapsed.delete(key);
+    else collapsed.add(key);
+    const title = toggle.querySelector('.compacted-section-title')?.textContent || 'Compacted section';
+    announceStatus(`${title} section ${expanded ? 'expanded' : 'collapsed'}.`);
   }
 
   function renderMessageActions(message) {
@@ -305,7 +473,16 @@ function createRenderer({
     const compactedContext = renderCompactedContext(state.currentSession);
 
     if (!state.currentSession.messages.length) {
-      const emptyTitle = compactedContext ? 'No messages after compaction yet' : 'No messages yet';
+      const compactedIsV2 = state.currentSession.compaction?.version === 2;
+      const compactedIsValidV2 =
+        compactedIsV2 &&
+        !state.currentSession.compaction?.invalidatedAt &&
+        !hasInvalidCompactedCoverage(state.currentSession);
+      const emptyTitle = compactedContext
+        ? compactedIsValidV2
+          ? 'No retained messages yet'
+          : 'No messages after compaction yet'
+        : 'No messages yet';
       const emptyCopy = compactedContext ? 'Continue the conversation below.' : 'Write the first message below.';
       el.messages.innerHTML = `${compactedContext}<div class="empty-card${
         compactedContext ? ' compacted-empty-tail' : ''
@@ -348,6 +525,7 @@ function createRenderer({
     hasCompactedContext,
     renderCompactedContext,
     toggleCompactedContext,
+    toggleCompactedSection,
     renderMessageActions,
     renderMessageFooterActions,
     renderMessages

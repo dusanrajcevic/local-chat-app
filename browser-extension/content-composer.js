@@ -16,8 +16,11 @@
     composerReadyTimeoutMs: 15000,
     composerReadyPollMs: 150,
     modalSearchDebounceMs: 260,
-    composerClearSettleMs: 180
+    composerClearSettleMs: 180,
+    contextBudgetTokens: 128000
   });
+  const CONTINUATION_ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
+  const CONTEXT_BUDGET_MODAL_ID = 'local-chat-context-budget-modal';
 
   function createComposerController(deps = {}, options = {}) {
     const config = { ...DEFAULTS, ...options };
@@ -67,6 +70,8 @@
     const handleLocalPinSelectInteractionEvent = deps.handleLocalPinSelectInteractionEvent || (() => {});
     const handleLocalSidebarChange = deps.handleLocalSidebarChange || (() => {});
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
+    const requestContextBudgetAdjustment = deps.requestContextBudgetAdjustment || null;
+    let contextBudgetAdjusted = false;
 
     function extensionChrome() {
       if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
@@ -82,7 +87,8 @@
       [${TOP_PIN_SELECT_MARKER}],
       [${AUTO_SEND_TOGGLE_MARKER}],
       [${LOCAL_SIDEBAR_MARKER}],
-      #${LOAD_PAST_MODAL_ID}
+      #${LOAD_PAST_MODAL_ID},
+      #${CONTEXT_BUDGET_MODAL_ID}
     `)
       );
     }
@@ -396,7 +402,7 @@
       if (!isVisibleElement(button)) return false;
       if (
         button.closest?.(
-          `[${EXT_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`
+          `[${EXT_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #${CONTEXT_BUDGET_MODAL_ID}`
         )
       )
         return false;
@@ -530,10 +536,224 @@
       };
     }
 
-    async function replaceComposerWithText(text) {
-      await clearComposerForLocalChatLoad();
+    function normalizeBudgetTokens(value) {
+      const budget = value === undefined || value === null ? config.contextBudgetTokens : value;
+      if (!Number.isInteger(budget) || budget <= 0) {
+        throw new RangeError('Continuation context budget tokens must be a positive integer.');
+      }
+      return budget;
+    }
+
+    function utf8ByteLength(value) {
+      const text = String(value ?? '');
+      let bytes = 0;
+      for (let index = 0; index < text.length; index += 1) {
+        const code = text.charCodeAt(index);
+        if (code < 0x80) {
+          bytes += 1;
+        } else if (code < 0x800) {
+          bytes += 2;
+        } else if (
+          code >= 0xd800 &&
+          code <= 0xdbff &&
+          index + 1 < text.length &&
+          text.charCodeAt(index + 1) >= 0xdc00 &&
+          text.charCodeAt(index + 1) <= 0xdfff
+        ) {
+          bytes += 4;
+          index += 1;
+        } else {
+          bytes += 3;
+        }
+      }
+      return bytes;
+    }
+
+    function measureSerializedContext(text, { budgetTokens } = {}) {
+      const normalizedBudget = normalizeBudgetTokens(budgetTokens);
+      const value = String(text ?? '');
+      const byteCount = utf8ByteLength(value);
+      const estimatedTokens = byteCount > 0 ? Math.max(1, Math.ceil(byteCount / 4)) : 0;
+      return {
+        estimator: CONTINUATION_ESTIMATOR_ID,
+        characterCount: value.length,
+        byteCount,
+        estimatedTokens,
+        budgetTokens: normalizedBudget,
+        fitsBudget: estimatedTokens <= normalizedBudget,
+        overByTokens: Math.max(0, estimatedTokens - normalizedBudget)
+      };
+    }
+
+    function openContextBudgetDialog({ measurement }) {
+      return new Promise((resolve) => {
+        if (typeof document === 'undefined' || !document.body) {
+          resolve(null);
+          return;
+        }
+        document.getElementById(CONTEXT_BUDGET_MODAL_ID)?.remove();
+        const previousFocus = document.activeElement;
+        const suggested = Math.max(measurement.estimatedTokens, measurement.budgetTokens);
+        const overlay = document.createElement('div');
+        overlay.id = CONTEXT_BUDGET_MODAL_ID;
+        overlay.className = 'local-chat-modal-backdrop';
+        overlay.dataset.localChatProvider = providerInfo().key || 'unknown';
+        overlay.innerHTML = `
+      <div class="local-chat-modal-card local-chat-modal-card--compact" role="dialog" aria-modal="true" aria-labelledby="localChatContextBudgetTitle" aria-describedby="localChatContextBudgetDescription">
+        <div class="local-chat-modal-header">
+          <div>
+            <div class="local-chat-modal-eyebrow">Local Chat</div>
+            <h2 id="localChatContextBudgetTitle">Context is too large</h2>
+            <p id="localChatContextBudgetDescription">This conversation context is about ${escapeHtml(measurement.estimatedTokens)} estimated tokens. The current budget is ${escapeHtml(measurement.budgetTokens)} tokens. Nothing was inserted, and your draft is unchanged. Raise the budget to load the full context; no required content is dropped.</p>
+          </div>
+          <button type="button" class="local-chat-modal-close" aria-label="Close">×</button>
+        </div>
+        <div class="local-chat-modal-form">
+          <label class="local-chat-modal-eyebrow" for="localChatContextBudgetInput">Context budget in tokens</label>
+          <input id="localChatContextBudgetInput" class="local-chat-modal-input" type="number" min="1" step="1000" inputmode="numeric" value="${escapeHtml(suggested)}" />
+          <div class="local-chat-modal-error" data-local-chat-budget-error role="alert"></div>
+          <div class="local-chat-modal-actions">
+            <button type="button" class="local-chat-modal-button" data-local-chat-dialog-cancel>Cancel</button>
+            <button type="button" class="local-chat-modal-button local-chat-modal-button--primary" data-local-chat-dialog-submit>Load full context</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+        const input = overlay.querySelector('#localChatContextBudgetInput');
+        const errorEl = overlay.querySelector('[data-local-chat-budget-error]');
+        let settled = false;
+        const cleanup = (value) => {
+          if (settled) return;
+          settled = true;
+          document.removeEventListener('keydown', onKeyDown, true);
+          overlay.remove();
+          if (previousFocus?.focus && document.documentElement.contains(previousFocus)) {
+            try {
+              previousFocus.focus();
+            } catch {}
+          }
+          resolve(value);
+        };
+        const submit = () => {
+          const value = Number(input.value);
+          if (!Number.isInteger(value) || value <= 0) {
+            errorEl.textContent = 'Enter a positive whole number of tokens.';
+            input.focus();
+            return;
+          }
+          if (value < measurement.estimatedTokens) {
+            errorEl.textContent = `The budget must be at least ${measurement.estimatedTokens} estimated tokens for this context.`;
+            input.focus();
+            return;
+          }
+          cleanup(value);
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cleanup(null);
+            return;
+          }
+          if (event.key !== 'Tab') return;
+          const focusable = Array.from(
+            overlay.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
+          ).filter((element) => !element.disabled && element.tabIndex !== -1);
+          if (!focusable.length) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        };
+
+        overlay.addEventListener('click', (event) => {
+          if (
+            event.target === overlay ||
+            event.target.closest?.('[data-local-chat-dialog-cancel], .local-chat-modal-header .local-chat-modal-close')
+          ) {
+            cleanup(null);
+          }
+          if (event.target.closest?.('[data-local-chat-dialog-submit]')) submit();
+        });
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            submit();
+          }
+        });
+
+        document.addEventListener('keydown', onKeyDown, true);
+        document.body.appendChild(overlay);
+        input.focus();
+        input.select?.();
+      });
+    }
+
+    async function ensureSerializedContextFits(text, options = {}) {
+      let requestedBudget = options.budgetTokens;
+      if (
+        contextBudgetAdjusted &&
+        (requestedBudget === undefined || requestedBudget === null || config.contextBudgetTokens > requestedBudget)
+      ) {
+        requestedBudget = config.contextBudgetTokens;
+      }
+      let budgetTokens = normalizeBudgetTokens(requestedBudget);
+      let measurement = measureSerializedContext(text, { budgetTokens });
+      if (measurement.fitsBudget) return measurement;
+
+      const adjusted = requestContextBudgetAdjustment
+        ? await requestContextBudgetAdjustment({ measurement, text })
+        : await openContextBudgetDialog({ measurement });
+      if (adjusted === null || adjusted === undefined) {
+        throw new Error(
+          `This conversation context is too large to load: about ${measurement.estimatedTokens} estimated tokens, above the ${measurement.budgetTokens}-token budget. Nothing was inserted and your draft is unchanged.`
+        );
+      }
+
+      budgetTokens = normalizeBudgetTokens(adjusted);
+      measurement = measureSerializedContext(text, { budgetTokens });
+      if (!measurement.fitsBudget) {
+        throw new Error(
+          `This conversation context is still too large: about ${measurement.estimatedTokens} estimated tokens, above the ${measurement.budgetTokens}-token budget. Nothing was inserted and your draft is unchanged.`
+        );
+      }
+      config.contextBudgetTokens = budgetTokens;
+      contextBudgetAdjusted = true;
+      return measurement;
+    }
+
+    function rawComposerText(input) {
+      if (!input) return '';
+      const tag = input.tagName?.toLowerCase();
+      if (tag === 'textarea' || tag === 'input') return String(input.value || '');
+      return String(input.innerText ?? input.textContent ?? '');
+    }
+
+    async function replaceComposerWithText(text, options = {}) {
       const value = String(text || '');
-      if (!value) return true;
+      if (!value) {
+        await clearComposerForLocalChatLoad();
+        return true;
+      }
+
+      const existingInput = await waitForComposerInput();
+      if (!existingInput) throw new Error('Could not find the message textbox.');
+      if (rawComposerText(existingInput).trim() && !options.allowOverwriteDraft) {
+        throw new Error('The composer already has a draft. Clear it before loading a local conversation.');
+      }
+
+      await ensureSerializedContextFits(value, options);
+      const finalInput = (await waitForComposerInput()) || existingInput;
+      if (!finalInput) throw new Error('Could not find the message textbox.');
+      if (rawComposerText(finalInput).trim() && !options.allowOverwriteDraft) {
+        throw new Error('The composer already has a draft. Clear it before loading a local conversation.');
+      }
+      await clearComposerForLocalChatLoad(finalInput);
       return pasteTextIntoComposer(value);
     }
 
@@ -732,8 +952,10 @@
           if (!exportResponse?.ok)
             throw new Error(exportResponse?.error || 'Could not load the selected conversation.');
 
+          await replaceComposerWithText(exportResponse.text || '', {
+            budgetTokens: exportResponse.context?.budgetTokens
+          });
           setActiveSessionFromExport(exportResponse, sessionId);
-          await replaceComposerWithText(exportResponse.text || '');
           closeLoadPastModal();
           updateLoadPastControls();
           scheduleLocalSidebarRefresh(true);
@@ -939,7 +1161,7 @@
           return false;
         if (
           element.closest?.(
-            `[${NEW_SESSION_MARKER}], [${EXT_MARKER}], [${LOAD_PAST_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], #${LOAD_PAST_MODAL_ID}`
+            `[${NEW_SESSION_MARKER}], [${EXT_MARKER}], [${LOAD_PAST_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], #${LOAD_PAST_MODAL_ID}, #${CONTEXT_BUDGET_MODAL_ID}`
           )
         )
           return false;
@@ -1093,6 +1315,7 @@
 
     function resetForTest() {
       closeLoadPastModal();
+      if (typeof document !== 'undefined') document.getElementById?.(CONTEXT_BUDGET_MODAL_ID)?.remove();
       removeLoadPastButtons();
     }
 
@@ -1122,6 +1345,9 @@
       clearComposerForLocalChatLoad,
       checkCompactionComposer,
       insertCompactionPrompt,
+      measureSerializedContext,
+      ensureSerializedContextFits,
+      openContextBudgetDialog,
       replaceComposerWithText,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,

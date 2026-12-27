@@ -216,8 +216,8 @@ function removeEmptyChatOnlyButtons() {
   return runtimeControllerOrNull()?.removeEmptyChatOnlyButtons?.();
 }
 
-function replaceComposerWithText(text) {
-  return requireComposerController().replaceComposerWithText(text);
+function replaceComposerWithText(text, options) {
+  return requireComposerController().replaceComposerWithText(text, options);
 }
 
 function updateLoadPastControls(options = {}) {

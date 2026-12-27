@@ -160,11 +160,11 @@ test('content composer detects composer, attach button, send button, and current
   assert.equal(controller.isSendButton(document.querySelector('#attach')), false);
 });
 
-test('content composer replaces the composer text and emits input/change events', async () => {
+test('content composer replaces an empty composer and emits input/change events', async () => {
   installComposerDom(`
     <main>
       <form id="composer-form">
-        <textarea id="prompt" aria-label="Message ChatGPT">Old text</textarea>
+        <textarea id="prompt" aria-label="Message ChatGPT"></textarea>
         <button aria-label="Send message">Send</button>
       </form>
     </main>
@@ -292,4 +292,288 @@ test('content composer injects top load controls and wires active-folder changes
 
   controller.injectLoadPastButton();
   assert.equal(document.querySelector(`[${contentDom.markers.LOAD_PAST_MARKER}]`), null);
+});
+
+test('content composer never overwrites an existing draft and still clears for explicit deletion', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT">Keep my draft</textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const { controller } = createController();
+  const input = document.querySelector('#prompt');
+
+  await assert.rejects(controller.replaceComposerWithText('Replacement transcript'), /composer already has a draft/i);
+  assert.equal(input.value, 'Keep my draft');
+
+  await controller.replaceComposerWithText('');
+  assert.equal(input.value, '');
+});
+
+test('content composer measures serialized context with UTF-8 bytes and budget metadata', () => {
+  installComposerDom(`
+    <main><form id="composer-form"><textarea id="prompt" aria-label="Message ChatGPT"></textarea></form></main>
+  `);
+  const { controller } = createController({}, { contextBudgetTokens: 128000 });
+
+  const text = 'abc\n😀';
+  const measurement = controller.measureSerializedContext(text);
+  assert.equal(measurement.estimator, 'utf8-bytes-divided-by-4-v1');
+  assert.equal(measurement.characterCount, text.length);
+  assert.equal(measurement.byteCount, Buffer.byteLength(text, 'utf8'));
+  assert.equal(measurement.estimatedTokens, Math.ceil(measurement.byteCount / 4));
+  assert.equal(measurement.budgetTokens, 128000);
+  assert.equal(measurement.fitsBudget, true);
+  assert.equal(measurement.overByTokens, 0);
+
+  const oversize = controller.measureSerializedContext(text, { budgetTokens: 1 });
+  assert.equal(oversize.fitsBudget, false);
+  assert.equal(oversize.overByTokens, oversize.estimatedTokens - 1);
+});
+
+test('content composer explains oversize context and loads full text after an injected budget increase', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT"></textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const requests = [];
+  const longText = 'Required context line.\n'.repeat(80);
+  const { controller } = createController(
+    {
+      requestContextBudgetAdjustment: async ({ measurement, text }) => {
+        requests.push({ measurement, text });
+        return measurement.estimatedTokens + 10;
+      }
+    },
+    { contextBudgetTokens: 20 }
+  );
+  const input = document.querySelector('#prompt');
+
+  await controller.replaceComposerWithText(longText);
+
+  assert.equal(input.value, longText);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].text, longText);
+  assert.equal(requests[0].measurement.fitsBudget, false);
+  assert.equal(requests[0].measurement.budgetTokens, 20);
+  assert.equal(
+    controller.measureSerializedContext(longText).budgetTokens,
+    requests[0].measurement.estimatedTokens + 10
+  );
+});
+
+test('content composer oversize dialog explains limits, keeps the draft on cancel, and loads full text on budget increase', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT">Existing draft</textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const longText = ['```js', 'const repeated = "same";', 'const repeated = "same";', '```', 'Tail text'].join('\n');
+  const { controller } = createController({}, { contextBudgetTokens: 8 });
+  const input = document.querySelector('#prompt');
+  input.value = '';
+
+  const pending = controller.replaceComposerWithText(longText);
+  await waitFor(() => document.querySelector('#local-chat-context-budget-modal'));
+  const dialog = document.querySelector('#local-chat-context-budget-modal');
+  assert.match(dialog.textContent, /estimated tokens/);
+  assert.match(dialog.textContent, /budget is 8 tokens/);
+  assert.match(dialog.textContent, /draft is unchanged/i);
+  assert.equal(input.value, '');
+
+  dialog.querySelector('[data-local-chat-dialog-cancel]').click();
+  await assert.rejects(pending, /too large to load/i);
+  assert.equal(input.value, '');
+  assert.equal(document.querySelector('#local-chat-context-budget-modal'), null);
+
+  const retry = controller.replaceComposerWithText(longText);
+  await waitFor(() => document.querySelector('#local-chat-context-budget-modal'));
+  const retryDialog = document.querySelector('#local-chat-context-budget-modal');
+  const budgetInput = retryDialog.querySelector('#localChatContextBudgetInput');
+  const needed = controller.measureSerializedContext(longText).estimatedTokens;
+  budgetInput.value = String(needed);
+  retryDialog.querySelector('[data-local-chat-dialog-submit]').click();
+  await retry;
+  assert.equal(input.value, longText);
+  assert.equal(document.querySelector('#local-chat-context-budget-modal'), null);
+});
+
+test('content composer load past inserts exact multiline repeated and hostile export text', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT"></textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const transcript = [
+    '===== BEGIN PREVIOUS CONVERSATION CONTEXT =====',
+    '```python',
+    'print("same line")',
+    'print("same line")',
+    '```',
+    '<img src=x onerror=alert(1)>',
+    '[No retained messages]',
+    '===== END PREVIOUS CONVERSATION CONTEXT ====='
+  ].join('\n');
+  const chromeApi = createChromeMock({
+    LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_child', title: 'Child', aiName: 'ChatGPT' }] },
+    LOAD_LOCAL_CHAT_EXPORT: {
+      ok: true,
+      text: transcript,
+      session: { id: 'chat_child', title: 'Child' },
+      context: { budgetTokens: 128000 }
+    }
+  });
+  const { controller } = createController({ chromeApi });
+
+  controller.openLoadPastModal();
+  await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_child"]'));
+  document.querySelector('[data-local-chat-session-id="chat_child"]').click();
+  await waitFor(() => document.querySelector('#prompt').value === transcript);
+
+  assert.equal(document.querySelector('#prompt').value, transcript);
+  assert.equal(document.querySelector('#local-chat-load-past-modal'), null);
+});
+
+test('content composer load past offers a budget adjustment for oversize export context', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT"></textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const transcript = 'Required context.\n'.repeat(60);
+  const chromeApi = createChromeMock({
+    LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_big', title: 'Big', aiName: 'ChatGPT' }] },
+    LOAD_LOCAL_CHAT_EXPORT: {
+      ok: true,
+      text: transcript,
+      session: { id: 'chat_big', title: 'Big' },
+      context: { budgetTokens: 5 }
+    }
+  });
+  const { controller, activeExports } = createController({ chromeApi });
+
+  controller.openLoadPastModal();
+  await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_big"]'));
+  document.querySelector('[data-local-chat-session-id="chat_big"]').click();
+  await waitFor(() => document.querySelector('#local-chat-context-budget-modal'));
+  assert.equal(document.querySelector('#prompt').value, '');
+  assert.equal(activeExports.length, 0);
+  const dialog = document.querySelector('#local-chat-context-budget-modal');
+  dialog.querySelector('[data-local-chat-dialog-cancel]').click();
+  await waitFor(() => !document.querySelector('#local-chat-context-budget-modal'));
+  assert.equal(activeExports.length, 0);
+  assert.equal(document.querySelector('#prompt').value, '');
+  assert.notEqual(document.querySelector('#local-chat-load-past-modal'), null);
+
+  await waitFor(() => !document.querySelector('[data-local-chat-session-id="chat_big"]').disabled);
+  document.querySelector('[data-local-chat-session-id="chat_big"]').click();
+  await waitFor(() => document.querySelector('#local-chat-context-budget-modal'));
+  const retryDialog = document.querySelector('#local-chat-context-budget-modal');
+  retryDialog.querySelector('#localChatContextBudgetInput').value = String(
+    controller.measureSerializedContext(transcript).estimatedTokens
+  );
+  retryDialog.querySelector('[data-local-chat-dialog-submit]').click();
+  await waitFor(() => document.querySelector('#prompt').value === transcript);
+
+  assert.equal(activeExports.length, 1);
+  assert.equal(document.querySelector('#prompt').value, transcript);
+  assert.equal(document.querySelector('#local-chat-load-past-modal'), null);
+
+  document.querySelector('#prompt').value = '';
+  await controller.replaceComposerWithText(transcript, { budgetTokens: 5 });
+  assert.equal(document.querySelector('#prompt').value, transcript);
+  assert.equal(document.querySelector('#local-chat-context-budget-modal'), null);
+});
+
+test('content composer load past keeps the draft and reports stale export errors', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT">Keep my draft</textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const chromeApi = createChromeMock({
+    LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_stale', title: 'Stale', aiName: 'ChatGPT' }] },
+    LOAD_LOCAL_CHAT_EXPORT: {
+      ok: false,
+      error: 'This summary is out of date. Rebuild it from the original chat or copy the original chat instead.'
+    }
+  });
+  const { controller, activeExports, toasts } = createController({ chromeApi });
+
+  controller.openLoadPastModal();
+  await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_stale"]'));
+  document.querySelector('[data-local-chat-session-id="chat_stale"]').click();
+  await waitFor(() => toasts.some((toast) => /out of date/i.test(toast.message)));
+
+  assert.equal(document.querySelector('#prompt').value, 'Keep my draft');
+  assert.equal(activeExports.length, 0);
+  assert.notEqual(document.querySelector('#local-chat-load-past-modal'), null);
+});
+
+test('content composer load past preserves an older v1 export with no tail exactly', async () => {
+  installComposerDom(`
+    <main>
+      <form id="composer-form">
+        <textarea id="prompt" aria-label="Message ChatGPT"></textarea>
+        <button aria-label="Send message">Send</button>
+      </form>
+    </main>
+  `);
+  const exportService = require('../src/server/services/export-service');
+  const v1Text = exportService.buildChatExportText(
+    {
+      title: 'Legacy clipboard',
+      aiName: 'ChatGPT',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:01:00.000Z',
+      kind: 'compacted',
+      compaction: {
+        text: ['## Older summary', '', 'Repeated line', 'Repeated line', '<img src=x onerror=alert(1)>'].join('\n'),
+        sourceMessageCount: 2,
+        throughMessageId: 'msg_2_legacy'
+      },
+      messages: []
+    },
+    { locale: 'en-US', timeZone: 'UTC' }
+  );
+  const chromeApi = createChromeMock({
+    LIST_RECENT_LOCAL_CHATS: { ok: true, chats: [{ id: 'chat_v1', title: 'Legacy', aiName: 'ChatGPT' }] },
+    LOAD_LOCAL_CHAT_EXPORT: {
+      ok: true,
+      text: v1Text,
+      session: { id: 'chat_v1', title: 'Legacy' },
+      context: { budgetTokens: 128000 }
+    }
+  });
+  const { controller } = createController({ chromeApi });
+
+  controller.openLoadPastModal();
+  await waitFor(() => document.querySelector('[data-local-chat-session-id="chat_v1"]'));
+  document.querySelector('[data-local-chat-session-id="chat_v1"]').click();
+  await waitFor(() => document.querySelector('#prompt').value === v1Text);
+
+  assert.equal(document.querySelector('#prompt').value, v1Text);
+  assert.match(v1Text, /Messages after compaction:/);
+  assert.match(v1Text, /\[No messages after compaction\]/);
+  assert.equal(v1Text.split('Repeated line').length - 1, 2);
+  assert.ok(v1Text.includes('<img src=x onerror=alert(1)>'));
 });

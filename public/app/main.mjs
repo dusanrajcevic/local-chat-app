@@ -37,6 +37,9 @@ export function createRuntime({
     navigatorElement: el.messageNavigator,
     raf: win.requestAnimationFrame?.bind(win)
   });
+  const announceStatus = (message) => {
+    if (el.appStatus) el.appStatus.textContent = String(message || '');
+  };
   const view = createRenderer({
     state,
     el,
@@ -46,12 +49,10 @@ export function createRuntime({
     formatDate,
     getBotName,
     nextMessageSender,
-    messageNavigator
+    messageNavigator,
+    announceStatus
   });
   const modal = createModalController({ state, el, doc, raf: win.requestAnimationFrame?.bind(win) });
-  const announceStatus = (message) => {
-    if (el.appStatus) el.appStatus.textContent = String(message || '');
-  };
   const clipboard = createClipboardController({
     state,
     el,
