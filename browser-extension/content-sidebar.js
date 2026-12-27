@@ -850,6 +850,11 @@
     <div class="local-chat-sidebar-empty">No local chats in ${escapeHtml(folderLabelForLocalSidebar(localSidebarSelectedFolderId, folders))}.</div>
   `;
 
+      // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
+      const folderKey = localSidebarSelectedFolderId || '';
+      const scrollTop = previousList?.dataset.folderKey === folderKey ? previousList.scrollTop : 0;
+
       panel.innerHTML = `
     <div class="local-chat-sidebar-header">
       <div>
@@ -876,9 +881,10 @@
       </div>
       ${renderCompactionStatus(compaction)}
       <div class="local-chat-sidebar-subtitle">${escapeHtml(folderLabelForLocalSidebar(localSidebarSelectedFolderId, folders))}</div>
-      <div class="local-chat-sidebar-list local-chat-sidebar-chat-list">${chatButtons}</div>
+      <div class="local-chat-sidebar-list local-chat-sidebar-chat-list" data-folder-key="${escapeHtml(folderKey)}">${chatButtons}</div>
     </div>
   `;
+      if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
     }
 
     function refreshCompactionUi() {

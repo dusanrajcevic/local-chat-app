@@ -258,6 +258,30 @@ test('content sidebar refresh action re-requests data and re-renders changed ses
   assert.equal(chromeApi.calls.filter((call) => call.type === 'LIST_LOCAL_SIDEBAR').length, 2);
 });
 
+test('chat list keeps the latest scroll position across refreshes and resets on folder change', async () => {
+  installSidebarDom();
+  const sessions = Array.from({ length: 60 }, (_, index) => ({
+    ...sidebarPayload.sessions[0],
+    id: `chat_${index}`,
+    title: `Chat ${index}`
+  }));
+  const chromeApi = createChromeMock({ LIST_LOCAL_SIDEBAR: { ...sidebarPayload, sessions } });
+  const { controller } = createController(chromeApi);
+  const list = () => document.querySelector('.local-chat-sidebar-chat-list');
+
+  await controller.refreshLocalSidebarReplacement(true);
+  list().scrollTop = 600;
+  const refresh = controller.refreshLocalSidebarReplacement(true);
+  list().scrollTop = 900;
+  await refresh;
+  assert.equal(list().scrollTop, 900);
+
+  controller.renderLocalSidebarReplacement();
+  assert.equal(list().scrollTop, 900);
+  await controller.setLocalSidebarFolder('folder_work');
+  assert.equal(list().scrollTop, 0);
+});
+
 test('content sidebar hides native provider history sections and restores them on removal', async () => {
   installSidebarDom();
   const chromeApi = createChromeMock({ LIST_LOCAL_SIDEBAR: sidebarPayload });
