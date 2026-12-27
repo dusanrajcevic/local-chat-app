@@ -9,7 +9,12 @@ const {
 } = require('./compaction-state');
 const { createCompactionPlan } = require('./compaction-plan-store');
 const { planCompaction } = require('./compaction-planner');
-const { withMutationConsistency, resolveCompactionRelationship } = require('../storage/mutation-coordinator');
+const { assertActiveSession } = require('../storage/state-store');
+const {
+  validateCompactionBatch,
+  withMutationConsistency,
+  resolveCompactionRelationship
+} = require('../storage/mutation-coordinator');
 
 function cloneMessages(messages) {
   return messages.map((message) => ({ ...message }));
@@ -17,6 +22,7 @@ function cloneMessages(messages) {
 
 async function createCompactionPlanForSession(sessionId, options = {}) {
   return withMutationConsistency(async () => {
+    await assertActiveSession(options.activeSessionId);
     const relationship = await resolveCompactionRelationship(sessionId);
     const { parent, parentDateDir, child, childFound, childSessionId } = relationship;
     const messages = Array.isArray(parent.messages) ? parent.messages : [];
@@ -72,6 +78,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       });
       return {
         requestId,
+        protocolVersion: 2,
         planId: noopPlan.id,
         expiresAt: noopPlan.expiresAt,
         parentSessionId: parent.id,
@@ -104,36 +111,75 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       childDateDir: childFound?.dateDir || parentDateDir,
       snapshot,
       plannedDigest,
+      coverageEnd: result.retainedRange.startIndex,
+      summaryTargetTokens: result.estimates.outputTargetTokens,
+      activeSessionId: options.activeSessionId,
       allowLegacyConflict: Boolean(options.rebuildFromParent),
       rebuildRequired,
       invalidated: Boolean(child?.compaction?.invalidatedAt)
     });
 
-    return {
-      requestId,
-      planId: plan.id,
-      expiresAt: plan.expiresAt,
-      parentSessionId: parent.id,
-      status: result.status,
-      reason: result.reason,
-      warning: result.warning,
-      estimates: result.estimates,
-      previousMemory: result.previousSummary?.memory ?? null,
-      nextBatch: {
-        messages: cloneMessages(result.batch.messages),
-        count: result.batch.count,
-        startIndex: result.batch.startIndex,
-        endIndex: result.batch.endIndex,
-        startNumber: result.batch.startNumber,
-        endNumber: result.batch.endNumber,
-        firstMessageId: result.batch.firstMessageId,
-        lastMessageId: result.batch.lastMessageId,
-        throughMessageId: result.batch.throughMessageId,
-        estimatedTokens: result.batch.estimatedTokens
-      },
-      rebuildRequired
-    };
+    return readyBatch(plan, result);
   });
 }
 
-module.exports = { createCompactionPlanForSession };
+function readyBatch(plan, result) {
+  return {
+    protocolVersion: 2,
+    requestId: plan.requestId,
+    planId: plan.id,
+    expiresAt: plan.expiresAt,
+    parentSessionId: plan.parentSessionId,
+    status: result.status,
+    reason: result.reason,
+    warning: result.warning,
+    estimates: result.estimates,
+    previousMemory: result.previousSummary.memory ?? null,
+    nextBatch: { ...result.batch, messages: cloneMessages(result.batch.messages) },
+    coverageEnd: plan.coverageEnd,
+    summaryTargetTokens: plan.summaryTargetTokens,
+    rebuildRequired: plan.rebuildRequired
+  };
+}
+
+async function nextCompactionBatch(sessionId, request) {
+  return withMutationConsistency(async () => {
+    const pair = await resolveCompactionRelationship(sessionId);
+    const plan = await validateCompactionBatch(pair, request);
+    const snapshot = plan.snapshot;
+    const covered = snapshot.coveredMessageCount;
+    if (covered >= plan.coverageEnd) throw appError(409, 'Compaction already reached the final batch.');
+
+    // Reuse the original input window so later appends cannot move the retained tail.
+    const messages = pair.parent.messages.slice(0, snapshot.plannedCutoff.messageCount);
+    const requestId = `handoff:req:${randomUUID()}`;
+    const result = planCompaction(messages, {
+      requestId,
+      boundary: {
+        throughMessageId: snapshot.lastCoveredMessageId,
+        sourceMessageCount: covered,
+        memory: request.memory
+      }
+    });
+    const batch = result.batch;
+    if (!batch || batch.startIndex !== covered || batch.endNumber <= covered || batch.endNumber > plan.coverageEnd) {
+      throw appError(409, result.warning?.message || 'Compaction cannot advance within the planned range.', {
+        code: 'plan_stalled'
+      });
+    }
+
+    // Stage only the boundary and the new request. The validated memory travels
+    // straight back in the next prompt input and never touches the live child.
+    plan.snapshot = createCompactionSnapshot({
+      parentSessionId: pair.parent.id,
+      baseChildRevision: snapshot.baseChildRevision,
+      messages,
+      coveredMessageCount: batch.endNumber
+    });
+    plan.requestId = requestId;
+    plan.summaryTargetTokens = result.estimates.outputTargetTokens;
+    return readyBatch(plan, result);
+  });
+}
+
+module.exports = { createCompactionPlanForSession, nextCompactionBatch };

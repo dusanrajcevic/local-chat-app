@@ -213,3 +213,26 @@ test('diagnostics message handler ignores unrelated messages and returns a seria
   assert.equal(response.diagnostics.provider.key, 'chatgpt');
   assert.doesNotThrow(() => JSON.stringify(response));
 });
+
+for (const { name, url } of providerCases) {
+  test(`${name} reload excludes a handoff and its malformed reply from Save and diagnostics`, () => {
+    installDomFixture(name, url);
+    const dom = require('../browser-extension/content-dom');
+    const protocol = require('../browser-extension/content-compaction');
+    const turns = dom.providerTurns();
+    assert.equal(turns.length, 2);
+    dom.messageExtractionSource(turns[0], 'me').textContent = protocol.buildCompactionPromptV2({
+      requestId: 'handoff:req:reload',
+      messages: [{ sender: 'me', text: 'Internal source message' }],
+      summaryTargetTokens: 3000
+    });
+    dom.messageExtractionSource(turns[1], 'bot').textContent = 'Unstructured internal provider reply.';
+    const report = diagnostics.collectProviderDiagnostics();
+    assert.equal(report.summary.messageContainers, 0);
+    assert.equal(report.summary.messageLevelCopyControls, 0);
+    assert.deepEqual(report.messages, []);
+    assert.deepEqual(content.collectMessageSaveTargets(), []);
+    assert.equal(turns[0].getAttribute('data-local-chat-compaction-turn'), 'request');
+    assert.equal(turns[1].getAttribute('data-local-chat-compaction-turn'), 'response');
+  });
+}

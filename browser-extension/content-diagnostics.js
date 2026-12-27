@@ -3,12 +3,13 @@
     typeof require === 'function' ? require('./content-providers') : root?.LocalChatContentProviders;
   const contentDom = typeof require === 'function' ? require('./content-dom') : root?.LocalChatContentDom;
 
-  const api = factory(contentProviders, contentDom);
+  const protocol = typeof require === 'function' ? require('./content-compaction') : root?.LocalChatContentCompaction;
+  const api = factory(contentProviders, contentDom, protocol);
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.LocalChatContentDiagnostics = api;
 })(
   typeof globalThis !== 'undefined' ? globalThis : this,
-  function createLocalChatContentDiagnostics(contentProviders, contentDom) {
+  function createLocalChatContentDiagnostics(contentProviders, contentDom, protocol) {
     'use strict';
 
     const DIAGNOSTICS_MESSAGE_TYPE = 'GET_PROVIDER_DIAGNOSTICS';
@@ -21,8 +22,11 @@
       }
     }
 
-    function selectorCounts(root, selectors = []) {
-      return selectors.map((selector) => ({ selector, count: safeQueryAll(root, selector).length }));
+    function selectorCounts(root, selectors, excluded = () => false) {
+      return (selectors || []).map((selector) => ({
+        selector,
+        count: safeQueryAll(root, selector).filter((element) => !excluded(element)).length
+      }));
     }
 
     function uniqueElements(elements) {
@@ -49,8 +53,23 @@
 
       const adapter = contentProviders.adapterForLocation(locationLike);
       const supported = isSupportedAdapter(adapter);
+      const internal = contentDom.compactionTurns(protocol, documentLike);
+      const excluded = (element) => {
+        for (let node = element; node; node = node.parentElement) {
+          if (
+            internal.has(node) ||
+            node.hasAttribute?.('data-local-chat-compaction-turn') ||
+            node.hasAttribute?.('data-local-chat-compaction-pending-response')
+          )
+            return true;
+        }
+        return false;
+      };
       const allButtons = safeQueryAll(documentLike, 'button, [role="button"]');
-      const copyButtons = allButtons.filter((button) => contentDom.isCopyButton(button));
+      const copyButtons = allButtons.filter(
+        (button) =>
+          contentDom.isCopyButton(button) && !excluded(button) && !excluded(contentDom.findMessageContainer(button))
+      );
       const messageContainers = uniqueElements(copyButtons.map((button) => contentDom.findMessageContainer(button)));
 
       let userMessages = 0;
@@ -69,11 +88,11 @@
         messages.push({ sender, textLength: normalizedText.length });
       }
 
-      const streamingCounts = selectorCounts(documentLike, adapter.streamingSelectors);
+      const streamingCounts = selectorCounts(documentLike, adapter.streamingSelectors, excluded);
       const streamingMarkers = streamingCounts.reduce((total, entry) => total + entry.count, 0);
-      const turnSelectors = selectorCounts(documentLike, adapter.turnContainerSelectors);
-      const roleSelectors = selectorCounts(documentLike, adapter.roleContainerSelectors);
-      const contentSelectors = selectorCounts(documentLike, adapter.contentSelectors);
+      const turnSelectors = selectorCounts(documentLike, adapter.turnContainerSelectors, excluded);
+      const roleSelectors = selectorCounts(documentLike, adapter.roleContainerSelectors, excluded);
+      const contentSelectors = selectorCounts(documentLike, adapter.contentSelectors, excluded);
       const warnings = [];
 
       if (!supported) warnings.push('This page does not match a supported provider adapter.');

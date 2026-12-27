@@ -671,8 +671,8 @@
           ...common,
           tone: 'progress',
           buttonLabel: 'Loading…',
-          title: 'Loading source conversation',
-          detail: 'Reading the complete active Local Chat transcript before sending anything to the provider.'
+          title: 'Planning compaction',
+          detail: 'Checking which older exchanges are eligible.'
         };
       }
       if (phase === 'sending-request') {
@@ -681,7 +681,7 @@
           tone: 'progress',
           buttonLabel: 'Sending…',
           title: 'Sending compaction request',
-          detail: `Sending the handoff instructions and complete Local Chat transcript to ${providerName}.`
+          detail: `${state.progress} · Sending to ${providerName}.`
         };
       }
       if (phase === 'waiting-response') {
@@ -690,7 +690,16 @@
           tone: 'progress',
           buttonLabel: 'Waiting…',
           title: `Waiting for ${providerName}`,
-          detail: 'Keep this provider conversation open while the compacted context is generated.'
+          detail: `${state.progress || ''} Keep this provider conversation open.`
+        };
+      }
+      if (phase === 'validating') {
+        return {
+          ...common,
+          tone: 'progress',
+          buttonLabel: 'Checking…',
+          title: 'Validating memory',
+          detail: state.progress
         };
       }
       if (phase === 'cancelling') {
@@ -726,7 +735,7 @@
           tone: 'success',
           buttonLabel: 'Compact',
           title: 'Compaction complete',
-          detail: 'The compacted continuation is ready.'
+          detail: state.detail || 'Local context updated. Provider history is unchanged.'
         };
       }
       if (phase === 'cancelled') {
@@ -852,6 +861,11 @@
   `;
 
       // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const restoreCompactFocus =
+        panel.contains?.(panel.ownerDocument?.activeElement) &&
+        panel.ownerDocument.activeElement?.closest?.(
+          '[data-local-sidebar-cancel-compaction], [data-local-sidebar-dismiss-compaction], [data-local-sidebar-compact]'
+        );
       const panelScrollTop = panel.scrollTop;
       const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
       const folderKey = localSidebarSelectedFolderId || '';
@@ -888,6 +902,11 @@
   `;
       if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
       if (panelScrollTop) panel.scrollTop = panelScrollTop;
+      if (restoreCompactFocus) {
+        panel
+          .querySelector('[data-local-sidebar-cancel-compaction], [data-local-sidebar-compact]:enabled')
+          ?.focus({ preventScroll: true });
+      }
     }
 
     function refreshCompactionUi() {

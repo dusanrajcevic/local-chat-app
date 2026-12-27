@@ -482,6 +482,54 @@
       return targetInput;
     }
 
+    function checkCompactionComposer(expected = '') {
+      const composer = findComposerContainer({ visibleOnly: true });
+      const inputs = composerInputs(composer, { visibleOnly: true });
+      if (inputs.length !== 1 || inputs[0].readOnly || isDisabledControl(inputs[0])) {
+        throw new Error('Open an idle provider composer before compacting.');
+      }
+      const root = composer.closest('form') || composer;
+      const attachments = root.querySelectorAll(
+        '[data-attachment], [data-file-id], [data-testid*="attachment" i], [aria-label*="remove" i], [title*="remove" i], img, [role="progressbar"]'
+      );
+      if (
+        Array.from(root.querySelectorAll('input[type="file"]')).some((file) => file.files?.length) ||
+        Array.from(attachments).some(
+          (element) =>
+            isVisibleElement(element) &&
+            !isExtensionOwnedElement(element) &&
+            !element.matches('button[aria-label^="Attach" i], button[aria-label^="Add" i]')
+        ) ||
+        Array.from(root.querySelectorAll('span,div,button')).some(elementLooksLikePastedTextAttachment)
+      ) {
+        throw new Error('Remove composer attachments before compacting.');
+      }
+      const input = inputs[0];
+      const value = input.value ?? input.innerText ?? input.textContent;
+      const empty = input.value === undefined ? !input.textContent.trim() : !value;
+      if (expected ? value !== expected : !empty) {
+        throw new Error(
+          expected ? 'The composer changed. Compaction was not sent.' : 'Save or clear your draft before compacting.'
+        );
+      }
+      return input;
+    }
+
+    function insertCompactionPrompt(prompt) {
+      // Never use the destructive Load past path or paste-to-attachment fallback.
+      const input = checkCompactionComposer();
+      input.focus();
+      if (input !== checkCompactionComposer()) throw new Error('The composer changed.');
+      if (!input.isContentEditable || !document.execCommand?.('insertText', false, prompt)) {
+        setNativeValue(input, prompt);
+        dispatchComposerInputEvents(input, prompt);
+      }
+      return () => {
+        if (input.isConnected && (input.value ?? input.innerText ?? input.textContent) === prompt)
+          clearComposerInput(input);
+      };
+    }
+
     async function replaceComposerWithText(text) {
       await clearComposerForLocalChatLoad();
       const value = String(text || '');
@@ -1072,6 +1120,8 @@
       removePastedTextAttachmentsNearComposer,
       waitForComposerInput,
       clearComposerForLocalChatLoad,
+      checkCompactionComposer,
+      insertCompactionPrompt,
       replaceComposerWithText,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,

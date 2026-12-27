@@ -32,7 +32,7 @@ const {
   updateSessionMessageRecoverably,
   deleteSessionMessageRecoverably
 } = require('../storage/mutation-coordinator');
-const { createCompactionPlanForSession } = require('./compaction-plan-service');
+const { createCompactionPlanForSession, nextCompactionBatch } = require('./compaction-plan-service');
 const { COMPACTION_PLAN_ID_PATTERN, validateCompactionMemory } = require('./compaction-contract');
 const { CURRENT_SESSION_SCHEMA_VERSION, readSessionRecord } = require('../storage/record-validation');
 const { botNameForSession, summarizeSession } = require('./session-format');
@@ -101,7 +101,18 @@ async function planSessionCompaction(sessionId, body = {}) {
     }
     options.rebuildFromParent = body.rebuildFromParent;
   }
+  if (body.requireActive !== undefined && typeof body.requireActive !== 'boolean') {
+    throw appError(400, 'requireActive must be a boolean.');
+  }
+  if (body.requireActive === true) options.activeSessionId = safeSessionId;
   return createCompactionPlanForSession(safeSessionId, options);
+}
+
+async function advanceSessionCompaction(sessionId, body) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  const request = normalizeCompactionRequest(body);
+  if (request.version !== 2 || !request.planId) throw appError(400, 'A plan ID and structured memory are required.');
+  return nextCompactionBatch(safeSessionId, request);
 }
 
 async function upsertCompactedSession(sessionId, body) {
@@ -293,6 +304,7 @@ module.exports = {
   createSession,
   upsertCompactedSession,
   planSessionCompaction,
+  advanceSessionCompaction,
   updateSessionMetadata,
   updateBotName,
   getSessionExport,

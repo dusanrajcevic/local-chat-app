@@ -134,12 +134,9 @@
         let lastHandoffRequest = '';
         let generatingHandoff = false;
 
-        const REQUEST_START = '<<<LOCAL_CHAT_HANDOFF_REQUEST_V1>>>';
-        const RESPONSE_START = '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V1>>>';
-        const RESPONSE_END = '<<<END_LOCAL_CHAT_HANDOFF_RESPONSE_V1>>>';
-        const SOURCE_START = '<<<LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>';
-        const SOURCE_END = '<<<END_LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>';
-
+        const REQUEST_START = '<<<LOCAL_CHAT_HANDOFF_REQUEST_V2>>>';
+        const RESPONSE_START = '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>';
+        const RESPONSE_END = '<<<END_LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>';
         function addCopyControl(wrapper) {
           if (!wrapper || wrapper.querySelector('[data-testid="turn-actions"]')) return;
           const actions = document.createElement('div');
@@ -185,34 +182,29 @@
             RESPONSE_START,
             JSON.stringify({
               protocol: 'local-chat-handoff',
-              version: 1,
+              version: 2,
               requestId,
-              handoffMessage:
-                'The user is testing Local Chat App compaction end to end. ' +
-                'Preserve the verified compaction workflow and continue from the compacted child.'
+              memory: {
+                constraints: [],
+                decisions: [],
+                facts: [],
+                completed: [],
+                openIssues: [],
+                nextActions: [],
+                corrections: [],
+                objective:
+                  'The user is testing Local Chat App compaction end to end. ' +
+                  'Preserve the verified compaction workflow and continue from the compacted child.'
+              }
             }),
             RESPONSE_END
           ].join('\n');
         }
 
-        function hasCompleteSourceConversation(text) {
-          const source = String(text || '');
-          const start = source.indexOf(SOURCE_START);
-          const end = source.indexOf(SOURCE_END, start + SOURCE_START.length);
-          if (start < 0 || end < 0) return false;
-          const body = source.slice(start + SOURCE_START.length, end);
-          return [
-            'Happy source message 1',
-            'Happy source message 2',
-            'Happy source message 3',
-            'Happy source message 4'
-          ].every((message) => body.includes(message));
-        }
-
         function malformedResponse(requestId) {
           return [
             RESPONSE_START,
-            `{"protocol":"local-chat-handoff","version":1,"requestId":"${requestId}","handoffMessage":`,
+            `{"protocol":"local-chat-handoff","version":2,"requestId":"${requestId}","memory":`,
             RESPONSE_END
           ].join('\n');
         }
@@ -235,11 +227,7 @@
             lastHandoffRequest = text;
             const requestId = requestIdFrom(text);
             if (mode === 'hold') return;
-            if (mode === 'valid' && !hasCompleteSourceConversation(text)) {
-              setTimeout(() => appendTurn('bot', malformedResponse(requestId)), 60);
-              return;
-            }
-
+            if (!text.includes('<<<LOCAL_CHAT_MESSAGE_BATCH_V2>>>')) throw new Error('Missing message batch.');
             const response =
               mode === 'malformed'
                 ? malformedResponse(requestId)

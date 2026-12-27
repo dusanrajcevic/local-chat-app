@@ -583,3 +583,36 @@ test('runtime routing exposes the compaction bridge to content scripts', async (
   assert.equal(response.ok, true);
   assert.equal(response.sessionId, 'chat_1700000000000_88888888');
 });
+
+test('paired V2 bridge sends only the planned fields and reports incompatible servers', async () => {
+  installChromeStorage();
+  const sessionId = 'chat_1700000000000_77777777';
+  const requestId = 'handoff:req:bridge-001';
+  const providerKey = 'gemini';
+  const planId = 'plan:bridge-001';
+  const memory = { objective: 'New summary' };
+  const payload = { sessionId, requestId, providerKey, planId, memory };
+  const route = (type) => new Promise((resolve) => background.handleRuntimeMessage({ type, payload }, {}, resolve));
+  const calls = [];
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/health')) return jsonResponse({ ok: true });
+    calls.push([
+      new URL(url).pathname,
+      options.method,
+      options.headers['X-Local-Chat-Token'],
+      JSON.parse(options.body)
+    ]);
+    return jsonResponse({ protocolVersion: 2, id: 'child' });
+  };
+  assert.equal((await route('PLAN_LOCAL_CHAT_COMPACTION')).plan.protocolVersion, 2);
+  assert.equal((await route('NEXT_LOCAL_CHAT_COMPACTION')).plan.protocolVersion, 2);
+  assert.equal((await route('UPSERT_LOCAL_CHAT_COMPACTION')).sessionId, 'child');
+  const path = `/api/sessions/${sessionId}/compaction`;
+  assert.deepEqual(calls, [
+    [path + '/plan', 'POST', 'test-token', { requestId, providerKey, requireActive: true }],
+    [path + '/next', 'POST', 'test-token', { requestId, providerKey, planId, memory }],
+    [path, 'PUT', 'test-token', { requestId, providerKey, planId, memory }]
+  ]);
+  global.fetch = async () => jsonResponse({}, 404);
+  assert.match((await route('PLAN_LOCAL_CHAT_COMPACTION')).error, /update/i);
+});

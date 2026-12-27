@@ -12,7 +12,7 @@
 - `middleware/security-headers.js`: Content Security Policy, Permissions Policy, frame/referrer, and MIME-sniffing headers;
 - `http/collection-response.js`: offset pagination metadata, `Link` headers, and ETag/conditional-response helpers;
 - `routes/`: route-level HTTP wiring for health, extension pairing, active-session, folders, sessions/messages/search, and trash;
-- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, pure rolling-compaction planning (`compaction-planner.js`), server-side expiring plan storage (`compaction-plan-store.js`), compaction relationship/conflict/suffix helpers (`compaction-state.js`), the read-only plan service (`compaction-plan-service.js`), and shared compaction memory/snapshot contracts (`compaction-contract.js`) with deterministic Markdown rendering and digest validation;
+- `services/`: session orchestration, extension pairing/authentication, search, export formatting, summary formatting, pure rolling-compaction planning (`compaction-planner.js`), server-side expiring plan storage (`compaction-plan-store.js`), compaction relationship/conflict/suffix helpers (`compaction-state.js`), the incremental plan and batch service (`compaction-plan-service.js`), and shared compaction memory/snapshot contracts (`compaction-contract.js`) with deterministic Markdown rendering and digest validation;
 - `storage/`: symlink-resistant JSON reads/writes, atomic writes, file locks, mutation recovery, folder/state/session queries, storage-change events, and the derived session index;
 - `validation.js`, `ids.js`, and `errors.js`: shared validation, ID/date helpers, and error handling.
 
@@ -66,7 +66,7 @@ The extension is split into:
 - `content-diagnostics.js`: privacy-preserving provider health reporting for selector hits, message discovery, sender inference, and extraction coverage;
 - `compaction-prompt-v2.js`: shared, dependency-free V2 prompt serializer used by both the extension protocol and server planner token accounting, including escaped data blocks, structured previous memory, instructions, request ID, and optional requested summary token target;
 - `content-compaction.js`: versioned provider compaction prompt/response contracts for V1 and V2, request-ID generation, strict matching-envelope parsing with V2 structured-memory and duplicate-property validation, and local API payload conversion;
-- `content-compaction-workflow.js`: Compact orchestration across provider composer send, structured response detection, persistence, active-session switching, and protocol-turn hiding;
+- `content-compaction-workflow.js`: V2 Compact orchestration across planning, guarded composer sends, stable response validation, intermediate batches, one final commit, conditional activation and protocol-turn hiding;
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
 - `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, and session-selection behavior;

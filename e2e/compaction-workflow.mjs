@@ -21,7 +21,7 @@ import { monitorBrowserFailures } from './playwright-support.mjs';
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const EXTENSION_DIR = path.join(ROOT_DIR, 'browser-extension');
 const PROVIDER_URL = 'https://chatgpt.com/local-chat-e2e?temporary-chat=true';
-const PROTOCOL_MARKERS = ['<<<LOCAL_CHAT_HANDOFF_REQUEST_V1>>>', '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V1>>>'];
+const PROTOCOL_MARKERS = ['<<<LOCAL_CHAT_HANDOFF_REQUEST_V2>>>', '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>'];
 
 async function createSourceSession(baseUrl, title, messagePrefix = title) {
   const session = await apiJson(baseUrl, '/api/sessions', {
@@ -29,12 +29,12 @@ async function createSourceSession(baseUrl, title, messagePrefix = title) {
     body: JSON.stringify({ title, aiName: 'ChatGPT' })
   });
 
-  for (const [index, sender] of ['me', 'bot', 'me', 'bot'].entries()) {
+  for (const [index, sender] of ['me', 'bot', 'me', 'bot', 'me', 'bot', 'me', 'bot'].entries()) {
     await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(session.id)}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         sender,
-        text: `${messagePrefix} source message ${index + 1}`,
+        text: `${messagePrefix} source message ${index + 1} ${'Context details. '.repeat(380)}`,
         source: 'e2e',
         providerKey: 'chatgpt'
       })
@@ -152,15 +152,33 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     const compactButton = providerPage.locator('[data-local-sidebar-compact]');
     assert.equal(await compactButton.isEnabled(), true);
+    const input = providerPage.locator('#prompt-textarea');
+    await input.fill('A draft to preserve');
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'error');
+    assert.equal(await input.inputValue(), 'A draft to preserve');
+    await input.fill('');
+    await providerPage.evaluate(() => {
+      const file = document.createElement('button');
+      file.setAttribute('aria-label', 'Remove attachment');
+      document.querySelector('#composer').append(file);
+    });
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'error');
+    assert.match(await providerPage.locator('[data-local-compaction-phase="error"]').textContent(), /attachment/i);
+    await providerPage.locator('[aria-label="Remove attachment"]').evaluate((button) => button.remove());
+    assert.equal(await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
     await compactButton.click();
     await waitForCompactionPhase(providerPage, 'waiting-response');
 
     const submittedHandoffRequest = await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest());
-    assert.match(submittedHandoffRequest, /<<<LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>/);
-    assert.match(submittedHandoffRequest, /<<<END_LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>/);
+    assert.match(submittedHandoffRequest, /<<<LOCAL_CHAT_MESSAGE_BATCH_V2>>>/);
+    assert.match(submittedHandoffRequest, /<<<END_LOCAL_CHAT_MESSAGE_BATCH_V2>>>/);
     for (let index = 1; index <= 4; index += 1) {
       assert.match(submittedHandoffRequest, new RegExp(`Happy source message ${index}`));
     }
+    assert.doesNotMatch(submittedHandoffRequest, /Happy source message [5-8]/);
+    assert.match(submittedHandoffRequest, /Summary target: up to 3000 tokens/);
     assert.equal(await providerPage.evaluate(() => window.__localChatE2E.isGeneratingHandoff()), true);
     await assertNoCompactedChild(baseUrl, happyParent.id);
 
@@ -175,7 +193,7 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     assert.equal(await providerPage.evaluate(() => window.__localChatE2E.isGeneratingHandoff()), false);
 
     const requestTurn = providerPage.locator('[data-local-chat-compaction-turn="request"]');
-    const responseTurn = providerPage.locator('[data-local-chat-compaction-turn="response"]');
+    const responseTurn = providerPage.locator('[data-local-chat-compaction-turn="response"]').last();
     await requestTurn.waitFor({ state: 'attached' });
     await responseTurn.waitFor({ state: 'attached' });
     assert.equal(await requestTurn.evaluate((element) => getComputedStyle(element).display), 'none');
@@ -192,12 +210,24 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     assert.equal(parent.kind, 'normal');
     assert.equal(parent.compactedSessionId, childId);
-    assert.equal(parent.messages.length, 4);
+    assert.equal(parent.messages.length, 8);
     assert.equal(child.kind, 'compacted');
     assert.equal(child.parentSessionId, happyParent.id);
     assert.equal(child.compaction.sourceMessageCount, 4);
     assert.match(child.compaction.text, /testing Local Chat App compaction end to end/i);
-    assert.equal(child.messages.length, 0);
+    assert.equal(child.compaction.version, 2);
+    assert.deepEqual(child.messages, parent.messages.slice(4));
+    await providerPage.locator('[data-local-sidebar-dismiss-compaction]').click();
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'complete');
+    assert.match(
+      await providerPage.locator('[data-local-compaction-phase="complete"]').textContent(),
+      /nothing was sent/i
+    );
+    assert.equal(
+      await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()),
+      submittedHandoffRequest
+    );
     assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
     assert.equal(responseHasProtocolText(child, PROTOCOL_MARKERS), false);
 
@@ -206,20 +236,20 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     child = await pollUntil(
       () => apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}`),
-      (session) => session.messages.length >= 2,
+      (session) => session.messages.length >= 6,
       { timeoutMs: 20_000, label: 'post-compaction autosave' }
     );
     parent = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(happyParent.id)}`);
     assert.deepEqual(
-      child.messages.map((message) => message.sender),
+      child.messages.slice(-2).map((message) => message.sender),
       ['me', 'bot']
     );
-    assert.match(child.messages[0].text, /Continue after compacting/);
-    assert.match(child.messages[1].text, /Continuation response/);
-    assert.equal(parent.messages.length, 6);
+    assert.match(child.messages.at(-2).text, /Continue after compacting/);
+    assert.match(child.messages.at(-1).text, /Continuation response/);
+    assert.equal(parent.messages.length, 10);
     assert.deepEqual(
       parent.messages.slice(-2).map((message) => message.text),
-      child.messages.map((message) => message.text)
+      child.messages.slice(-2).map((message) => message.text)
     );
     assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
     assert.equal(responseHasProtocolText(child, PROTOCOL_MARKERS), false);
@@ -249,7 +279,50 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       .getByText(/testing Local Chat App compaction end to end/i)
       .waitFor();
     assert.equal(await localPage.locator('.compacted-context .message-actions').count(), 0);
-    assert.equal(await localPage.locator('#messageNavigator [data-message-nav-id]').count(), 1);
+    assert.equal(await localPage.locator('#messageNavigator [data-message-nav-id]').count(), 3);
+    for (const sender of ['me', 'bot']) {
+      await apiJson(baseUrl, `/api/sessions/${childId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ sender, text: 'Newest retained exchange ' + 'Recent details. '.repeat(560) })
+      });
+    }
+    await providerPage.bringToFront();
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'waiting-response');
+    await waitForCompactionPhase(providerPage, 'complete');
+    const second = await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest());
+    assert.match(second, /testing Local Chat App compaction end to end/);
+    assert.match(second, /Happy source message 5/);
+    assert.match(second, /Happy source message 6/);
+    assert.doesNotMatch(second, /Happy source message [1-478]|Newest retained exchange|Continue after compacting/);
+    child = await apiJson(baseUrl, `/api/sessions/${childId}`);
+    parent = await apiJson(baseUrl, `/api/sessions/${happyParent.id}`);
+    assert.equal(child.compaction.sourceMessageCount, 6);
+    assert.deepEqual(child.messages, parent.messages.slice(6));
+
+    // Escaped data forces two batches even with the production planner budget.
+    for (const text of ['Batch one ' + '<'.repeat(45000), 'Batch two ' + '>'.repeat(45000), 'Keep this tail']) {
+      await apiJson(baseUrl, `/api/sessions/${childId}/messages`, {
+        method: 'POST',
+        body: JSON.stringify({ sender: 'me', text })
+      });
+    }
+    const beforeFailure = await apiJson(baseUrl, `/api/sessions/${childId}`);
+    let notice;
+    providerPage.once('dialog', async (dialog) => {
+      notice = dialog.message();
+      await dialog.accept();
+    });
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'waiting-response');
+    assert.match(notice, /7–14.*ChatGPT.*2 requests/);
+    await providerPage.evaluate(() => window.__localChatE2E.setMode('malformed'));
+    await waitForCompactionPhase(providerPage, 'error');
+    const failedRequest = await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest());
+    assert.match(failedRequest, /Batch two/);
+    assert.doesNotMatch(failedRequest, /Batch one|Keep this tail/);
+    assert.deepEqual(await apiJson(baseUrl, `/api/sessions/${childId}`), beforeFailure);
+    await providerPage.locator('[data-local-sidebar-dismiss-compaction]').click();
 
     await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(happyParent.id)}`, { method: 'DELETE' });
     let trash = await apiJson(baseUrl, '/api/trash');
@@ -280,12 +353,9 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     await providerPage.evaluate(() => window.__localChatE2E.setMode('plain'));
     await activateSourceSession(baseUrl, providerPage, plainParent.id);
     await compactButton.click();
-    await waitForCompactionPhase(providerPage, 'complete');
-    const plainActive = await apiJson(baseUrl, '/api/active-session');
-    const plainChild = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(plainActive.sessionId)}`);
-    assert.equal(plainChild.parentSessionId, plainParent.id);
-    assert.match(plainChild.compaction.text, /handoff fallback end to end/i);
-    assert.equal(responseHasProtocolText(plainChild, PROTOCOL_MARKERS), false);
+    await waitForCompactionPhase(providerPage, 'error');
+    await assertNoCompactedChild(baseUrl, plainParent.id);
+    await providerPage.locator('[data-local-sidebar-dismiss-compaction]').click();
 
     const cancelledParent = await createSourceSession(baseUrl, 'Cancelled compaction source', 'Cancelled');
     await providerPage.evaluate(() => window.__localChatE2E.setMode('hold'));

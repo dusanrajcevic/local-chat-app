@@ -133,7 +133,10 @@ async function fetchJsonResult(url, options = {}, fetchOptions = {}) {
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `${res.status} ${res.statusText}`);
+      throw Object.assign(new Error(data.error || `${res.status} ${res.statusText}`), {
+        status: res.status,
+        action: data.action
+      });
     }
 
     const metadata = responseMetadata(res);
@@ -459,7 +462,7 @@ async function setActiveLocalChatSession(payload = {}) {
 
   const active = await fetchJson(`${localAppUrl}/api/active-session`, {
     method: 'PUT',
-    body: JSON.stringify({ sessionId })
+    body: JSON.stringify({ sessionId, expectedSessionId: payload.expectedSessionId })
   });
 
   return {
@@ -470,6 +473,25 @@ async function setActiveLocalChatSession(payload = {}) {
   };
 }
 
+async function planLocalChatCompaction(payload = {}, advance = false) {
+  const { sessionId, providerKey, requestId, planId, memory } = payload;
+  if (!sessionId || !providerKey || !requestId) throw new Error('Missing compaction plan inputs.');
+  if (advance && (!planId || !memory)) throw new Error('A plan ID and structured memory are required.');
+  const { localAppUrl } = await getSettings();
+  const path = advance ? 'next' : 'plan';
+  try {
+    const plan = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/compaction/${path}`, {
+      method: 'POST',
+      body: JSON.stringify({ requestId, providerKey, ...(advance ? { planId, memory } : { requireActive: true }) })
+    });
+    return { ok: true, plan };
+  } catch (error) {
+    if ([404, 405].includes(error.status))
+      throw new Error('Update Local Chat App and reload the extension to use rolling compaction.', { cause: error });
+    throw error;
+  }
+}
+
 async function upsertLocalChatCompaction(payload = {}) {
   const sessionId = String(payload.sessionId || '').trim();
   if (!sessionId) throw new Error('Session ID is required.');
@@ -478,7 +500,10 @@ async function upsertLocalChatCompaction(payload = {}) {
   if (!requestId) throw new Error('Compaction request ID is required.');
 
   const compactedMessage = String(payload.compactedMessage || '').trim();
-  if (!compactedMessage) throw new Error('Compacted message is required.');
+  const structured = payload.memory !== undefined || payload.planId !== undefined;
+  if (structured && (!payload.memory || !payload.planId || compactedMessage))
+    throw new Error('A plan ID and structured memory are required.');
+  if (!structured && !compactedMessage) throw new Error('Compacted message is required.');
 
   const providerKey = String(payload.providerKey || '').trim();
   const { localAppUrl } = await getSettings();
@@ -486,12 +511,16 @@ async function upsertLocalChatCompaction(payload = {}) {
 
   const session = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/compaction`, {
     method: 'PUT',
-    body: JSON.stringify({ requestId, compactedMessage, providerKey })
+    body: JSON.stringify({
+      requestId,
+      providerKey,
+      ...(structured ? { memory: payload.memory, planId: payload.planId } : { compactedMessage })
+    })
   });
 
   return {
     ok: true,
-    sessionId: session.id || sessionId,
+    sessionId: session.id,
     sessionTitle: session.title || 'compacted session',
     session
   };
@@ -624,10 +653,21 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
-  if (message.type === 'UPSERT_LOCAL_CHAT_COMPACTION') {
-    upsertLocalChatCompaction(message.payload || {})
-      .then((result) => sendResponse(result))
-      .catch((error) => sendResponse({ ok: false, error: error.message }));
+  if (
+    ['PLAN_LOCAL_CHAT_COMPACTION', 'NEXT_LOCAL_CHAT_COMPACTION', 'UPSERT_LOCAL_CHAT_COMPACTION'].includes(message.type)
+  ) {
+    const operation =
+      message.type === 'UPSERT_LOCAL_CHAT_COMPACTION'
+        ? upsertLocalChatCompaction(message.payload || {})
+        : planLocalChatCompaction(message.payload || {}, message.type === 'NEXT_LOCAL_CHAT_COMPACTION');
+    operation.then(sendResponse).catch((error) =>
+      sendResponse({
+        ok: false,
+        error: error.message,
+        action: error.action,
+        uncertain: !error.status || error.status >= 500
+      })
+    );
     return true;
   }
 

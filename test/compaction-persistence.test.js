@@ -1081,3 +1081,74 @@ test('oversized direct storage and journal writes preserve the original files', 
   }
   assert.equal((await service.readSession(child.id)).messages[0].text, 'valid update');
 });
+
+test('multi-batch compaction stages only validated memory and commits the original cutoff once', async () => {
+  const { parent } = await createLongParent('Batch staging', 12);
+  const initial = await plan(parent.id);
+  const saved = await commit(initial.data, initial.data.requestId, memoryFor('Old memory'), { sessionId: parent.id });
+  const childId = saved.data.id;
+  for (const label of ['first', 'second', 'tail']) {
+    await addApiMessage(childId, label + 'x'.repeat(260000));
+  }
+  const before = (await readActiveSession(childId)).session;
+  const first = (await plan(childId, { providerKey: 'chatgpt' })).data;
+  assert.equal(first.protocolVersion, 2);
+  assert.ok(first.nextBatch.endNumber < first.coverageEnd);
+  assert.equal(first.previousMemory.objective, 'Old memory');
+  const stage = (batch, memory) =>
+    json(`/api/sessions/${childId}/compaction/next`, {
+      method: 'POST',
+      body: JSON.stringify({ planId: batch.planId, requestId: batch.requestId, memory, providerKey: 'chatgpt' })
+    });
+  const save = (batch, memory) => commit(batch, batch.requestId, memory, { sessionId: childId });
+  assert.equal((await save(first, memoryFor('Premature'))).data.code, 'plan_incomplete');
+  assert.equal((await stage(first, {})).res.status, 400);
+  const oversized = memoryFor('Too big', { facts: Array(8).fill('x'.repeat(1900)) });
+  assert.equal((await stage(first, oversized)).res.status, 400);
+  assert.deepEqual((await readActiveSession(childId)).session, before);
+  const appended = await addApiMessage(childId, 'Late arrival');
+  const intermediate = memoryFor('First stage');
+  const next = await stage(first, intermediate);
+  assert.equal(next.res.status, 200);
+  const second = next.data;
+  assert.equal(second.planId, first.planId);
+  assert.equal(second.expiresAt, first.expiresAt);
+  assert.notEqual(second.requestId, first.requestId);
+  assert.equal(second.nextBatch.startIndex, first.nextBatch.endNumber);
+  assert.equal(second.nextBatch.endNumber, first.coverageEnd);
+  assert.deepEqual(second.previousMemory, intermediate);
+  assert.equal((await stage(first, intermediate)).data.code, 'plan_request_mismatch');
+  assert.equal((await stage(second, intermediate)).res.status, 409);
+  assert.equal((await save(second, oversized)).res.status, 400);
+  const unchanged = (await readActiveSession(childId)).session;
+  assert.deepEqual(unchanged.compaction, before.compaction);
+  assert.deepEqual(unchanged.messages, [...before.messages, appended]);
+  assert.equal((await save(second, memoryFor('Final stage'))).res.status, 200);
+  const child = (await readActiveSession(childId)).session;
+  assert.equal(child.compaction.sourceMessageCount, first.coverageEnd);
+  assert.equal(child.compaction.memory.objective, 'Final stage');
+  assert.deepEqual(child.messages, unchanged.messages.slice(-2));
+});
+
+test('conditional activation cannot overwrite another tab’s selection', async () => {
+  const first = await createParent('First tab');
+  const second = await createParent('Second tab');
+  const put = (body) => json('/api/active-session', { method: 'PUT', body: JSON.stringify(body) });
+  await put({ sessionId: second.id });
+  assert.equal((await put({ sessionId: first.id, expectedSessionId: first.id })).res.status, 409);
+  assert.equal((await json('/api/active-session')).data.sessionId, second.id);
+});
+
+test('another tab changing the active session blocks a pending extension batch', async () => {
+  const { parent } = await createLongParent('Active batch', 12);
+  const other = await createParent('Other tab');
+  const select = (sessionId) => json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId }) });
+  await select(parent.id);
+  const first = (await plan(parent.id, { requireActive: true })).data;
+  assert.equal(first.status, 'ready');
+  await select(other.id);
+  const pending = await commit(first, first.requestId, memoryFor('Changed selection'), { sessionId: parent.id });
+  assert.equal(pending.data.code, 'active_session_changed');
+  assert.equal((await plan(parent.id, { requireActive: true })).data.code, 'active_session_changed');
+  assert.equal((await readActiveSession(parent.id)).session.compactedSessionId, null);
+});

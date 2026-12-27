@@ -295,8 +295,8 @@ function isCompactionProtocolText(text) {
 
 function isCompactionProtocolContainer(container, sender = null) {
   if (!container) return false;
-  if (container.hasAttribute?.('data-local-chat-compaction-turn')) return true;
-  if (container.hasAttribute?.('data-local-chat-compaction-pending-response')) return true;
+  if (container.closest?.('[data-local-chat-compaction-turn], [data-local-chat-compaction-pending-response]'))
+    return true;
   const text = extractMessageTextFallback(container, sender || inferSender(container));
   return isCompactionProtocolText(text);
 }
@@ -414,6 +414,7 @@ autosaveController = LocalChatContentAutosave.createAutosaveController({
   cleanExtractedMessageText,
   shouldSkipExtractedMessageText,
   isCompactionProtocolText,
+  isCompactionProtocolContainer,
   assistantContentSignature,
   hasStreamingMarker,
   sendLocalChatMessage,
@@ -436,6 +437,8 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
   providerActionBarSaveTargets,
   buttonLabel,
   findComposerContainer: findVisibleComposerContainer,
+  restoreProtocolTurns: () =>
+    compactionWorkflow.restoreProtocolTurns(LocalChatContentDom.compactionTurns(LocalChatContentCompaction)),
   shouldHideMessageSaveTarget: (container, sender) => isCompactionProtocolContainer(container, sender),
   showToast,
   removeLoadPastButtons,
@@ -450,16 +453,20 @@ compactionWorkflow = LocalChatContentCompactionWorkflow.createCompactionWorkflow
   providerInfo,
   currentLocalChatTarget,
   currentPageIdentity: () => `${location.origin}${location.pathname}${location.search}`,
-  replaceComposerWithText,
-  findComposerContainer,
+  checkComposer: (expected) => requireComposerController().checkCompactionComposer(expected),
+  insertPrompt: (prompt) => requireComposerController().insertCompactionPrompt(prompt),
+  findComposerContainer: findVisibleComposerContainer,
+  messageContainers: () => LocalChatContentDom.providerTurns(),
   findSendButtonNear,
   isDisabledControl,
   visibleMessageContainers,
   inferSender,
-  extractMessageTextFallback,
+  extractMessageTextFallback: (container, sender) =>
+    extractMessageTextFallback(container, sender, { ignoreSelection: true }),
   cleanExtractedMessageText,
   shouldSkipExtractedMessageText,
   hasStreamingMarker,
+  isTransientAssistantStatusText: LocalChatContentDom.isTransientAssistantStatusText,
   hasVisibleGenerationStopControl: () => Boolean(autosaveController?.hasVisibleGenerationStopControl?.()),
   hasMessageCompletionCopyControl,
   sendRuntimeMessage: sendExtensionRuntimeMessage,

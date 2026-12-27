@@ -36,7 +36,8 @@ const {
   readSessionRecord,
   storedDataError
 } = require('./record-validation');
-const { clearActiveSessionIf } = require('./state-store');
+const { estimateTokens } = require('../services/compaction-planner');
+const { assertActiveSession, clearActiveSessionIf } = require('./state-store');
 const {
   COMPACTION_PLAN_ID_PATTERN,
   computeCoveredMessagesDigest,
@@ -1817,7 +1818,7 @@ async function upsertCompactedSessionRecoverably(sessionId, request) {
         'This compaction request was superseded. Plan with a new request ID.'
       );
     }
-    const payload = prepareCompactionPayload(pair, request);
+    const payload = await prepareCompactionPayload(pair, request);
     if (child) payload.previousRequestId = child.compaction.requestId;
     const result = await commitPairMutation('upsert-compaction', payload, pair);
     if (payload.planId) deleteCompactionPlan(payload.planId);
@@ -1825,7 +1826,7 @@ async function upsertCompactedSessionRecoverably(sessionId, request) {
   });
 }
 
-function prepareCompactionPayload({ parent, parentDateDir, child, childFound, childSessionId }, request) {
+async function prepareCompactionPayload({ parent, parentDateDir, child, childFound, childSessionId }, request) {
   if (request.version !== 2) {
     if (!Array.isArray(parent.messages) || parent.messages.length === 0) {
       throw appError(409, 'Cannot compact a session with no messages.');
@@ -1848,6 +1849,35 @@ function prepareCompactionPayload({ parent, parentDateDir, child, childFound, ch
     };
   }
 
+  const plan = await validateCompactionBatch({ parent, child }, request);
+  const snapshot = plan.snapshot;
+  if (snapshot.coveredMessageCount !== plan.coverageEnd) {
+    throw compactionReplanError('plan_incomplete', 'Finish all batches before saving compacted memory.');
+  }
+
+  return {
+    parentSessionId: parent.id,
+    childSessionId,
+    parentDateDir,
+    childDateDir: childFound?.dateDir || parentDateDir,
+    planId: plan.id,
+    ...(child && plan.allowLegacyConflict && detectCompactedCopyConflicts(parent, child).length
+      ? { conflictBackup: recordDigest(child) }
+      : {}),
+    compaction: {
+      version: 2,
+      memory: request.memory,
+      snapshot,
+      text: renderCompactionMemoryMarkdown(request.memory),
+      requestId: request.requestId,
+      ...(request.providerKey ? { providerKey: request.providerKey } : {}),
+      sourceMessageCount: snapshot.coveredMessageCount,
+      throughMessageId: snapshot.lastCoveredMessageId
+    }
+  };
+}
+
+async function validateCompactionBatch({ parent, child }, request) {
   if (!request.planId) {
     throw compactionReplanError('plan_missing', 'A compaction plan is required before saving v2 memory.');
   }
@@ -1872,6 +1902,10 @@ function prepareCompactionPayload({ parent, parentDateDir, child, childFound, ch
     throw compactionReplanError('plan_provider_mismatch', 'Compaction provider key does not match its plan.');
   }
 
+  await assertActiveSession(plan.activeSessionId);
+  if (estimateTokens(JSON.stringify(request.memory)) > plan.summaryTargetTokens) {
+    throw appError(400, 'Compaction memory exceeds the planned summary token budget.');
+  }
   const snapshot = plan.snapshot;
   if (snapshot.parentSessionId !== parent.id) {
     throw compactionReplanError('plan_session_mismatch', 'Compaction plan snapshot belongs to a different session.');
@@ -1940,26 +1974,7 @@ function prepareCompactionPayload({ parent, parentDateDir, child, childFound, ch
     );
   }
 
-  return {
-    parentSessionId: parent.id,
-    childSessionId,
-    parentDateDir,
-    childDateDir: childFound?.dateDir || parentDateDir,
-    planId: plan.id,
-    ...(child && plan.allowLegacyConflict && detectCompactedCopyConflicts(parent, child).length
-      ? { conflictBackup: recordDigest(child) }
-      : {}),
-    compaction: {
-      version: 2,
-      memory: request.memory,
-      snapshot,
-      text: renderCompactionMemoryMarkdown(request.memory),
-      requestId: request.requestId,
-      ...(request.providerKey ? { providerKey: request.providerKey } : {}),
-      sourceMessageCount: snapshot.coveredMessageCount,
-      throughMessageId: snapshot.lastCoveredMessageId
-    }
-  };
+  return plan;
 }
 
 function setMutationFailureInjectorForTests(injector) {
@@ -1970,6 +1985,7 @@ module.exports = {
   recoverPendingMutation,
   withMutationConsistency,
   resolveCompactionRelationship,
+  validateCompactionBatch,
   moveSessionToTrashRecoverably,
   restoreSessionRecoverably,
   deleteFolderRecoverably,

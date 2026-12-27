@@ -298,6 +298,10 @@
 
       try {
         const sender = inferSender(container);
+        if (deps.isCompactionProtocolContainer?.(container, sender)) {
+          button.textContent = originalText;
+          return { ok: true, skipped: true, reason: 'compaction-protocol' };
+        }
         const text = cleanExtractedMessageText(await extractMessageText(container, copyButton, sender), sender);
 
         if (!text) {
@@ -483,7 +487,7 @@
       const provider = providerInfo();
       const text = normalizeText(extractMessageTextFallback(container, 'me'));
       if (!text) return { ok: false, skipped: true, reason: 'empty' };
-      if (isCompactionProtocolText(text)) {
+      if (deps.isCompactionProtocolContainer?.(container, 'me') || isCompactionProtocolText(text)) {
         return { ok: true, skipped: true, reason: 'compaction-protocol' };
       }
       if (shouldSkipExtractedMessageText(text, 'me', trigger)) {

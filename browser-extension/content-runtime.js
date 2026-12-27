@@ -658,6 +658,7 @@
     }
 
     function collectMessageSaveTargets() {
+      deps.restoreProtocolTurns?.();
       const grouped = new Map();
       const senderHints = new Map();
 

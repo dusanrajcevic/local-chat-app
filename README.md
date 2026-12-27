@@ -104,15 +104,13 @@ See the [rolling compaction implementation plan](specs/README.md) for proposed i
 
 Long conversations can be compacted from the Local Chat sidebar on a supported AI provider.
 
-Click **Compact** on the active local chat. The extension first reads the complete Local Chat archive for that conversation, sends the handoff instructions together with that full source transcript through the provider composer, and waits for the provider to finish generating the response. Only after the response is complete and valid does Local Chat persist it through the compaction API and open the compacted child session. If a compacted child already exists it is reused; otherwise the API creates it.
+Open the active local chat with an empty, idle provider composer and click **Compact**. The extension sends the previous structured memory and newly eligible older exchanges to the current AI provider. It keeps recent exchanges out of the prompt. If there is nothing eligible, nothing is sent. A legacy or invalidated summary requires rebuilding memory from the beginning of the parent archive.
 
-The original conversation remains unchanged as the complete archive. The compacted session contains the condensed historical context plus messages written after compaction.
+For multiple requests, review the provider, message range and estimated request count before confirming. You can cancel before saving. A failed or cancelled batch leaves the existing compacted session unchanged. Requests already sent remain in provider history.
 
-In the local web and Electron app, compacted sessions show an expandable **Compacted context** section above the continuation messages.
+After all batches pass validation, Local Chat creates or updates one compacted child and opens it locally. The parent keeps the complete transcript. The child contains the expandable **Compacted context** followed by the recent exchanges and later arrivals. Export and Load past conversations use that context and those messages.
 
-When a compacted conversation is exported or loaded back into an AI provider, Local Chat sends the compacted context followed only by messages written after compaction. This avoids repeatedly sending the full original transcript.
-
-Internal compaction request and response messages are hidden from the provider conversation and are not saved as normal chat messages. Re-compacting an existing compacted child reads from its normal parent archive so the provider still receives the complete canonical conversation rather than only the previous compacted context.
+**Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context. Start a fresh provider chat to use a new history.
 
 ## Security model
 

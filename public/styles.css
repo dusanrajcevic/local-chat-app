@@ -648,6 +648,7 @@ textarea::-webkit-scrollbar-thumb {
 
 .compacted-context {
   width: min(760px, 100%);
+  flex-shrink: 0;
   align-self: center;
   overflow: hidden;
   border: 1px solid var(--line-strong);

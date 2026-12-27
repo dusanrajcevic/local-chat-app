@@ -667,9 +667,37 @@
     return false;
   }
 
-  function extractMessageTextFallback(container, senderHint = null) {
+  // Include hidden turns so rerendered responses can still be associated with
+  // their request. Use the innermost provider turn for segmented conversations.
+  function providerTurns(documentLike = document) {
+    const adapter = currentProviderAdapter();
+    const turns = adapter.turnContainerSelectors.join(',');
+    const selectors = [...adapter.turnContainerSelectors, ...adapter.roleContainerSelectors].join(',');
+    if (!selectors) return [];
+    return uniqueElements(
+      Array.from(documentLike.querySelectorAll(selectors))
+        .map((element) => (turns && element.closest(turns)) || element)
+        .filter((element) => !turns || !element.querySelector(turns))
+    );
+  }
+
+  function compactionTurns(protocol, documentLike = document) {
+    const internal = new Map();
+    let afterRequest = false;
+    for (const container of providerTurns(documentLike)) {
+      const sender = inferSender(container);
+      const text = messageExtractionSource(container, sender).textContent.trim();
+      if (sender === 'me') afterRequest = protocol.isCompactionRequestText(text);
+      if (afterRequest || protocol.isCompactionResponseText(text)) {
+        internal.set(container, sender === 'me' ? 'request' : 'response');
+      }
+    }
+    return internal;
+  }
+
+  function extractMessageTextFallback(container, senderHint = null, { ignoreSelection = false } = {}) {
     const source = messageExtractionSource(container, senderHint);
-    const selectedText = selectionInside(source) || selectionInside(container);
+    const selectedText = !ignoreSelection && (selectionInside(source) || selectionInside(container));
     if (selectedText) return selectedText;
 
     const clone = source.cloneNode(true);
@@ -862,6 +890,8 @@
     stripTransientAssistantStatusLines,
     cleanExtractedMessageText,
     shouldSkipExtractedMessageText,
+    providerTurns,
+    compactionTurns,
     extractMessageTextFallback,
     roleToSender,
     senderToRole,

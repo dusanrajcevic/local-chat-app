@@ -1,3 +1,4 @@
+const { appError } = require('../errors');
 const { STATE_FILE } = require('../config');
 const { ensureBaseFiles, writeJson, withLock } = require('./file-store');
 const { CURRENT_SCHEMA_VERSION, readStateDocument } = require('./record-validation');
@@ -7,9 +8,16 @@ async function getAppState() {
   return readStateDocument(STATE_FILE);
 }
 
-async function setActiveSessionId(sessionId) {
+async function assertActiveSession(expectedSessionId, state = null) {
+  if (expectedSessionId && (state || (await getAppState())).activeSessionId !== expectedSessionId) {
+    throw appError(409, 'The active Local Chat session changed during compaction.', { code: 'active_session_changed' });
+  }
+}
+
+async function setActiveSessionId(sessionId, expectedSessionId) {
   return withLock(STATE_FILE, async () => {
     const state = await getAppState();
+    await assertActiveSession(expectedSessionId, state);
     state.schemaVersion = CURRENT_SCHEMA_VERSION;
     state.activeSessionId = sessionId || null;
     state.updatedAt = new Date().toISOString();
@@ -30,4 +38,4 @@ async function clearActiveSessionIf(sessionId) {
   });
 }
 
-module.exports = { getAppState, setActiveSessionId, clearActiveSessionIf };
+module.exports = { assertActiveSession, getAppState, setActiveSessionId, clearActiveSessionIf };
