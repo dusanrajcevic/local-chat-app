@@ -992,3 +992,92 @@ test('restore replay keeps independently changed trash until resolved', async ()
     await coordinator.recoverPendingMutation();
   }
 });
+
+test('planning without an ID binds the exact generated ID used by the shared serializer', async () => {
+  const { buildCompactionPromptV2 } = require('../browser-extension/compaction-prompt-v2');
+  const { estimateTokens } = require('../src/server/services/compaction-planner');
+  const { parent } = await createLongParent('Generated prompt ID');
+  const { data } = await plan(parent.id);
+  const memory = memoryFor('Generated ID');
+  const mismatch = await commit(data, 'handoff:req:' + 'x'.repeat(145), memory, { sessionId: parent.id });
+  assert.equal(mismatch.res.status, 409);
+  assert.equal(mismatch.data.code, 'plan_request_mismatch');
+  assert.match(data.requestId, /^handoff:req:/);
+  const prompt = buildCompactionPromptV2({
+    requestId: data.requestId,
+    previousMemory: data.previousMemory,
+    messages: data.nextBatch.messages,
+    summaryTargetTokens: data.estimates.outputTargetTokens
+  });
+  assert.equal(data.estimates.promptTokens, estimateTokens(prompt));
+  assert.equal((await commit(data, data.requestId, memory, { sessionId: parent.id })).res.status, 201);
+  assert.equal(
+    (await plan(parent.id, { requestId: 'handoff:req:provided-id' })).data.requestId,
+    'handoff:req:provided-id'
+  );
+});
+
+for (const method of ['POST', 'PATCH']) {
+  for (const kind of ['normal', 'paired parent', 'compacted']) {
+    test('oversized message rejected before ' + method + ' on ' + kind, async () => {
+      const parent = await createParent('Storage limit');
+      await addApiMessage(parent.id, 'existing');
+      const ids = [parent.id];
+      if (kind !== 'normal') {
+        const { session } = await upsertCompactedSession(parent.id, {
+          requestId: 'compact:req:size-test',
+          compactedMessage: 'Summary'
+        });
+        ids.push(session.id);
+      }
+      const target = kind === 'compacted' ? ids[1] : ids[0];
+      const tail = await addApiMessage(target, 'unchanged');
+      const files = await Promise.all(ids.map(async (id) => (await findSessionFile(id)).filePath));
+      const bytes = () => Promise.all(files.map((file) => fs.readFile(file, 'utf8')));
+      const original = await bytes();
+      const result = await json('/api/sessions/' + target + '/messages' + (method === 'POST' ? '' : '/' + tail.id), {
+        method,
+        body: JSON.stringify({ text: 'x'.repeat(2_000_001) })
+      });
+      const readStatuses = await Promise.all(ids.map(async (id) => (await json('/api/sessions/' + id)).res.status));
+      assert.deepEqual({ write: result.res.status, readStatuses }, { write: 400, readStatuses: ids.map(() => 200) });
+      assert.match(result.data.error, /too long|2000000/i);
+      assert.deepEqual(await bytes(), original);
+      await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+    });
+  }
+}
+
+test('stored message limit accepts exactly two million characters', async () => {
+  const parent = await createParent('Exact limit');
+  const message = await addApiMessage(parent.id, 'x'.repeat(2_000_000));
+  assert.equal(message.text.length, 2_000_000);
+  await service.updateMessage(parent.id, message.id, { text: 'z'.repeat(2_000_000) });
+  assert.equal((await service.readSession(parent.id)).messages[0].text.length, 2_000_000);
+});
+
+test('oversized direct storage and journal writes preserve the original files', async () => {
+  const { parent, child } = await createPair('Journal size limit');
+  const message = child.messages[0];
+  const text = 'z'.repeat(2_000_001);
+  const journalFile = path.join(tempDataDir, '.mutation-journal.json');
+  const paths = await Promise.all([parent.id, child.id].map(async (id) => (await findSessionFile(id)).filePath));
+  const bytes = () => Promise.all(paths.map((file) => fs.readFile(file, 'utf8')));
+  const original = await bytes();
+  await assert.rejects(coordinator.addCompactedSessionMessageRecoverably(child.id, { text }), { status: 400 });
+  await assert.rejects(coordinator.updateSessionMessageRecoverably(parent.id, message.id, { text }), { status: 400 });
+  await assert.rejects(fs.access(journalFile), { code: 'ENOENT' });
+  await interrupt('update-session-message:after-journal-write', () =>
+    service.updateMessage(child.id, message.id, { text: 'valid update' })
+  );
+  const journal = JSON.parse(await fs.readFile(journalFile, 'utf8'));
+  try {
+    await writeJson(journalFile, { ...journal, payload: { ...journal.payload, text } });
+    await assert.rejects(coordinator.recoverPendingMutation(), /2000000/);
+    assert.deepEqual(await bytes(), original);
+  } finally {
+    await writeJson(journalFile, journal);
+    await coordinator.recoverPendingMutation();
+  }
+  assert.equal((await service.readSession(child.id)).messages[0].text, 'valid update');
+});

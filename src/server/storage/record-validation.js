@@ -1,6 +1,7 @@
 const path = require('path');
 const {
   SESSION_ID_PATTERN,
+  MAX_MESSAGE_LENGTH,
   MESSAGE_ID_PATTERN,
   FOLDER_ID_PATTERN,
   IDEMPOTENCY_KEY_PATTERN,
@@ -80,7 +81,7 @@ function validateMessageRecord(message, index, seenIds) {
   if (message.sender !== 'me' && message.sender !== 'bot') {
     throw storedDataError(kind, `${label}.sender must be "me" or "bot"`);
   }
-  assertRequiredString(message.text, kind, `${label}.text`, 2_000_000);
+  assertRequiredString(message.text, kind, `${label}.text`, MAX_MESSAGE_LENGTH);
   assertTimestamp(message.createdAt, kind, `${label}.createdAt`);
   assertTimestamp(message.updatedAt, kind, `${label}.updatedAt`, { optional: true });
   assertPattern(message.clientIdempotencyKey, IDEMPOTENCY_KEY_PATTERN, kind, `${label}.clientIdempotencyKey`, {

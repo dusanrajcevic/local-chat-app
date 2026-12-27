@@ -29,6 +29,7 @@ const EXTRA_ALLOWED_ORIGINS = new Set(
 );
 
 const SESSION_ID_PATTERN = /^chat_\d+_[a-f0-9]{8}$/;
+const MAX_MESSAGE_LENGTH = 2_000_000;
 const MESSAGE_ID_PATTERN = /^msg_\d+_[a-f0-9]{8}$/;
 const FOLDER_ID_PATTERN = /^folder_\d+_[a-f0-9]{8}$/;
 const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -54,6 +55,7 @@ module.exports = {
   ALLOWED_EXTENSION_IDS,
   EXTRA_ALLOWED_ORIGINS,
   SESSION_ID_PATTERN,
+  MAX_MESSAGE_LENGTH,
   MESSAGE_ID_PATTERN,
   FOLDER_ID_PATTERN,
   DATE_DIR_PATTERN,

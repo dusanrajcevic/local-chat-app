@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 const { appError } = require('../errors');
 const { computeCoveredMessagesDigest, createCompactionSnapshot } = require('./compaction-contract');
 const {
@@ -49,15 +50,15 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       rebuildRequired = true;
     }
 
-    const requestIdArgument = options.requestId ? { requestId: options.requestId } : {};
+    const requestId = options.requestId ?? `handoff:req:${randomUUID()}`;
     const result = planCompaction(messages, {
-      ...requestIdArgument,
+      requestId,
       ...(boundary ? { boundary } : {})
     });
 
     if (result.status !== 'ready') {
       const noopPlan = createCompactionPlan({
-        requestId: options.requestId || null,
+        requestId,
         providerKey: options.providerKey || '',
         parentSessionId: parent.id,
         childSessionId,
@@ -70,6 +71,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
         invalidated: Boolean(child?.compaction?.invalidatedAt)
       });
       return {
+        requestId,
         planId: noopPlan.id,
         expiresAt: noopPlan.expiresAt,
         parentSessionId: parent.id,
@@ -94,7 +96,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
     });
     const plannedDigest = computeCoveredMessagesDigest(messages);
     const plan = createCompactionPlan({
-      requestId: options.requestId || null,
+      requestId,
       providerKey: options.providerKey || '',
       parentSessionId: parent.id,
       childSessionId,
@@ -108,6 +110,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
     });
 
     return {
+      requestId,
       planId: plan.id,
       expiresAt: plan.expiresAt,
       parentSessionId: parent.id,

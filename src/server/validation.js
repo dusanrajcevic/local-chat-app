@@ -1,5 +1,5 @@
 const { appError } = require('./errors');
-const { FOLDER_ID_PATTERN, IDEMPOTENCY_KEY_PATTERN } = require('./config');
+const { MAX_MESSAGE_LENGTH, FOLDER_ID_PATTERN, IDEMPOTENCY_KEY_PATTERN } = require('./config');
 
 function optionalString(value, label) {
   if (value === undefined || value === null) return '';
@@ -39,6 +39,13 @@ function normalizeIdempotencyKey(value) {
   return key;
 }
 
+function validateMessageText(text) {
+  if (typeof text !== 'string' || !text.trim()) throw appError(400, 'Message text is required.');
+  if (text.length > MAX_MESSAGE_LENGTH)
+    throw appError(400, `Message text is too long (maximum ${MAX_MESSAGE_LENGTH} characters).`);
+  return text;
+}
+
 function optionalMessageSender(value) {
   if (value === undefined || value === null) return null;
   if (value !== 'me' && value !== 'bot') throw appError(400, 'Message sender must be "me" or "bot".');
@@ -51,5 +58,6 @@ module.exports = {
   validateId,
   optionalFolderId,
   normalizeIdempotencyKey,
+  validateMessageText,
   optionalMessageSender
 };

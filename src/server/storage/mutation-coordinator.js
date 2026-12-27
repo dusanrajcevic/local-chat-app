@@ -6,6 +6,7 @@ const {
   FOLDERS_FILE,
   MUTATION_JOURNAL_FILE,
   SESSION_ID_PATTERN,
+  MAX_MESSAGE_LENGTH,
   MESSAGE_ID_PATTERN,
   FOLDER_ID_PATTERN,
   DATE_DIR_PATTERN,
@@ -15,6 +16,7 @@ const {
   CURRENT_SCHEMA_VERSION,
   CURRENT_SESSION_SCHEMA_VERSION
 } = require('../config');
+const { validateMessageText } = require('../validation');
 const { appError } = require('../errors');
 const { id, dateFolderName } = require('../ids');
 const { compactedTitleFor } = require('../services/session-format');
@@ -130,7 +132,7 @@ function validateMirroredMessageMutationPayload(payload) {
   if (message.sender !== 'me' && message.sender !== 'bot') {
     throw storedDataError('mutation journal', 'payload.message.sender must be "me" or "bot"');
   }
-  assertJournalString(message.text, 'payload.message.text', 2_000_000);
+  assertJournalString(message.text, 'payload.message.text', MAX_MESSAGE_LENGTH);
   assertJournalTimestamp(message.createdAt, 'payload.message.createdAt');
   assertJournalTimestamp(message.updatedAt, 'payload.message.updatedAt', { optional: true });
   if (message.clientIdempotencyKey !== undefined) {
@@ -225,7 +227,7 @@ function validateMessageUpdateMutationPayload(payload) {
   assertJournalId(payload.parentDateDir, DATE_DIR_PATTERN, 'payload.parentDateDir');
   assertJournalId(payload.childDateDir, DATE_DIR_PATTERN, 'payload.childDateDir');
   assertJournalId(payload.messageId, MESSAGE_ID_PATTERN, 'payload.messageId');
-  assertJournalString(payload.text, 'payload.text', 2_000_000);
+  assertJournalString(payload.text, 'payload.text', MAX_MESSAGE_LENGTH);
   if (payload.sender !== undefined && payload.sender !== 'me' && payload.sender !== 'bot') {
     throw storedDataError('mutation journal', 'payload.sender must be "me" or "bot"');
   }
@@ -1310,6 +1312,7 @@ function prepareMirroredMessageForPair(pair, request) {
 }
 
 async function addSessionMessageRecoverably(sessionId, request) {
+  validateMessageText(request.text);
   await ensureBaseFiles();
   return withLock(GLOBAL_MUTATION_LOCK, async () => {
     await recoverPendingMutationUnlocked();
@@ -1428,6 +1431,7 @@ async function preparePairedMessageDelete(sessionId, messageId) {
 }
 
 async function updateSessionMessageRecoverably(sessionId, messageId, updates) {
+  validateMessageText(updates.text);
   await ensureBaseFiles();
   return withLock(GLOBAL_MUTATION_LOCK, async () => {
     await recoverPendingMutationUnlocked();
@@ -1861,7 +1865,7 @@ function prepareCompactionPayload({ parent, parentDateDir, child, childFound, ch
   if (plan.parentSessionId !== parent.id) {
     throw compactionReplanError('plan_session_mismatch', 'Compaction plan belongs to a different session.');
   }
-  if (plan.requestId !== null && plan.requestId !== request.requestId) {
+  if (plan.requestId !== request.requestId) {
     throw compactionReplanError('plan_request_mismatch', 'Compaction request ID does not match its plan.');
   }
   if (plan.providerKey && plan.providerKey !== (request.providerKey || '')) {

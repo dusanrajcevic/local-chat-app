@@ -15,6 +15,7 @@ const {
   normalizeIdempotencyKey,
   optionalFolderId,
   optionalMessageSender,
+  validateMessageText,
   validateId
 } = require('../validation');
 const { requireExistingFolderId } = require('../storage/folder-store');
@@ -201,8 +202,7 @@ async function readSession(sessionId) {
 }
 
 function normalizeMessageRequest(body, rawIdempotencyKey) {
-  const text = cleanText(body.text, 'Message text');
-  if (!text) throw appError(400, 'Message text is required.');
+  const text = validateMessageText(cleanText(body.text, 'Message text'));
 
   const sender = optionalMessageSender(body.sender);
   const source = Object.prototype.hasOwnProperty.call(body, 'source')
@@ -235,9 +235,8 @@ async function addMessage(sessionId, body, rawIdempotencyKey) {
 async function updateMessage(sessionId, messageId, body) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
   const safeMessageId = validateId(messageId, MESSAGE_ID_PATTERN, 'Message ID');
-  const text = cleanText(body.text, 'Message text');
+  const text = validateMessageText(cleanText(body.text, 'Message text'));
   const sender = optionalMessageSender(body.sender);
-  if (!text) throw appError(400, 'Message text is required.');
   return updateSessionMessageRecoverably(safeSessionId, safeMessageId, {
     text,
     ...(sender ? { sender } : {})
