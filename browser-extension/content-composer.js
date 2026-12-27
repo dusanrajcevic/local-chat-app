@@ -343,43 +343,43 @@
       );
     }
 
-    function hasPastedTextAttachment(composer = null) {
-      const roots = [];
-      if (composer) roots.push(composer);
-
-      const widerComposer = composer?.parentElement || composer?.closest?.('form') || null;
-      if (widerComposer && !roots.includes(widerComposer)) roots.push(widerComposer);
-      roots.push(document.body);
-
-      const selector = ['[aria-label]', '[title]', '[data-testid]', 'button', '[role="button"]', 'span', 'div'].join(
-        ','
-      );
-
-      for (const root of roots) {
-        const candidates = Array.from(root.querySelectorAll?.(selector) || []);
-        if (candidates.some(elementLooksLikePastedTextAttachment)) return true;
-      }
-
-      return false;
+    function composerAttachmentRoots(composer = findComposerContainer({ visibleOnly: true })) {
+      const root = composer?.closest('form') || composer;
+      if (!root || root === document.body || root === document.documentElement) return [];
+      return [root];
     }
 
-    function composerAttachmentRoots(composer = null) {
-      const roots = [];
-      const add = (element) => {
-        if (!element || roots.includes(element)) return;
-        if (element === document.body || element === document.documentElement) return;
-        roots.push(element);
-      };
+    function composerAttachments(composer) {
+      const selector = [
+        'input[type="file"]',
+        '[data-attachment]',
+        '[data-file-id]',
+        '[data-uploading="true"]',
+        '[data-testid*="attachment" i]',
+        '[data-testid*="file-preview" i]',
+        '[aria-label*="remove" i]',
+        '[title*="remove" i]',
+        '[aria-label*="pasted text" i]',
+        '[title*="pasted text" i]',
+        'img',
+        'progress',
+        '[role="progressbar"]',
+        '[aria-busy="true"]'
+      ].join(',');
+      return composerAttachmentRoots(composer).flatMap((root) =>
+        Array.from(root.querySelectorAll(selector)).filter((element) => {
+          if (isExtensionOwnedElement(element) || element.closest('article, [data-message-author-role]')) return false;
+          if (element.matches('input[type="file"]')) return Boolean(element.files?.length);
+          if (element.matches('button[aria-label^="Attach" i], button[aria-label^="Add" i]')) return false;
+          return (
+            isVisibleElement(element) || element.matches('[data-file-id], [data-uploading="true"], [aria-busy="true"]')
+          );
+        })
+      );
+    }
 
-      add(composer);
-      add(composer?.closest?.('form'));
-      add(composer?.parentElement);
-      add(composer?.parentElement?.parentElement);
-
-      return roots.filter((root) => {
-        const text = normalizeText(root.innerText || root.textContent || '');
-        return text.length < 7000;
-      });
+    function hasPastedTextAttachment(composer) {
+      return composerAttachments(composer).some(elementLooksLikePastedTextAttachment);
     }
 
     function elementHasPastedTextAttachmentNearby(element, composer = null) {
@@ -494,20 +494,7 @@
       if (inputs.length !== 1 || inputs[0].readOnly || isDisabledControl(inputs[0])) {
         throw new Error('Open an idle provider composer before compacting.');
       }
-      const root = composer.closest('form') || composer;
-      const attachments = root.querySelectorAll(
-        '[data-attachment], [data-file-id], [data-testid*="attachment" i], [aria-label*="remove" i], [title*="remove" i], img, [role="progressbar"]'
-      );
-      if (
-        Array.from(root.querySelectorAll('input[type="file"]')).some((file) => file.files?.length) ||
-        Array.from(attachments).some(
-          (element) =>
-            isVisibleElement(element) &&
-            !isExtensionOwnedElement(element) &&
-            !element.matches('button[aria-label^="Attach" i], button[aria-label^="Add" i]')
-        ) ||
-        Array.from(root.querySelectorAll('span,div,button')).some(elementLooksLikePastedTextAttachment)
-      ) {
+      if (composerAttachments(composer).length) {
         throw new Error('Remove composer attachments before compacting.');
       }
       const input = inputs[0];
@@ -522,7 +509,7 @@
     }
 
     function insertCompactionPrompt(prompt) {
-      // Never use the destructive Load past path or paste-to-attachment fallback.
+      // Compaction sends a prompt and must avoid paste-to-attachment conversion.
       const input = checkCompactionComposer();
       input.focus();
       if (input !== checkCompactionComposer()) throw new Error('The composer changed.');
@@ -734,27 +721,48 @@
       return String(input.innerText ?? input.textContent ?? '');
     }
 
+    function checkContinuationComposer(input, composer, inserted = false) {
+      const inputs = composerInputs(composer, { visibleOnly: true });
+      if (
+        !composer ||
+        composer !== findComposerContainer({ visibleOnly: true }) ||
+        inputs.length !== 1 ||
+        inputs[0] !== input ||
+        input.readOnly ||
+        input.closest('[aria-readonly="true"], [aria-busy="true"]')
+      ) {
+        throw new Error('The composer changed or is not ready. Open an idle textbox and try again.');
+      }
+      if (composerAttachments(composer).length) {
+        throw new Error(
+          inserted
+            ? 'An attachment appeared during insertion. Check the textbox and attachments before sending.'
+            : 'Resolve composer attachments and pending uploads before loading a conversation.'
+        );
+      }
+      if (!inserted && (input.value ?? input.textContent)) {
+        throw new Error('The composer already has a draft. Clear it before loading a local conversation.');
+      }
+    }
+
     async function replaceComposerWithText(text, options = {}) {
-      const value = String(text || '');
-      if (!value) {
+      // Explicit deletion is the only caller allowed to clear the composer.
+      if (text === '') {
         await clearComposerForLocalChatLoad();
         return true;
       }
-
-      const existingInput = await waitForComposerInput();
-      if (!existingInput) throw new Error('Could not find the message textbox.');
-      if (rawComposerText(existingInput).trim() && !options.allowOverwriteDraft) {
-        throw new Error('The composer already has a draft. Clear it before loading a local conversation.');
-      }
-
-      await ensureSerializedContextFits(value, options);
-      const finalInput = (await waitForComposerInput()) || existingInput;
-      if (!finalInput) throw new Error('Could not find the message textbox.');
-      if (rawComposerText(finalInput).trim() && !options.allowOverwriteDraft) {
-        throw new Error('The composer already has a draft. Clear it before loading a local conversation.');
-      }
-      await clearComposerForLocalChatLoad(finalInput);
-      return pasteTextIntoComposer(value);
+      const input = await waitForComposerInput();
+      const composer = findComposerContainer({ visibleOnly: true });
+      checkContinuationComposer(input, composer);
+      await ensureSerializedContextFits(text, options);
+      await sleep(config.composerClearSettleMs);
+      const checkEmpty = () => checkContinuationComposer(input, composer);
+      checkEmpty();
+      input.focus();
+      checkEmpty();
+      insertContinuation(input, text, checkEmpty);
+      checkContinuationComposer(input, composer, true);
+      return true;
     }
 
     async function clearComposerTextIfPastedAttachmentAppears(input, originalText = '') {
@@ -763,13 +771,7 @@
 
       while (Date.now() - startedAt < config.pastedAttachmentWatchMs) {
         if (hasPastedTextAttachment(composer)) {
-          const currentText = textFromComposerInput(input);
-          if (
-            currentText &&
-            (!originalText ||
-              currentText.includes(normalizeText(originalText).slice(0, 400)) ||
-              currentText.length > 2000)
-          ) {
+          if (originalText && rawComposerText(input) === originalText) {
             clearComposerInput(input);
             showToast('Detected a pasted-text attachment, so I cleared the duplicate textbox content.');
           }
@@ -793,71 +795,21 @@
       return inputs[inputs.length - 1];
     }
 
-    async function tryPasteEvent(input, text) {
-      try {
-        const before = textFromComposerInput(input);
-        const data = new DataTransfer();
-        data.setData('text/plain', text);
-        const pasteEvent = new ClipboardEvent('paste', {
-          bubbles: true,
-          cancelable: true,
-          clipboardData: data
-        });
-
-        input.focus();
-        input.dispatchEvent(pasteEvent);
-        await sleep(120);
-        if (hasPastedTextAttachment(findComposerContainerNear(input) || findComposerContainer())) {
-          await clearComposerTextIfPastedAttachmentAppears(input, text);
-          return true;
+    function insertContinuation(input, text, checkEmpty) {
+      if (input.value === undefined) {
+        // Let rich editors consume a plain-text paste. Never retry over a handled paste.
+        if (typeof DataTransfer === 'function' && typeof ClipboardEvent === 'function') {
+          const data = new DataTransfer();
+          data.setData('text/plain', text);
+          const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data });
+          if (!input.dispatchEvent(event) || rawComposerText(input)) return;
+          checkEmpty();
         }
-        return textFromComposerInput(input) !== before;
-      } catch {
-        return false;
+        if (document.execCommand?.('insertText', false, text)) return;
+        checkEmpty();
       }
-    }
-
-    async function pasteTextIntoComposer(text) {
-      const input = await waitForComposerInput();
-      const value = String(text || '');
-      if (!input || !value) throw new Error('Could not find the message textbox.');
-
-      const tag = input.tagName?.toLowerCase();
-      input.focus();
-
-      if (tag === 'textarea' || tag === 'input') {
-        const current = input.value || '';
-        const start = typeof input.selectionStart === 'number' ? input.selectionStart : current.length;
-        const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : current.length;
-        const nextValue = current.slice(0, start) + value + current.slice(end);
-
-        setNativeValue(input, nextValue);
-        const cursor = start + value.length;
-        try {
-          input.setSelectionRange(cursor, cursor);
-        } catch {}
-        dispatchComposerInputEvents(input, value);
-        clearComposerTextIfPastedAttachmentAppears(input, value);
-        return true;
-      }
-
-      if (await tryPasteEvent(input, value)) return true;
-
-      const before = textFromComposerInput(input);
-      try {
-        document.execCommand('insertText', false, value);
-        await sleep(80);
-        if (textFromComposerInput(input) !== before) {
-          dispatchComposerInputEvents(input, value);
-          clearComposerTextIfPastedAttachmentAppears(input, value);
-          return true;
-        }
-      } catch {}
-
-      setNativeValue(input, value);
-      dispatchComposerInputEvents(input, value);
-      clearComposerTextIfPastedAttachmentAppears(input, value);
-      return true;
+      setNativeValue(input, text);
+      dispatchComposerInputEvents(input, text);
     }
 
     function renderLocalChatList(listEl, chats, query = '') {
@@ -1351,8 +1303,6 @@
       replaceComposerWithText,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,
-      tryPasteEvent,
-      pasteTextIntoComposer,
       renderLocalChatList,
       debounce,
       requestLocalChatSearch,

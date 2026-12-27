@@ -577,3 +577,71 @@ test('content composer load past preserves an older v1 export with no tail exact
   assert.equal(v1Text.split('Repeated line').length - 1, 2);
   assert.ok(v1Text.includes('<img src=x onerror=alert(1)>'));
 });
+
+for (const change of ['typing', 'replacement', 'readonly', 'upload']) {
+  test(`continuation aborts on ${change} while the composer settles`, async () => {
+    installComposerDom('<form><textarea id="prompt"></textarea></form>');
+    const input = document.querySelector('textarea');
+    let changed = false;
+    const { controller } = createController({
+      sleep: async () => {
+        if (changed) return;
+        changed = true;
+        if (change === 'typing') input.value = 'My new draft';
+        if (change === 'replacement') input.replaceWith(input.cloneNode());
+        if (change === 'readonly') input.readOnly = true;
+        if (change === 'upload') input.insertAdjacentHTML('afterend', '<progress></progress>');
+      }
+    });
+    await assert.rejects(controller.replaceComposerWithText('Continuation'), /draft|composer|upload/i);
+    assert.equal(document.querySelector('textarea').value, change === 'typing' ? 'My new draft' : '');
+  });
+}
+
+for (const attachment of [
+  '<div aria-label="Pasted text too long to show"><button type="button" aria-label="Remove pasted text attachment">×</button></div>',
+  '<input type="file" hidden>',
+  '<img alt="My image">',
+  '<div data-file-id="file"></div>',
+  '<div role="progressbar"></div>'
+]) {
+  test(`continuation leaves existing composer attachments untouched ${attachment}`, async () => {
+    installComposerDom(`<form>${attachment}<textarea id="prompt"></textarea></form>`);
+    const existing = document.querySelector('form').firstElementChild;
+    if (existing.matches('input'))
+      Object.defineProperty(existing, 'files', { value: [new window.File(['file'], 'file.txt')] });
+    existing.addEventListener('click', () => existing.remove());
+    const { controller } = createController();
+    await assert.rejects(controller.replaceComposerWithText('Continuation'), /attachment|upload/i);
+    assert.ok(existing.isConnected);
+    assert.equal(document.querySelector('textarea').value, '');
+  });
+}
+
+test('historical pasted text mentions and unrelated chips cannot clear a continuation', async () => {
+  installComposerDom(`
+    <article><div>Can you explain the pasted text?</div></article>
+    <form><textarea id="prompt"></textarea><button aria-label="Attach files">+</button></form>
+  `);
+  const { controller } = createController();
+  await controller.replaceComposerWithText('Continuation');
+  assert.equal(document.querySelector('textarea').value, 'Continuation');
+  document.querySelector('article').innerHTML = '<div data-attachment>Pasted text<button>Remove</button></div>';
+  assert.equal(controller.hasPastedTextAttachment(controller.findComposerContainer()), false);
+});
+
+test('a new pasted attachment aborts continuation without deleting text or clicking remove', async () => {
+  installComposerDom('<form><textarea id="prompt"></textarea></form>');
+  const input = document.querySelector('textarea');
+  input.addEventListener(
+    'input',
+    () => {
+      input.insertAdjacentHTML('afterend', '<div data-attachment>Pasted text<button>Remove</button></div>');
+    },
+    { once: true }
+  );
+  const { controller } = createController();
+  await assert.rejects(controller.replaceComposerWithText('Continuation'), /attachment/i);
+  assert.ok(document.querySelector('[data-attachment]'));
+  assert.equal(input.value, 'Continuation');
+});
