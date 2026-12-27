@@ -295,7 +295,7 @@ test('web UI smoke flow works against a live local server', { timeout: 60_000 },
   assert.equal(stderr.join('').trim(), '');
 });
 
-test('Claude and Gemini keep long folder lists and chats reachable in clipped sidebars', async (t) => {
+test('Claude, Gemini and DeepSeek keep long folder lists and chats reachable in clipped sidebars', async (t) => {
   const browser = await launchChromium({
     chromium,
     t,
@@ -304,19 +304,21 @@ test('Claude and Gemini keep long folder lists and chats reachable in clipped si
   });
   if (!browser) return;
   try {
-    for (const key of ['claude', 'gemini']) {
+    for (const key of ['claude', 'gemini', 'deepseek']) {
+      // Exercise DeepSeek's geometry-based sidebar discovery without navigation landmarks.
+      const tag = key === 'deepseek' ? 'div' : 'nav';
       const page = await browser.newPage({ viewport: { width: 1100, height: 640 } });
       await page.setContent(`
         <style>
           body { margin: 0; overflow: hidden }
-          nav { width: 290px; height: 90vh; overflow: hidden; ${key === 'claude' ? 'display: flex; flex-direction: column' : ''} }
+          #rail { width: 290px; height: 90vh; overflow: hidden; ${key === 'claude' ? 'display: flex; flex-direction: column' : ''} }
           header, footer { flex: none; height: 64px }
         </style>
-        <nav aria-label="Chat history">
+        <${tag} id="rail">
           <header>New chat</header>
           <section class="chat-list"><h2>Chats</h2><button>First</button><button>Second</button></section>
           <footer>Settings</footer>
-        </nav>
+        </${tag}>
       `);
       await page.addStyleTag({ path: 'browser-extension/content.css' });
       await page.addScriptTag({ path: 'browser-extension/content-sidebar.js' });
@@ -349,7 +351,7 @@ test('Claude and Gemini keep long folder lists and chats reachable in clipped si
       await page.locator('.local-chat-sidebar-chat').last().click({ trial: true, timeout: 3000 });
       assert.ok(
         await page
-          .locator('nav')
+          .locator('#rail')
           .evaluate(
             (nav) => nav.querySelector('footer').getBoundingClientRect().bottom <= nav.getBoundingClientRect().bottom
           ),

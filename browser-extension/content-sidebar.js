@@ -949,7 +949,7 @@
       if (!panel) {
         panel = document.createElement('div');
         panel.className = 'local-chat-sidebar-panel';
-        if (['claude', 'gemini'].includes(providerInfo().key)) {
+        if (['claude', 'gemini', 'deepseek'].includes(providerInfo().key)) {
           panel.classList.add('local-chat-sidebar-scrollable');
           panel.tabIndex = 0;
           panel.setAttribute('role', 'region');
@@ -998,7 +998,7 @@
     function fitScrollableSidebar(panel) {
       if (!panel.classList.contains('local-chat-sidebar-scrollable')) return;
 
-      // Claude and Gemini can clip the history area below their own navigation.
+      // Claude, Gemini and DeepSeek can clip the history area below their own navigation.
       // Fit the panel inside the viewport and any smaller clipping ancestors.
       const rect = panel.getBoundingClientRect();
       let bottom = window.innerHeight;
