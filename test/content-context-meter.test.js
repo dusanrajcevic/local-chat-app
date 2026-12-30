@@ -5,6 +5,7 @@ const { JSDOM } = require('jsdom');
 const meter = require('../browser-extension/content-context-meter');
 const sidebar = require('../browser-extension/content-sidebar');
 const contentDom = require('../browser-extension/content-dom');
+const autosave = require('../browser-extension/content-autosave');
 
 function installSidebarDom() {
   const dom = new JSDOM(
@@ -305,6 +306,84 @@ function panel() {
 async function renderWithEstimate(controller) {
   await controller.refreshLocalSidebarReplacement(true);
   await controller.refreshContextEstimate({ force: true });
+}
+
+function installWiredSubmission(controller, { text = 'Draft prompt', disabled = false } = {}) {
+  const composer = document.createElement('div');
+  composer.className = 'provider-composer';
+  const input = document.createElement('textarea');
+  input.value = text;
+  const send = document.createElement('button');
+  send.type = 'button';
+  send.setAttribute('aria-label', 'Send message');
+  send.textContent = 'Send';
+  send.disabled = disabled;
+  composer.append(input, send);
+  document.body.append(composer);
+
+  const composerFor = (node) => {
+    const element = node?.nodeType === 1 ? node : node?.parentElement;
+    return element?.closest?.('.provider-composer') || null;
+  };
+  const autosaveController = autosave.createAutosaveController(
+    {
+      normalizeText: contentDom.normalizeText,
+      hashText: contentDom.hashText,
+      providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+      isAutoSendEnabled: () => false,
+      currentLocalChatTarget: () => null,
+      removeEmptyChatOnlyButtons: () => {},
+      showToast: () => {},
+      noteProviderSubmission: () => controller.noteProviderSubmission(),
+      findComposerInputFromTarget: (target) => {
+        const element = target?.nodeType === 1 ? target : target?.parentElement;
+        if (element?.matches?.('textarea')) return element;
+        return element?.closest?.('.provider-composer')?.querySelector?.('textarea') || null;
+      },
+      findComposerContainerNear: (node) => composerFor(node),
+      findSendButtonNear: (node) => composerFor(node)?.querySelector?.('button') || null,
+      isSendButton: (button) =>
+        Boolean(
+          button &&
+          !button.disabled &&
+          button.getAttribute('aria-disabled') !== 'true' &&
+          /send/i.test(`${button.getAttribute('aria-label') || ''} ${button.textContent || ''}`)
+        ),
+      isDisabledControl: (element) => Boolean(element?.disabled || element?.getAttribute?.('aria-disabled') === 'true'),
+      textFromComposer: (container) => container?.querySelector?.('textarea')?.value || '',
+      freshComposerText: () => undefined
+    },
+    { outgoingAutoSaveDelayMs: 1_000, outgoingAutoSaveDedupMs: 1_000 }
+  );
+  autosaveController.installOutgoingPromptAutoSave();
+
+  return {
+    input,
+    send,
+    pointerDown(button = 0, cancelled = false) {
+      const event = new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button });
+      if (cancelled) event.preventDefault();
+      send.dispatchEvent(event);
+    },
+    pointerCancel() {
+      send.dispatchEvent(new window.MouseEvent('pointercancel', { bubbles: true, cancelable: true }));
+    },
+    click(cancelled = false) {
+      const event = new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+      if (cancelled) event.preventDefault();
+      send.dispatchEvent(event);
+    },
+    enter(init = {}) {
+      const event = new window.KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        cancelable: true,
+        ...init
+      });
+      if (init.cancelled) event.preventDefault();
+      input.dispatchEvent(event);
+    }
+  };
 }
 
 test.afterEach(() => {
@@ -1092,11 +1171,9 @@ test('first submission migrates an empty new-chat baseline to the permanent conv
   await renderWithEstimate(controller);
   assert.equal(controller.getContextEstimateState().observedTokens, 50);
 
-  assert.equal(
-    controller.noteProviderSubmission(),
-    true,
-    'send action on the new-chat page is first-submission evidence'
-  );
+  const submission = installWiredSubmission(controller, { text: 'First message' });
+  submission.pointerDown();
+  submission.click();
   window.history.pushState({}, '', '/c/new-permanent?temporary-chat=true');
   hasTurns = true;
   appended = 120;
@@ -1152,6 +1229,122 @@ test('opening an existing conversation from a new-chat page does not migrate the
   });
 });
 
+test('confirmed Enter submission migrates an empty new-chat baseline to the permanent URL', async () => {
+  installSidebarDom();
+  let appended = 0;
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 800,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: { anchorFound: true, appendedEstimatedTokens: appended }
+        })
+      })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await renderWithEstimate(controller);
+  assert.equal(controller.getContextEstimateState().observedTokens, 50);
+
+  const submission = installWiredSubmission(controller, { text: 'First message' });
+  submission.enter();
+  window.history.pushState({}, '', '/c/enter-permanent?temporary-chat=true');
+  appended = 120;
+  await controller.refreshContextEstimate({ force: true });
+  assert.equal(controller.getContextEstimateState().observedTokens, 170);
+  assert.equal(controller.getContextEstimateState().observedSource, 'observed');
+});
+
+test('cancelled pointer action on send cannot authorize new-chat baseline migration', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 800,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: { anchorFound: true, appendedEstimatedTokens: 120 }
+        })
+      })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await renderWithEstimate(controller);
+  assert.equal(controller.getContextEstimateState().observedTokens, 50);
+
+  const submission = installWiredSubmission(controller, { text: 'Draft prompt' });
+  submission.pointerDown();
+  submission.pointerCancel();
+
+  window.history.pushState({}, '', '/c/existing?temporary-chat=true');
+  await controller.refreshContextEstimate({ force: true });
+  const state = controller.getContextEstimateState();
+  assert.equal(state.observedSource, 'unobserved');
+  assert.equal(state.observedTokens, null);
+  assert.match(panel().textContent, /not observed/i);
+  const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
+  assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
+});
+
+test('unsuccessful send attempts cannot authorize new-chat baseline migration', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 800,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: { anchorFound: true, appendedEstimatedTokens: 120 }
+        })
+      })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await renderWithEstimate(controller);
+  assert.equal(controller.getContextEstimateState().observedTokens, 50);
+
+  const submission = installWiredSubmission(controller, { text: 'Draft prompt' });
+  submission.click(true);
+  submission.enter({ shiftKey: true });
+  submission.enter({ isComposing: true });
+  submission.enter({ cancelled: true });
+  submission.click(true);
+  submission.send.disabled = true;
+  submission.pointerDown();
+  submission.click();
+  submission.enter();
+  submission.send.disabled = false;
+  submission.input.value = '';
+  submission.click();
+  submission.input.value = 'Draft prompt';
+  submission.pointerDown(2);
+
+  window.history.pushState({}, '', '/c/existing?temporary-chat=true');
+  await controller.refreshContextEstimate({ force: true });
+  const state = controller.getContextEstimateState();
+  assert.equal(state.observedSource, 'unobserved');
+  assert.equal(state.observedTokens, null);
+  assert.match(panel().textContent, /not observed/i);
+  const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
+  assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
+});
+
 test('opening an existing conversation restores its existing destination record instead of migrating', async () => {
   installSidebarDom();
   const chromeApi = createChromeMock(
@@ -1184,7 +1377,9 @@ test('opening an existing conversation restores its existing destination record 
     awaitingAnchor: false
   });
 
-  assert.equal(controller.noteProviderSubmission(), true);
+  const submission = installWiredSubmission(controller, { text: 'First message' });
+  submission.pointerDown();
+  submission.click();
   window.history.pushState({}, '', '/c/existing?temporary-chat=true');
   await controller.refreshContextEstimate({ force: true });
   const state = controller.getContextEstimateState();
@@ -1393,7 +1588,9 @@ test('delayed new-chat transition migration cannot overwrite a newer completed e
   await renderWithEstimate(controller);
   assert.equal(controller.getContextEstimateState().observedTokens, 100);
 
-  assert.equal(controller.noteProviderSubmission(), true);
+  const submission = installWiredSubmission(controller, { text: 'First message' });
+  submission.pointerDown();
+  submission.click();
   window.history.pushState({}, '', '/c/one?temporary-chat=true');
   const staleRequest = controller.refreshContextEstimate({ force: true });
   for (let index = 0; index < 20 && !releaseMigration; index += 1) {

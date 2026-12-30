@@ -585,7 +585,7 @@
       );
     }
 
-    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null) {
+    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null, options = {}) {
       const restored = deps.captureFreshSubmission?.(rawText, event);
       if (restored?.skip) {
         resetComposerSnapshot();
@@ -593,8 +593,11 @@
       }
       const text = normalizeText(rawText) || recentComposerSnapshotText();
       const saveTarget = currentLocalChatTarget();
+      const confirmedSubmission = options.confirmSubmission !== false && !event?.defaultPrevented;
       if (restored) {
-        if (text && !isCompactionProtocolText(text)) deps.noteProviderSubmission?.({ trigger });
+        if (confirmedSubmission && text && !isCompactionProtocolText(text)) {
+          deps.noteProviderSubmission?.({ trigger });
+        }
         resetComposerSnapshot();
         outgoingDomSaveArmedAt = 0;
         if (isAutoSendEnabled()) armAssistantAutoSave('fresh-chat', restored.target);
@@ -606,7 +609,7 @@
         resetComposerSnapshot();
         return;
       }
-      if (text) deps.noteProviderSubmission?.({ trigger });
+      if (confirmedSubmission && text) deps.noteProviderSubmission?.({ trigger });
 
       if (!isAutoSendEnabled()) return;
 
@@ -682,13 +685,15 @@
 
       const target = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : event.target?.parentElement;
       const button = target?.closest?.('button, [role="button"]');
-      if (!isSendButton(button)) return;
+      if (!isSendButton(button) || isDisabledControl(button)) return;
 
       const composer = findComposerContainerNear(button);
       if (!composer) return;
 
       const text = deps.freshComposerText?.() ?? (textFromComposer(composer) || recentComposerSnapshotText());
-      queueOutgoingPromptSave(text, 'send-button', event);
+      // Pointer presses can be cancelled before the provider receives a click, so
+      // pointerdown only arms early prompt capture. A click confirms the send.
+      queueOutgoingPromptSave(text, 'send-button', event, { confirmSubmission: event.type === 'click' });
     }
 
     function handleOutgoingFormSubmit(event) {

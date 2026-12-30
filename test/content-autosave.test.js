@@ -132,6 +132,7 @@ test('content autosave reports provider send actions as first-submission evidenc
 
   controller.queueOutgoingPromptSave('  First message  ', 'enter');
   controller.queueOutgoingPromptSave('   ', 'send-button');
+  controller.queueOutgoingPromptSave('Early draft', 'send-button', null, { confirmSubmission: false });
   restored = { skip: true };
   controller.queueOutgoingPromptSave('Ignored fresh submission', 'form-submit');
   restored = { text: 'Kept fresh draft', target: { sessionId: 'chat_child' } };
