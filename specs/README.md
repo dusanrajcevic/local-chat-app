@@ -16,7 +16,7 @@ Give an agent this prompt to execute one step.
 - [x] [04 — Run incremental compaction through the extension](04-workflow.md)
 - [x] [05 — Assemble and display continuation context](05-continuation.md)
 - [x] [06 — Add Compact & Continue in a fresh chat](06-fresh-chat.md)
-- [ ] [07 — Show estimates and suggest compaction](07-meter.md)
+- [x] [07 — Show estimates and suggest compaction](07-meter.md)
 - [ ] [08 — Keep checkpoints and rebuild from the archive](08-checkpoints.md)
 - [ ] [09 — Add persistent pinned memory](09-pins.md)
 - [ ] [10 — Add compaction presets and custom guidance](10-preferences.md)

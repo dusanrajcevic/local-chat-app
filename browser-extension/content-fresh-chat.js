@@ -17,6 +17,7 @@
       extractUserText,
       normalizeText,
       updateSession,
+      onFreshChatReady = () => {},
       showToast
     } = deps;
     let restored = null;
@@ -158,6 +159,7 @@
         await request('READY');
         restored.ready = true;
         updateSession(result, result.session.id);
+        onFreshChatReady({ session: result.session, sessionId: result.session?.id, context: result.context });
         input.focus();
         showToast('Ready to review');
       } catch (error) {

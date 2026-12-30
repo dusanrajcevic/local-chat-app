@@ -535,6 +535,20 @@ async function upsertLocalChatCompaction(payload = {}) {
   };
 }
 
+async function getLocalChatContextEstimate(payload = {}) {
+  const sessionId = String(payload.sessionId || '').trim();
+  if (!sessionId) throw new Error('Session ID is required.');
+  const anchorMessageId = String(payload.anchorMessageId || '').trim();
+
+  const { localAppUrl } = await getSettings();
+  await fetchJson(`${localAppUrl}/api/health`);
+  const query = anchorMessageId ? `?anchorMessageId=${encodeURIComponent(anchorMessageId)}` : '';
+  const estimate = await fetchJson(
+    `${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/context-estimate${query}`
+  );
+  return { ok: true, estimate };
+}
+
 async function loadLocalChatExport(payload = {}) {
   const sessionId = String(payload.sessionId || '').trim();
   if (!sessionId) throw new Error('Session ID is required.');
@@ -716,6 +730,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE') {
+    getLocalChatContextEstimate(message.payload || {})
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message.type === 'LOAD_LOCAL_CHAT_EXPORT') {
     loadLocalChatExport(message.payload || {})
       .then((result) => sendResponse(result))
@@ -761,6 +782,7 @@ if (typeof module !== 'undefined' && module.exports) {
     listLocalSidebarData,
     setActiveLocalChatSession,
     upsertLocalChatCompaction,
+    getLocalChatContextEstimate,
     loadLocalChatExport,
     handleRuntimeMessage
   };

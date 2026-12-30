@@ -30,6 +30,7 @@
         "content-diagnostics.js",
         "content-message-save.js",
         "content-autosave.js",
+        "content-context-meter.js",
         "content-sidebar.js",
         "content-composer.js",
         "content-runtime.js",

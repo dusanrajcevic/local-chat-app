@@ -321,6 +321,7 @@ test('Claude, Gemini and DeepSeek keep long folder lists and chats reachable in 
         </${tag}>
       `);
       await page.addStyleTag({ path: 'browser-extension/content.css' });
+      await page.addScriptTag({ path: 'browser-extension/content-context-meter.js' });
       await page.addScriptTag({ path: 'browser-extension/content-sidebar.js' });
       await page.evaluate(async (key) => {
         const data = {

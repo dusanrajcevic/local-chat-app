@@ -152,7 +152,8 @@ Current extension boundaries:
 - `content-diagnostics.js` for privacy-preserving adapter health reporting
 - `content-message-save.js` for manual save and clipboard extraction
 - `content-autosave.js` for autosave state and scheduling
-- `content-sidebar.js` for local sidebar replacement
+- `content-sidebar.js` for local sidebar replacement, context meter UI, and compaction suggestions
+- `content-context-meter.js` for context settings validation, window resolution, thresholds, dismissal, and observed-usage metadata
 - `content-composer.js` for composer loading and the load-past modal
 - `content-runtime.js` for Save local injection, local-app availability, and auto-send toggle coordination
 

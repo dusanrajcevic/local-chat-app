@@ -1168,3 +1168,151 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   border: 1px solid currentColor;
   border-radius: 0.25rem;
 }
+
+.local-chat-context-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px;
+  border: 1px solid rgba(127, 127, 127, 0.18);
+  border-radius: 10px;
+  background: rgba(127, 127, 127, 0.07);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.local-chat-context-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-chat-context-heading {
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, currentColor 68%, transparent);
+}
+
+.local-chat-context-settings {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.local-chat-context-barlevel {
+  position: relative;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.2);
+}
+
+.local-chat-context-barlevel > span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #0f9d76;
+  transition: width 0.2s ease;
+}
+
+.local-chat-context-barlevel.suggest > span {
+  background: #d97706;
+}
+
+.local-chat-context-barlevel.warn > span {
+  background: #dc2626;
+}
+
+.local-chat-context-barlevel.unknown {
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(127, 127, 127, 0.18),
+    rgba(127, 127, 127, 0.18) 4px,
+    rgba(127, 127, 127, 0.08) 4px,
+    rgba(127, 127, 127, 0.08) 8px
+  );
+}
+
+.local-chat-context-usage {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.local-chat-context-note,
+.local-chat-context-breakdown {
+  color: color-mix(in srgb, currentColor 68%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.local-chat-context-suggestion {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 7px;
+  border: 1px solid rgba(217, 119, 6, 0.42);
+  border-radius: 8px;
+  background: rgba(217, 119, 6, 0.1);
+}
+
+.local-chat-context-suggestion.warn {
+  border-color: rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.1);
+}
+
+.local-chat-context-suggestion-heading {
+  font-weight: 700;
+}
+
+.local-chat-context-suggestion-badge {
+  display: inline-block;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.local-chat-context-suggestion-detail {
+  color: color-mix(in srgb, currentColor 72%, transparent);
+}
+
+.local-chat-context-suggestion-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.local-chat-context-suggestion-actions .local-chat-sidebar-new:focus-visible,
+.local-chat-context-settings:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.local-chat-context-settings-form label {
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.local-chat-context-settings-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.local-chat-context-settings-row label {
+  font-size: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .local-chat-context-barlevel > span {
+    transition: none;
+  }
+}

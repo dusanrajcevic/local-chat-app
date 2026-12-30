@@ -354,6 +354,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   getCompactionState: () =>
     compactionWorkflow?.getState?.() || { phase: 'idle', running: false, cancellable: false, error: '' },
   isCompactionRunning: () => compactionWorkflow?.isRunning?.() || false,
+  hasProviderTurns: () => LocalChatContentDom.providerTurns().length > 0,
   chromeApi: typeof chrome !== 'undefined' ? chrome : null
 });
 
@@ -562,6 +563,12 @@ if (typeof module !== 'undefined' && module.exports) {
     updateSession: (...args) => {
       sidebarController.setActiveSessionFromExport(...args);
       sidebarController.scheduleLocalSidebarRefresh(true);
+    },
+    onFreshChatReady: (result) => {
+      sidebarController.noteFreshProviderConversation({
+        sessionId: result.sessionId || result.session?.id,
+        baselineTokens: result.context?.estimatedTokens || 0
+      });
     },
     isGenerating: () => autosaveController.hasVisibleGenerationStopControl(),
     hasLoginForm: () =>

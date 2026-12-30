@@ -1,6 +1,7 @@
 const { requireJsonObjectBody } = require('../middleware/request-body');
 const { asyncRoute } = require('./helpers');
 const { searchResponse } = require('../services/search-service');
+const { estimateSessionContext } = require('../services/context-estimate-service');
 const { collectionRevision } = require('../storage/session-store');
 const {
   paginationFromQuery,
@@ -145,6 +146,17 @@ function registerSessionRoutes(app) {
     '/api/sessions/:sessionId/export',
     asyncRoute(async (req, res) => {
       res.json(await getSessionExport(req.params.sessionId, { scope: req.query.scope, handoff: req.query.handoff }));
+    })
+  );
+
+  app.get(
+    '/api/sessions/:sessionId/context-estimate',
+    asyncRoute(async (req, res) => {
+      res.json(
+        await estimateSessionContext(req.params.sessionId, {
+          anchorMessageId: req.query.anchorMessageId
+        })
+      );
     })
   );
 
