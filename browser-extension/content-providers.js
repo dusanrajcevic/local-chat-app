@@ -48,6 +48,7 @@
       actionBarCompletionSignal: false,
       actionBarCopySelectors: [],
       senderFromContainer: null,
+      conversationIdentity: null,
       roleContainerSelectors: ['[data-message-author-role]'],
       contentSelectors: DEFAULT_CONTENT_SELECTORS,
       containerPreference: DEFAULT_CONTAINER_PREFERENCE,
@@ -90,6 +91,27 @@
     return { name: adapter.name, key: adapter.key };
   }
 
+  function providerConversationIdentity(locationLike) {
+    const adapter = adapterForLocation(locationLike);
+    if (typeof adapter.conversationIdentity !== 'function') return null;
+    let identity;
+    try {
+      identity = adapter.conversationIdentity(locationLike);
+    } catch {
+      return null;
+    }
+    if (!identity || typeof identity !== 'object') return null;
+    const kind = String(identity.kind || '');
+    const id = String(identity.id || '');
+    if (!['new', 'temporary-new', 'conversation', 'temporary'].includes(kind) || !id) return null;
+    return Object.freeze({
+      providerKey: adapter.key,
+      kind,
+      id,
+      key: `${adapter.key}:${kind}:${id}`
+    });
+  }
+
   function freshChatDestination(locationLike) {
     let url;
     try {
@@ -104,6 +126,7 @@
   }
 
   return {
+    providerConversationIdentity,
     freshChatDestination,
     adapters,
     adapterForHostname,

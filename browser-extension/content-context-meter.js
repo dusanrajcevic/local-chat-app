@@ -254,6 +254,29 @@
     };
   }
 
+  function hashIdentity(value) {
+    const text = String(value || '');
+    let first = 0x811c9dc5;
+    let second = 0x9e3779b9;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      first = Math.imul(first ^ code, 0x01000193);
+      second = Math.imul(second ^ code, 0x85ebca6b);
+    }
+    return `${(first >>> 0).toString(16).padStart(8, '0')}${(second >>> 0).toString(16).padStart(8, '0')}`;
+  }
+
+  function conversationIdentityFacet(identity) {
+    if (!identity || typeof identity !== 'object' || typeof identity.key !== 'string' || !identity.key) {
+      return 'unknown';
+    }
+    return `c_${hashIdentity(identity.key)}`;
+  }
+
+  function normalizeObservedFacet(value) {
+    return typeof value === 'string' && value ? value : 'unknown';
+  }
+
   function normalizeObservedRecord(record) {
     if (!isPlainObject(record)) return null;
     if (
@@ -321,54 +344,74 @@
     load();
 
     return {
-      keyFor(providerKey, sessionId) {
-        return `${providerKey || 'unknown'}:${sessionId || ''}`;
+      keyFor(providerKey, conversationFacet, sessionId) {
+        return `${providerKey || 'unknown'}:${normalizeObservedFacet(conversationFacet)}:${sessionId || ''}`;
       },
-      get(providerKey, sessionId) {
-        return records.get(this.keyFor(providerKey, sessionId)) || null;
+      get(providerKey, conversationFacet, sessionId) {
+        return records.get(this.keyFor(providerKey, conversationFacet, sessionId)) || null;
       },
-      set(providerKey, sessionId, record) {
+      set(providerKey, conversationFacet, sessionId, record) {
         const normalized = normalizeObservedRecord(record);
         if (!normalized) throw new Error('Context observed record is invalid.');
-        const key = this.keyFor(providerKey, sessionId);
+        const key = this.keyFor(providerKey, conversationFacet, sessionId);
         records.delete(key);
         records.set(key, normalized);
         while (records.size > maxEntries) records.delete(records.keys().next().value);
         persist();
         return normalized;
       },
-      delete(providerKey, sessionId) {
-        const key = this.keyFor(providerKey, sessionId);
+      delete(providerKey, conversationFacet, sessionId) {
+        const key = this.keyFor(providerKey, conversationFacet, sessionId);
         const removed = records.delete(key);
         if (removed) persist();
         return removed;
       },
-      migrate(providerKey, fromSessionId, toSessionId) {
+      migrateSession(providerKey, conversationFacet, fromSessionId, toSessionId) {
         if (!providerKey || !fromSessionId || !toSessionId || fromSessionId === toSessionId) return false;
-        const sourceKey = this.keyFor(providerKey, fromSessionId);
+        const sourceKey = this.keyFor(providerKey, conversationFacet, fromSessionId);
         const record = records.get(sourceKey);
         if (!record) return false;
+        const targetKey = this.keyFor(providerKey, conversationFacet, toSessionId);
         records.delete(sourceKey);
-        records.set(this.keyFor(providerKey, toSessionId), record);
+        if (records.has(targetKey)) {
+          persist();
+          return false;
+        }
+        records.set(targetKey, record);
         persist();
         return true;
       },
-      resetForFreshChat({ providerKey, sessionId, baselineTokens }) {
-        return this.set(providerKey, sessionId, {
+      migrateConversation(providerKey, fromFacet, toFacet, sessionId) {
+        if (!providerKey || !sessionId || fromFacet === toFacet) return false;
+        const sourceKey = this.keyFor(providerKey, fromFacet, sessionId);
+        const record = records.get(sourceKey);
+        if (!record) return false;
+        const targetKey = this.keyFor(providerKey, toFacet, sessionId);
+        records.delete(sourceKey);
+        if (records.has(targetKey)) {
+          persist();
+          return false;
+        }
+        records.set(targetKey, record);
+        persist();
+        return true;
+      },
+      resetForFreshChat({ providerKey, conversationFacet, sessionId, baselineTokens }) {
+        return this.set(providerKey, conversationFacet, sessionId, {
           baselineTokens: Math.max(0, Math.round(Number(baselineTokens) || 0)),
           anchorMessageId: null,
           awaitingAnchor: true
         });
       },
-      resetForNewConversation({ providerKey, sessionId }) {
-        return this.set(providerKey, sessionId, {
+      resetForNewConversation({ providerKey, conversationFacet, sessionId }) {
+        return this.set(providerKey, conversationFacet, sessionId, {
           baselineTokens: 0,
           anchorMessageId: null,
           awaitingAnchor: true
         });
       },
-      resolveAnchor(providerKey, sessionId, contextBoundaryMessageId) {
-        const key = this.keyFor(providerKey, sessionId);
+      resolveAnchor(providerKey, conversationFacet, sessionId, contextBoundaryMessageId) {
+        const key = this.keyFor(providerKey, conversationFacet, sessionId);
         const record = records.get(key);
         if (!record || !record.awaitingAnchor) return record || null;
         const updated = {
@@ -397,11 +440,38 @@
     const archivedTokens = Number.isFinite(estimate?.archived?.estimatedTokens)
       ? estimate.archived.estimatedTokens
       : null;
-    if (!record) return { tokens: archivedTokens, source: 'archived' };
+    if (!record) {
+      return {
+        tokens: null,
+        knownTokens: null,
+        archivedTokens,
+        source: 'unobserved',
+        observed: false,
+        partial: false
+      };
+    }
     const tail = estimate?.observedTail;
-    if (tail?.anchorFound === false) return { tokens: archivedTokens, source: 'archived-anchor-missing' };
+    if (tail?.anchorFound === false) {
+      const baselineTokens = Math.max(0, Math.round(record.baselineTokens));
+      return {
+        tokens: baselineTokens,
+        knownTokens: baselineTokens,
+        archivedTokens,
+        source: 'partial',
+        observed: true,
+        partial: true
+      };
+    }
     const appended = Number.isFinite(tail?.appendedEstimatedTokens) ? tail.appendedEstimatedTokens : 0;
-    return { tokens: Math.max(0, Math.round(record.baselineTokens + appended)), source: 'observed' };
+    const tokens = Math.max(0, Math.round(record.baselineTokens + appended));
+    return {
+      tokens,
+      knownTokens: tokens,
+      archivedTokens,
+      source: 'observed',
+      observed: true,
+      partial: false
+    };
   }
 
   function formatEstimatedTokens(value) {
@@ -419,6 +489,7 @@
     OBSERVED_STATE_STORAGE_KEY,
     SETTINGS_STORAGE_KEY,
     SETTINGS_VERSION,
+    conversationIdentityFacet,
     createObservedUsageTracker,
     createSuggestionTracker,
     ensureProvider,

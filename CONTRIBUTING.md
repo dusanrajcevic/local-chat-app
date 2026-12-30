@@ -171,6 +171,7 @@ Use this checklist when adding support for another AI chat site.
 2. Define the adapter metadata and selectors:
    - provider ID/name
    - host matching
+   - provider conversation identity for permanent, temporary, and empty new-chat URLs
    - turn/message selectors
    - content-root selectors
    - sender inference hints

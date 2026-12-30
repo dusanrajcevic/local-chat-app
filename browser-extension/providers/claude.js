@@ -12,6 +12,20 @@
     key: 'claude',
     name: 'Claude',
     freshChatPaths: Object.freeze({ 'claude.ai': '/new' }),
+    conversationIdentity(locationLike) {
+      let url;
+      try {
+        url = new URL(locationLike?.href || '');
+      } catch {
+        return null;
+      }
+      const conversation = /^\/chat\/([^/]+)\/?$/.exec(url.pathname);
+      if (conversation) return { kind: 'conversation', id: conversation[1] };
+      if (url.pathname === '/new' || url.pathname === '/' || url.pathname === '/new/') {
+        return { kind: 'new', id: 'new' };
+      }
+      return null;
+    },
     hostIncludes: ['claude.ai'],
     turnContainerSelectors: ['[role="article"]', 'article'],
     actionBarSelectors: ['[data-cds="MessageActions"]', '[role="toolbar"][aria-label="Message actions" i]'],

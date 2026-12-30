@@ -355,6 +355,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
     compactionWorkflow?.getState?.() || { phase: 'idle', running: false, cancellable: false, error: '' },
   isCompactionRunning: () => compactionWorkflow?.isRunning?.() || false,
   hasProviderTurns: () => LocalChatContentDom.providerTurns().length > 0,
+  providerConversationIdentity: () => globalThis.LocalChatContentProviders?.providerConversationIdentity(location),
   chromeApi: typeof chrome !== 'undefined' ? chrome : null
 });
 

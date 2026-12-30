@@ -12,6 +12,18 @@
     key: 'gemini',
     name: 'Gemini',
     freshChatPaths: Object.freeze({ 'gemini.google.com': '/app' }),
+    conversationIdentity(locationLike) {
+      let url;
+      try {
+        url = new URL(locationLike?.href || '');
+      } catch {
+        return null;
+      }
+      if (url.pathname === '/app' || url.pathname === '/app/') return { kind: 'new', id: 'new' };
+      const conversation = /^\/app\/([^/]+)\/?$/.exec(url.pathname);
+      if (conversation) return { kind: 'conversation', id: conversation[1] };
+      return null;
+    },
     hostIncludes: ['gemini.google.com'],
     turnContainerSelectors: ['article'],
     roleContainerSelectors: [],
