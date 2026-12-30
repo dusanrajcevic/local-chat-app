@@ -117,6 +117,7 @@
     let lastContextActiveSessionId = '';
     let lastProviderIdentity = null;
     let pendingNewChatTransition = null;
+    let contextDetailsExpanded = false;
 
     function isChatGptProvider() {
       return providerInfo().key === 'chatgpt';
@@ -1153,19 +1154,17 @@
       const compactionRunning = isCompactionRunning() || Boolean(compactionPresentation().running);
       const busy = compactionRunning || isFreshChatRunning();
       const warning = level === 'warn';
-      const percentage = contextEstimateState.usage?.percentDisplay;
-      const title = warning ? 'Context window is nearly full' : 'Consider compacting older exchanges';
-      const detail = warning
-        ? `Provider chat usage is estimated at ${percentage}% of the configured window. Start a fresh provider chat to reclaim context, or compact local working context.`
-        : `Provider chat usage is estimated at ${percentage}% of the configured window. Older exchanges may be compacted before the next turn.`;
+      const detail = warning ? 'Context nearly full.' : 'Compact older turns.';
       return `
       <div class="local-chat-context-suggestion ${warning ? 'warn' : 'suggest'}" role="status" aria-live="polite" data-local-context-suggestion="${warning ? 'warn' : 'suggest'}">
-        <div class="local-chat-context-suggestion-heading"><span class="local-chat-context-suggestion-badge">${warning ? 'Warning' : 'Suggestion'}</span> ${escapeHtml(title)}</div>
-        <div class="local-chat-context-suggestion-detail">${escapeHtml(detail)}</div>
+        <div class="local-chat-context-suggestion-line">
+          <span class="local-chat-context-suggestion-badge">${warning ? 'Warning' : 'Suggestion'}</span>
+          <span class="local-chat-context-suggestion-detail">${escapeHtml(detail)}</span>
+          <button type="button" class="local-chat-context-details-toggle" data-local-sidebar-context-suggestion-dismiss aria-label="Dismiss compaction suggestion">Dismiss</button>
+        </div>
         <div class="local-chat-context-suggestion-actions">
           <button type="button" class="local-chat-sidebar-new" data-local-sidebar-context-suggestion-compact aria-label="Compact older exchanges into local working context"${busy || !activeContextSessionId() ? ' disabled' : ''}>Compact</button>
           ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-context-suggestion-fresh aria-label="Compact and continue in a fresh provider chat"${busy || !activeContextSessionId() ? ' disabled' : ''}>Compact &amp; Continue</button>` : ''}
-          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-context-suggestion-dismiss aria-label="Dismiss compaction suggestion">Dismiss</button>
         </div>
       </div>
     `;
@@ -1188,9 +1187,9 @@
       if (!sessionId) return '';
 
       const settingsButton = `<button type="button" class="local-chat-sidebar-icon local-chat-context-settings" data-local-sidebar-context-settings aria-label="Context window settings" title="Context window settings">⚙</button>`;
-      const header = `
+      const header = (statusText) => `
       <div class="local-chat-context-header">
-        <div class="local-chat-context-heading">Context estimate</div>
+        <div class="local-chat-context-heading"><span class="local-chat-context-label">Context</span><span class="local-chat-context-status">· ${escapeHtml(statusText)}</span></div>
         ${settingsButton}
       </div>
     `;
@@ -1198,8 +1197,8 @@
       if (!hasEstimate) {
         const message = state.status === 'error' ? 'Context estimate unavailable.' : 'Estimating context…';
         return `
-        <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="none" aria-label="Estimated context usage">
-          ${header}
+        <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="none" aria-label="Context estimate">
+          ${header(state.status === 'error' ? 'unavailable' : 'estimating')}
           <div class="local-chat-context-note"${state.status === 'error' ? ' role="status"' : ''}>${escapeHtml(message)}</div>
         </div>
       `;
@@ -1212,48 +1211,46 @@
       const observedTokens = state.observedTokens;
       const windowTokens = resolved.window;
       const level = state.level || 'none';
+      const compact = LocalChatContextMeter.formatCompactTokens;
       let progress;
       let usageLine;
-      let usageNote;
+      let statusText;
       const observedSource = state.observedSource;
       if (observedSource === 'observed' && usage.available && windowTokens) {
         const percent = usage.percentDisplay;
         const clampedPercent = Math.min(100, Math.max(0, percent));
         const levelText = level === 'none' ? '' : ` · ${contextLevelLabel(level)}`;
-        usageLine = `Provider chat ~${fmt(observedTokens)} estimated tokens of ${fmt(windowTokens)} configured (${percent}% estimated${levelText})`;
+        statusText = `${percent}% estimated${levelText}`;
+        usageLine = `~${compact(observedTokens)} / ${compact(windowTokens)} est. tokens`;
         progress = `
           <div class="local-chat-context-barlevel ${escapeHtml(level)}" role="progressbar" aria-label="Estimated provider conversation usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${clampedPercent}" aria-valuetext="Estimated ${percent}% of the configured context window, about ${fmt(observedTokens)} of ${fmt(windowTokens)} tokens">
             <span style="width:${clampedPercent}%"></span>
           </div>
         `;
-        if (level === 'warn')
-          usageNote = `Estimated above the ${escapeHtml(contextSettings.thresholds.warnPercent)}% warning threshold. ${escapeHtml(contextSettings.thresholds.reservePercent)}% is reserved for future replies.`;
-        else if (level === 'suggest')
-          usageNote = `Estimated above the ${escapeHtml(contextSettings.thresholds.suggestPercent)}% compaction suggestion threshold.`;
       } else if (observedSource === 'observed') {
-        usageLine = `Provider chat ~${fmt(observedTokens)} estimated tokens · Context window unknown`;
+        statusText = 'window unknown';
+        usageLine = `~${compact(observedTokens)} est. tokens`;
         progress = `
           <div class="local-chat-context-barlevel unknown" role="img" aria-label="Context window unknown. Estimated provider chat usage is about ${fmt(observedTokens)} tokens.">
             <span style="width:0%"></span>
           </div>
         `;
-        usageNote = 'Set a context window for a percentage. Estimates only; provider hidden context is unknown.';
       } else if (observedSource === 'partial') {
-        usageLine = `Provider activity partially observed ~${fmt(observedTokens)} estimated tokens (missing anchor)`;
+        statusText = 'partially observed';
+        usageLine = `~${compact(observedTokens)}+ est. tokens`;
         progress = `
           <div class="local-chat-context-barlevel unknown" role="img" aria-label="Provider activity is partially observed. At least about ${fmt(observedTokens)} estimated tokens are known.">
             <span style="width:0%"></span>
           </div>
         `;
-        usageNote = 'Observed activity is incomplete. Local estimates only; provider hidden context is unknown.';
       } else {
-        usageLine = 'Provider activity not observed';
+        statusText = 'not observed';
+        usageLine = 'Not observed';
         progress = `
           <div class="local-chat-context-barlevel unknown" role="img" aria-label="Provider activity is not observed.">
             <span style="width:0%"></span>
           </div>
         `;
-        usageNote = 'Provider usage is unknown until a fresh-chat baseline or new provider conversation is confirmed.';
       }
 
       const partialLine = estimate.partialHistory
@@ -1267,7 +1264,11 @@
       if (compactionInfo?.available) {
         const retained = Number(compactionInfo.retainedMessages || 0);
         if (compactionInfo.status === 'ready') {
-          compactionLine = `Compaction estimate: ~${fmt(compactionInfo.beforeTokens)} → ~${fmt(compactionInfo.afterTokens)} est. tokens (saves ~${fmt(compactionInfo.reductionTokens)} est.) · retains ${retained} messages.`;
+          const reductionPercent =
+            compactionInfo.beforeTokens > 0
+              ? Math.round((compactionInfo.reductionTokens / compactionInfo.beforeTokens) * 100)
+              : 0;
+          compactionLine = `Compaction estimate: ~${fmt(compactionInfo.beforeTokens)} → ~${fmt(compactionInfo.afterTokens)} est. tokens (saves ~${fmt(compactionInfo.reductionTokens)} est., ${reductionPercent}% reduction) · retains ${retained} messages.${compactionInfo.rebuildRequired ? ' Rebuild required.' : ''}`;
         } else if (compactionInfo.reason === 'no_eligible_messages') {
           compactionLine = `Compaction estimate: no older exchanges eligible · retains ${retained} messages.`;
         } else if (compactionInfo.warning) {
@@ -1279,17 +1280,36 @@
         compactionLine = `Compaction estimate unavailable (${escapeHtml(compactionInfo.reason || 'unavailable')}).`;
       }
 
+      const reservePercent = contextSettings.thresholds.reservePercent;
+      const reserveLine =
+        Number.isFinite(windowTokens) && windowTokens
+          ? `${reservePercent}% (~${fmt(Math.floor((windowTokens * reservePercent) / 100))} est. tokens)`
+          : `${reservePercent}% of configured window`;
+      const sourceLine =
+        observedSource === 'observed'
+          ? 'Observed from a verified provider baseline plus local archive appends.'
+          : observedSource === 'partial'
+            ? 'Partially observed: the local archive anchor is missing.'
+            : 'Provider activity is not observed. Archived history and working context are local estimates, not provider usage.';
+      const detailsId = 'local-chat-context-details';
+      const detailsHidden = contextDetailsExpanded ? '' : ' hidden';
+
       return `
-      <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="${escapeHtml(level)}" aria-label="Estimated context usage">
-        ${header}
+      <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="${escapeHtml(level)}" aria-label="Context estimate">
+        ${header(statusText)}
         ${progress}
-        <div class="local-chat-context-usage">${escapeHtml(usageLine)}</div>
-        ${usageNote ? `<div class="local-chat-context-note">${escapeHtml(usageNote)}</div>` : ''}
-        <div class="local-chat-context-breakdown">${escapeHtml(workingLine)}</div>
-        <div class="local-chat-context-breakdown">${escapeHtml(partialLine)}</div>
-        ${compactionLine ? `<div class="local-chat-context-breakdown">${compactionLine}</div>` : ''}
-        <div class="local-chat-context-note">Local estimates only; provider hidden context is unknown.</div>
-        ${renderContextSuggestion(state.suggestionLevel)}
+        <div class="local-chat-context-summary">
+          <div class="local-chat-context-usage">${escapeHtml(usageLine)}</div>
+          <button type="button" class="local-chat-context-details-toggle" data-local-sidebar-context-details aria-expanded="${contextDetailsExpanded ? 'true' : 'false'}" aria-controls="${detailsId}">${contextDetailsExpanded ? 'Hide details' : 'Details'}</button>
+        </div>
+        ${state.suggestionLevel ? renderContextSuggestion(state.suggestionLevel) : ''}
+        <div class="local-chat-context-details" id="${detailsId}"${detailsHidden}>
+          <div class="local-chat-context-breakdown">${escapeHtml(workingLine)}</div>
+          <div class="local-chat-context-breakdown">${escapeHtml(partialLine)}</div>
+          ${compactionLine ? `<div class="local-chat-context-breakdown">${compactionLine}</div>` : ''}
+          <div class="local-chat-context-breakdown">Reply reserve: ${escapeHtml(reserveLine)}</div>
+          <div class="local-chat-context-note">${escapeHtml(sourceLine)} Counts are UTF-8 byte-based estimates; local estimates only and hidden provider context is unknown.</div>
+        </div>
       </div>
     `;
     }
@@ -1692,6 +1712,7 @@
           '[data-local-sidebar-fresh-chat]:enabled',
           '[data-local-sidebar-context-settings]'
         ];
+      if (element.matches('[data-local-sidebar-context-details]')) return ['[data-local-sidebar-context-details]'];
       if (element.matches('[data-local-sidebar-context-settings]')) return ['[data-local-sidebar-context-settings]'];
       if (element.matches('[data-local-sidebar-refresh]')) return ['[data-local-sidebar-refresh]'];
       if (element.matches('[data-local-sidebar-pin-select]')) {
@@ -1786,6 +1807,9 @@
       const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
       const folderKey = localSidebarSelectedFolderId || '';
       const scrollTop = previousList?.dataset.folderKey === folderKey ? previousList.scrollTop : 0;
+      const hasActiveContextSuggestion =
+        Boolean(contextEstimateState.suggestionLevel) &&
+        contextEstimateState.sessionId === (localSidebarData.activeSessionId || localSidebarData.active?.id || '');
 
       panel.innerHTML = `
     <div class="local-chat-sidebar-header">
@@ -1808,8 +1832,12 @@
       <div class="local-chat-sidebar-section-row">
         <div class="local-chat-sidebar-section-title">Local chats</div>
         <div class="local-chat-sidebar-section-actions">
-          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
-          ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-fresh-chat${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Compact &amp; Continue</button>` : ''}
+          ${
+            hasActiveContextSuggestion
+              ? ''
+              : `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
+          ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-fresh-chat${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Compact &amp; Continue</button>` : ''}`
+          }
           <button type="button" class="local-chat-sidebar-new" data-local-sidebar-new title="Create a new local chat session">New chat</button>
         </div>
       </div>
@@ -2567,6 +2595,15 @@
         return;
       }
 
+      const contextDetailsToggle = event.target?.closest?.('[data-local-sidebar-context-details]');
+      if (contextDetailsToggle) {
+        event.preventDefault();
+        event.stopPropagation();
+        contextDetailsExpanded = !contextDetailsExpanded;
+        refreshContextUi();
+        return;
+      }
+
       const contextSettingsButton = event.target?.closest?.('[data-local-sidebar-context-settings]');
       if (contextSettingsButton) {
         event.preventDefault();
@@ -2740,6 +2777,7 @@
       lastContextActiveSessionId = '';
       lastProviderIdentity = null;
       pendingNewChatTransition = null;
+      contextDetailsExpanded = false;
     }
 
     const contextSettingsMessageListener = (message) => {

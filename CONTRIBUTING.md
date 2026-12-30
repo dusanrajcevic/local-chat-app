@@ -70,7 +70,7 @@ npm run test:compaction-e2e
 npm run test:electron-smoke
 ```
 
-The required web Playwright smoke test and browser-extension compaction E2E test fail when Chromium is unavailable. This keeps `npm run verify` and CI from succeeding without browser-level coverage. The compaction E2E test uses the real unpacked extension with an isolated Chromium profile, server data directory, and controlled ChatGPT fixture. The packaged-Electron smoke test is also part of `npm run verify`; it builds the current platform with `electron-builder --dir` and launches the packaged executable. Linux CI runs verification under `xvfb-run` so Electron has a display.
+The required web Playwright smoke test and browser-extension compaction E2E test fail when Chromium is unavailable. This keeps `npm run verify` and CI from succeeding without browser-level coverage. The compaction E2E test uses the real unpacked extension with an isolated Chromium profile, server data directory, and controlled ChatGPT fixture. `e2e/playwright-smoke.mjs` also measures the compact sidebar context meter layout at 240px and 270px widths for normal, unknown-window, suggestion, warning, and expanded-details states. The packaged-Electron smoke test is also part of `npm run verify`; it builds the current platform with `electron-builder --dir` and launches the packaged executable. Linux CI runs verification under `xvfb-run` so Electron has a display.
 
 In CI, Chromium is installed with:
 
@@ -152,7 +152,7 @@ Current extension boundaries:
 - `content-diagnostics.js` for privacy-preserving adapter health reporting
 - `content-message-save.js` for manual save and clipboard extraction
 - `content-autosave.js` for autosave state and scheduling
-- `content-sidebar.js` for local sidebar replacement, context meter UI, and compaction suggestions
+- `content-sidebar.js` for local sidebar replacement, compact context meter UI with expandable details, and compaction suggestions
 - `content-context-meter.js` for context settings validation, window resolution, thresholds, dismissal, and observed-usage metadata
 - `content-composer.js` for composer loading and the load-past modal
 - `content-runtime.js` for Save local injection, local-app availability, and auto-send toggle coordination

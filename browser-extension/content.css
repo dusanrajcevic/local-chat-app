@@ -1050,6 +1050,7 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
 
 .local-chat-sidebar-section-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -1173,33 +1174,51 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   display: flex;
   flex-direction: column;
   gap: 5px;
-  padding: 8px;
+  padding: 10px 9px;
   border: 1px solid rgba(127, 127, 127, 0.18);
-  border-radius: 10px;
+  border-radius: 9px;
   background: rgba(127, 127, 127, 0.07);
   font-size: 11px;
-  line-height: 1.35;
+  line-height: 1.3;
 }
 
 .local-chat-context-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-height: 28px;
 }
 
 .local-chat-context-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  min-width: 0;
   font-size: 11px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.local-chat-context-label {
+  flex: none;
+  font-size: 9px;
   font-weight: 750;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
-  color: color-mix(in srgb, currentColor 68%, transparent);
+  color: color-mix(in srgb, currentColor 65%, transparent);
+}
+
+.local-chat-context-status {
+  min-width: 0;
+  color: color-mix(in srgb, currentColor 88%, transparent);
 }
 
 .local-chat-context-settings {
-  width: 24px;
-  height: 24px;
-  font-size: 12px;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
 }
 
 .local-chat-context-barlevel {
@@ -1236,9 +1255,33 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   );
 }
 
+.local-chat-context-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 22px;
+}
+
 .local-chat-context-usage {
+  min-width: 0;
+  overflow: hidden;
   font-weight: 650;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-chat-context-details-toggle {
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: color-mix(in srgb, currentColor 72%, transparent);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .local-chat-context-note,
@@ -1247,14 +1290,28 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   overflow-wrap: anywhere;
 }
 
+.local-chat-context-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(127, 127, 127, 0.16);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.local-chat-context-details[hidden] {
+  display: none;
+}
+
 .local-chat-context-suggestion {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 3px;
-  padding: 7px;
+  gap: 3px;
+  margin-top: 1px;
+  padding: 7px 6px;
   border: 1px solid rgba(217, 119, 6, 0.42);
-  border-radius: 8px;
+  border-radius: 7px;
   background: rgba(217, 119, 6, 0.1);
 }
 
@@ -1263,23 +1320,31 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   background: rgba(220, 38, 38, 0.1);
 }
 
-.local-chat-context-suggestion-heading {
-  font-weight: 700;
+.local-chat-context-suggestion-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .local-chat-context-suggestion-badge {
+  flex: none;
   display: inline-block;
-  padding: 0 4px;
+  padding: 0 3px;
   border: 1px solid currentColor;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 8.5px;
   font-weight: 750;
   letter-spacing: 0.02em;
+  line-height: 1.4;
   text-transform: uppercase;
 }
 
 .local-chat-context-suggestion-detail {
-  color: color-mix(in srgb, currentColor 72%, transparent);
+  flex: 1;
+  min-width: 0;
+  font-size: 10px;
+  line-height: 1.25;
+  color: color-mix(in srgb, currentColor 78%, transparent);
 }
 
 .local-chat-context-suggestion-actions {
@@ -1288,6 +1353,12 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
   gap: 4px;
 }
 
+.local-chat-context-suggestion-actions .local-chat-sidebar-new {
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.local-chat-context-details-toggle:focus-visible,
 .local-chat-context-suggestion-actions .local-chat-sidebar-new:focus-visible,
 .local-chat-context-settings:focus-visible {
   outline: 2px solid currentColor;

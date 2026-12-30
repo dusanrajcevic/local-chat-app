@@ -364,3 +364,300 @@ test('Claude, Gemini and DeepSeek keep long folder lists and chats reachable in 
     await browser.close();
   }
 });
+
+test('context meter stays compact with expandable details at narrow sidebar widths', { timeout: 60_000 }, async (t) => {
+  const browser = await launchChromium({
+    chromium,
+    t,
+    optional: OPTIONAL_SMOKE_TEST,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  });
+  if (!browser) return;
+  const screenshotDir = process.env.METER_SCREENSHOT_DIR || '';
+
+  try {
+    const states = [
+      { name: 'normal', windowTokens: 100000, baselineTokens: 42000, range: [80, 110] },
+      { name: 'unknown-window', windowTokens: null, baselineTokens: 91000, range: [80, 110] },
+      { name: 'suggestion', windowTokens: 100000, baselineTokens: 75000, range: [130, 170] },
+      { name: 'warning', windowTokens: 100000, baselineTokens: 91000, range: [140, 170] }
+    ];
+    for (const width of [270, 240]) {
+      for (const state of states) {
+        const page = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+        await page.setContent(`
+          <nav id="provider-sidebar" aria-label="Chat history">
+            <button id="new-chat">New chat</button>
+            <section id="native-history" class="chat-list"><h2>Chats</h2><button>Native chat one</button></section>
+          </nav>
+          <main><textarea id="composer"></textarea></main>
+        `);
+        await page.addStyleTag({ path: 'browser-extension/content.css' });
+        await page.addStyleTag({
+          content: `html, body { margin: 0 } #provider-sidebar { width: ${width}px; height: 760px; margin: 20px; overflow: hidden; }`
+        });
+        await page.addScriptTag({ path: 'browser-extension/content-context-meter.js' });
+        await page.addScriptTag({ path: 'browser-extension/content-sidebar.js' });
+        await page.evaluate(
+          async ({ windowTokens, baselineTokens }) => {
+            const settings = windowTokens
+              ? {
+                  version: 1,
+                  thresholds: { suggestPercent: 70, warnPercent: 85, reservePercent: 15 },
+                  providers: { chatgpt: { window: windowTokens, models: {}, activeModel: '' } }
+                }
+              : null;
+            const sessions = [
+              {
+                id: 'chat_alpha',
+                title: 'Alpha',
+                dateFolder: '2026-08-16',
+                messageCount: 2,
+                updatedAt: '2026-08-16T19:00:00Z'
+              },
+              {
+                id: 'chat_beta',
+                title: 'Beta',
+                dateFolder: '2026-08-15',
+                messageCount: 4,
+                updatedAt: '2026-08-15T18:00:00Z'
+              }
+            ];
+            const sidebarData = {
+              ok: true,
+              folders: [],
+              sessions,
+              activeSessionId: 'chat_alpha',
+              active: { sessionId: 'chat_alpha', session: sessions[0] }
+            };
+            const observed = new Map();
+            const keyFor = (payload) =>
+              `${payload.providerKey || 'unknown'}:${payload.conversationFacet || 'unknown'}:${payload.sessionId || ''}`;
+            const estimate = {
+              ok: true,
+              estimate: {
+                sessionId: 'chat_alpha',
+                kind: 'normal',
+                compactionVersion: null,
+                updatedAt: '2026-08-16T19:00:00Z',
+                estimator: 'utf8-bytes-divided-by-4-v1',
+                messageCount: 2,
+                archiveMessageCount: 2,
+                partialHistory: false,
+                archived: { estimator: 'utf8-bytes-divided-by-4-v1', messageCount: 2, estimatedTokens: baselineTokens },
+                workingContext: {
+                  available: true,
+                  estimator: 'utf8-bytes-divided-by-4-v1',
+                  estimatedTokens: baselineTokens,
+                  characterCount: baselineTokens * 4,
+                  byteCount: baselineTokens * 4,
+                  kind: 'full-transcript',
+                  compactionVersion: null,
+                  coveredMessageCount: null,
+                  retainedMessageCount: 2,
+                  partialHistory: false
+                },
+                compaction: {
+                  available: true,
+                  status: 'ready',
+                  reason: null,
+                  warning: null,
+                  rebuildRequired: false,
+                  beforeTokens: baselineTokens,
+                  afterTokens: Math.round(baselineTokens * 0.4),
+                  reductionTokens: baselineTokens - Math.round(baselineTokens * 0.4),
+                  eligibleMessages: 1,
+                  retainedMessages: 1,
+                  batchMessages: 1,
+                  previousSummaryTokens: 0,
+                  retainedTokens: baselineTokens,
+                  estimatedContinuationTokens: Math.round(baselineTokens * 0.4),
+                  estimator: 'utf8-bytes-divided-by-4-v1'
+                },
+                contextBoundaryMessageId: 'msg_1700000000000_last0000',
+                observedTail: {
+                  estimator: 'utf8-bytes-divided-by-4-v1',
+                  anchorMessageId: 'msg_1700000000000_last0000',
+                  anchorFound: true,
+                  appendedMessageCount: 0,
+                  appendedEstimatedTokens: 0
+                }
+              }
+            };
+            const chromeApi = {
+              runtime: {
+                onMessage: { addListener() {} },
+                async sendMessage(message) {
+                  const payload = message.payload || {};
+                  if (message.type === 'LIST_LOCAL_SIDEBAR') return sidebarData;
+                  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_SETTINGS') return { ok: true, settings };
+                  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+                    return { ok: true, record: observed.get(keyFor(payload)) || null };
+                  }
+                  if (message.type === 'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+                    const record = payload.record
+                      ? {
+                          baselineTokens: Math.max(0, Math.round(Number(payload.record.baselineTokens) || 0)),
+                          anchorMessageId: payload.record.anchorMessageId || null,
+                          awaitingAnchor: Boolean(payload.record.awaitingAnchor)
+                        }
+                      : null;
+                    if (record) observed.set(keyFor(payload), record);
+                    return { ok: true, record };
+                  }
+                  if (message.type === 'MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE')
+                    return { ok: true, migrated: false };
+                  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE') return estimate;
+                  return { ok: true };
+                }
+              },
+              storage: {
+                local: {
+                  async get(defaults) {
+                    return { ...defaults };
+                  },
+                  async set() {}
+                },
+                sync: {
+                  async get(defaults) {
+                    return { ...defaults };
+                  },
+                  async set() {}
+                }
+              }
+            };
+            window.meterController = window.LocalChatContentSidebar.createSidebarController({
+              providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+              providerConversationIdentity: () => ({
+                providerKey: 'chatgpt',
+                kind: 'conversation',
+                id: 'layout',
+                key: 'chatgpt:conversation:layout'
+              }),
+              isVisibleElement: (element) => (element?.offsetHeight || 0) > 0,
+              formatLocalDate: () => 'Aug 16',
+              supportsFreshChat: () => true,
+              chromeApi
+            });
+            await window.meterController.refreshLocalSidebarReplacement(true);
+            await window.meterController.noteFreshProviderConversation({
+              sessionId: 'chat_alpha',
+              baselineTokens
+            });
+            await window.meterController.refreshContextEstimate({ force: true });
+          },
+          { windowTokens: state.windowTokens, baselineTokens: state.baselineTokens }
+        );
+        await page.locator('[data-local-context-meter]').waitFor();
+        const metrics = await page.evaluate(() => {
+          const panel = document.querySelector('.local-chat-sidebar-panel');
+          const meter = document.querySelector('[data-local-context-meter]');
+          const details = document.querySelector('#local-chat-context-details');
+          const firstChat = document.querySelector('.local-chat-sidebar-chat');
+          const panelRight = panel.getBoundingClientRect().right;
+          const overflowers = [...panel.querySelectorAll('*')]
+            .filter((element) => element.getBoundingClientRect().right > panelRight + 1)
+            .slice(0, 3)
+            .map(
+              (element) =>
+                `${element.tagName}.${element.className}:${element.getBoundingClientRect().right - panelRight}`
+            );
+          return {
+            meterHeight: meter.getBoundingClientRect().height,
+            meterWidth: meter.getBoundingClientRect().width,
+            panelWidth: panel.clientWidth,
+            panelScrollWidth: panel.scrollWidth,
+            overflowers,
+            detailsHidden: details.hidden,
+            firstChatBottom: firstChat ? firstChat.getBoundingClientRect().bottom : null,
+            headerText: meter.querySelector('.local-chat-context-heading')?.textContent || '',
+            usageText: meter.querySelector('.local-chat-context-usage')?.textContent || ''
+          };
+        });
+        t.diagnostic(
+          `${width}px ${state.name}: meter ${metrics.meterHeight.toFixed(1)}px high, ${metrics.meterWidth.toFixed(1)}px wide; first chat bottom ${metrics.firstChatBottom?.toFixed(1)}px`
+        );
+        assert.ok(
+          metrics.meterHeight >= state.range[0] && metrics.meterHeight <= state.range[1],
+          `${width}px ${state.name} meter height ${metrics.meterHeight.toFixed(1)}px outside ${state.range[0]}-${state.range[1]}px`
+        );
+        assert.ok(
+          metrics.panelScrollWidth <= metrics.panelWidth + 1,
+          `${width}px ${state.name} overflows horizontally: ${metrics.panelScrollWidth}/${metrics.panelWidth} ${JSON.stringify(metrics.overflowers)}`
+        );
+        assert.equal(metrics.detailsHidden, true, 'secondary details start collapsed');
+        assert.ok(metrics.firstChatBottom !== null && metrics.firstChatBottom <= 800, 'chat list stays in viewport');
+        if (state.name === 'unknown-window') {
+          assert.doesNotMatch(metrics.headerText, /% estimated/);
+          assert.match(metrics.usageText, /~91k est\. tokens/);
+          assert.equal(await page.locator('[data-local-context-meter] [role="progressbar"]').count(), 0);
+          assert.equal(await page.locator('[data-local-context-meter] [role="img"]').count(), 1);
+        } else {
+          assert.match(
+            metrics.headerText,
+            new RegExp(`${state.name === 'normal' ? '42' : state.name === 'suggestion' ? '75' : '91'}% estimated`)
+          );
+          assert.equal(await page.locator('[data-local-context-meter] [role="progressbar"]').count(), 1);
+        }
+        if (state.name === 'warning') {
+          assert.match(metrics.headerText, /Warning/);
+          assert.equal(await page.locator('[data-local-context-suggestion]').count(), 1);
+          assert.equal(await page.locator('[data-local-sidebar-context-suggestion-dismiss]').count(), 1);
+          assert.equal(await page.locator('[data-local-sidebar-context-suggestion-compact]').count(), 1);
+          assert.equal(await page.locator('[data-local-sidebar-context-suggestion-fresh]').count(), 1);
+          assert.equal(
+            await page.locator('[data-local-sidebar-compact]').count(),
+            0,
+            'primary compact action is not duplicated'
+          );
+          assert.equal(
+            await page.locator('[data-local-sidebar-fresh-chat]').count(),
+            0,
+            'fresh-chat action is not duplicated'
+          );
+        }
+        if (state.name === 'normal') {
+          const toggle = page.locator('[data-local-sidebar-context-details]');
+          await toggle.focus();
+          await toggle.click();
+          assert.equal(await page.locator('#local-chat-context-details').isVisible(), true);
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+          assert.equal(
+            await page.evaluate(() => document.activeElement?.matches('[data-local-sidebar-context-details]')),
+            true,
+            'details toggle keeps keyboard focus after expansion'
+          );
+          const expandedHeight = await page
+            .locator('[data-local-context-meter]')
+            .evaluate((element) => element.getBoundingClientRect().height);
+          t.diagnostic(`${width}px normal expanded: meter ${expandedHeight.toFixed(1)}px high`);
+          assert.ok(expandedHeight > metrics.meterHeight + 30, 'expanded details add useful content');
+          if (screenshotDir) {
+            fs.mkdirSync(screenshotDir, { recursive: true });
+            await page.screenshot({
+              path: path.join(screenshotDir, `context-meter-${width}-${state.name}-expanded.png`),
+              clip: { x: 0, y: 0, width: width + 40, height: 800 }
+            });
+          }
+          await toggle.click();
+          assert.equal(await page.locator('#local-chat-context-details').isHidden(), true);
+          assert.equal(
+            await page.evaluate(() => document.activeElement?.matches('[data-local-sidebar-context-details]')),
+            true,
+            'details toggle keeps keyboard focus after collapse'
+          );
+        }
+        if (screenshotDir) {
+          fs.mkdirSync(screenshotDir, { recursive: true });
+          await page.screenshot({
+            path: path.join(screenshotDir, `context-meter-${width}-${state.name}.png`),
+            clip: { x: 0, y: 0, width: width + 40, height: 800 }
+          });
+        }
+        await page.close();
+      }
+    }
+  } finally {
+    await browser.close();
+  }
+});

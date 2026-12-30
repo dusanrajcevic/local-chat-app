@@ -506,8 +506,10 @@ test('sidebar meter labels estimates and shows unknown windows without a mislead
   const html = panel().innerHTML;
 
   assert.match(html, /Context estimate/);
-  assert.match(html, /Provider chat ~500 estimated tokens/);
-  assert.match(html, /Context window unknown/);
+  assert.match(html, /~500 est\. tokens/);
+  assert.match(html, /window unknown/);
+  assert.match(html, /data-local-sidebar-context-details="" aria-expanded="false"/);
+  assert.match(html, /local-chat-context-details" id="local-chat-context-details" hidden/);
   assert.match(html, /Working context ~550 est\. · Archived chat ~500 est\./);
   assert.match(html, /partial history: 4 covered, 2 retained/);
   assert.match(html, /Compaction estimate: ~550 → ~250 est\. tokens/);
@@ -565,10 +567,14 @@ test('sidebar meter shows progress, thresholds, suggestions and dismissible re-e
   assert.equal(suggestion.getAttribute('data-local-context-suggestion'), 'suggest');
   assert.match(suggestion.textContent, /Suggestion/);
   assert.match(suggestion.textContent, /Compact & Continue/);
+  assert.equal(panel().querySelector('[data-local-sidebar-compact]'), null, 'primary compact action is not duplicated');
+  assert.equal(panel().querySelector('[data-local-sidebar-fresh-chat]'), null, 'fresh-chat action is not duplicated');
   assert.equal(compactionStarts.length, 0);
 
   panel().querySelector('[data-local-sidebar-context-suggestion-dismiss]').click();
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
+  assert.ok(panel().querySelector('[data-local-sidebar-compact]'), 'primary compact action returns after dismissal');
+  assert.ok(panel().querySelector('[data-local-sidebar-fresh-chat]'), 'fresh-chat action returns after dismissal');
   appendedTokens = 700;
   await controller.refreshContextEstimate({ force: true });
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
@@ -713,8 +719,9 @@ test('context settings dialog validates input, persists locally and updates the 
   assert.deepEqual(chromeApi.syncStored, {}, 'context settings must not be written to synced storage');
 
   await controller.refreshContextEstimate({ force: true });
-  assert.match(panel().textContent, /of 2,000 configured \(35% estimated\)/);
-  assert.doesNotMatch(panel().textContent, /Context window unknown/);
+  assert.match(panel().textContent, /35% estimated/);
+  assert.match(panel().textContent, /~700 \/ 2k est\. tokens/);
+  assert.doesNotMatch(panel().textContent, /window unknown/);
 
   const secondChrome = createChromeMock(
     { LIST_LOCAL_SIDEBAR: sidebarPayload },
@@ -761,8 +768,8 @@ test('stale concurrent context responses cannot overwrite a different active ses
   const state = controller.getContextEstimateState();
   assert.equal(state.sessionId, 'chat_beta');
   assert.equal(state.observedTokens, 900);
-  assert.match(panel().textContent, /Provider chat ~900 estimated tokens/);
-  assert.doesNotMatch(panel().textContent, /Provider chat ~100 estimated tokens/);
+  assert.match(panel().textContent, /~900 est\. tokens/);
+  assert.doesNotMatch(panel().textContent, /~100 est\. tokens/);
 });
 
 test('compact only keeps observed provider usage while verified fresh chat and new conversations reset it', async () => {
@@ -1226,6 +1233,59 @@ test('observed usage metadata never uses provider-origin sessionStorage', async 
   assert.equal(stored.includes('test'), false);
   assert.equal(stored.includes('chatgpt.com'), false);
   assert.equal(stored.includes('/c/'), false);
+});
+
+test('compact meter formatter shortens token counts for the summary line', () => {
+  assert.equal(meter.formatCompactTokens(91000), '91k');
+  assert.equal(meter.formatCompactTokens(100000), '100k');
+  assert.equal(meter.formatCompactTokens(750), '750');
+  assert.equal(meter.formatCompactTokens(1200), '1.2k');
+  assert.equal(meter.formatCompactTokens(1000000), '1M');
+  assert.equal(meter.formatCompactTokens(null), '—');
+});
+
+test('sidebar meter collapses secondary estimates into keyboard-accessible details', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: {
+        ok: true,
+        estimate: estimateFixture({ archivedTokens: 91000, workingTokens: 91000, afterTokens: 25000 })
+      }
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(100000) }
+  );
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 91000 });
+  await controller.refreshContextEstimate({ force: true });
+
+  const details = () => panel().querySelector('#local-chat-context-details');
+  const toggle = () => panel().querySelector('[data-local-sidebar-context-details]');
+  assert.equal(details().hidden, true, 'secondary estimates start collapsed');
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle().getAttribute('aria-controls'), 'local-chat-context-details');
+  assert.equal(toggle().textContent, 'Details');
+  assert.match(panel().querySelector('.local-chat-context-usage').textContent, /91k \/ 100k/);
+
+  toggle().focus();
+  toggle().click();
+  assert.equal(details().hidden, false);
+  assert.equal(toggle().getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle().textContent, 'Hide details');
+  assert.equal(document.activeElement, toggle(), 'details toggle keeps focus after rerender');
+  assert.match(details().textContent, /Archived chat ~91,000 est\./);
+  assert.match(details().textContent, /Compaction estimate: ~91,000 → ~25,000 est\. tokens/);
+  assert.match(details().textContent, /saves ~66,000 est\., 73% reduction/);
+  assert.match(details().textContent, /retains 2 messages/);
+  assert.match(details().textContent, /Reply reserve: 15% \(~15,000 est\. tokens\)/);
+  assert.match(details().textContent, /Observed from a verified provider baseline/);
+
+  toggle().click();
+  assert.equal(details().hidden, true);
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
+  assert.equal(document.activeElement, toggle());
 });
 
 test('extension bootstrap wires the meter module, fresh-chat reset and settings exclusion safely', () => {

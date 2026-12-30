@@ -475,6 +475,23 @@
     return String(tokens).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
 
+  function formatCompactTokens(value) {
+    const tokens = Number.isFinite(value) ? Math.max(0, Math.round(value)) : null;
+    if (tokens === null) return '—';
+    if (tokens < 1000) return String(tokens);
+    const units = [
+      { suffix: 'M', size: 1_000_000 },
+      { suffix: 'k', size: 1_000 }
+    ];
+    for (const unit of units) {
+      if (tokens < unit.size) continue;
+      const scaled = tokens / unit.size;
+      const rounded = scaled >= 10 ? Math.round(scaled) : Math.round(scaled * 10) / 10;
+      return `${String(rounded).replace(/\.0$/, '')}${unit.suffix}`;
+    }
+    return String(tokens);
+  }
+
   return {
     DEFAULT_CONTEXT_SETTINGS,
     DEFAULT_THRESHOLDS,
@@ -490,6 +507,7 @@
     ensureProvider,
     estimateObservedUsage,
     evaluateContextUsage,
+    formatCompactTokens,
     formatEstimatedTokens,
     normalizeContextSettings,
     normalizeObservedRecord,
