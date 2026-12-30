@@ -113,6 +113,33 @@ test('content autosave queues outgoing prompts once within the dedupe window', a
   assert.match(payloads[0].idempotencyKey, /^lc-auto-submit-claude-me-chat_target-/);
 });
 
+test('content autosave reports provider send actions as first-submission evidence', () => {
+  const notes = [];
+  let restored = null;
+  const controller = autosave.createAutosaveController(
+    {
+      normalizeText: contentDom.normalizeText,
+      hashText: contentDom.hashText,
+      providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+      isAutoSendEnabled: () => false,
+      captureFreshSubmission: () => restored,
+      noteProviderSubmission: (details) => notes.push(details?.trigger || ''),
+      currentLocalChatTarget: () => null,
+      removeEmptyChatOnlyButtons: () => {}
+    },
+    { outgoingAutoSaveDelayMs: 1, outgoingAutoSaveDedupMs: 1 }
+  );
+
+  controller.queueOutgoingPromptSave('  First message  ', 'enter');
+  controller.queueOutgoingPromptSave('   ', 'send-button');
+  restored = { skip: true };
+  controller.queueOutgoingPromptSave('Ignored fresh submission', 'form-submit');
+  restored = { text: 'Kept fresh draft', target: { sessionId: 'chat_child' } };
+  controller.queueOutgoingPromptSave('Kept fresh draft', 'send-button');
+
+  assert.deepEqual(notes, ['enter', 'send-button']);
+});
+
 test('content autosave trusts provider completion signals once streaming has ended', () => {
   installDom();
   const container = document.querySelector('#msg');

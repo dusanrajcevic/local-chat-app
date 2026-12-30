@@ -1092,6 +1092,11 @@ test('first submission migrates an empty new-chat baseline to the permanent conv
   await renderWithEstimate(controller);
   assert.equal(controller.getContextEstimateState().observedTokens, 50);
 
+  assert.equal(
+    controller.noteProviderSubmission(),
+    true,
+    'send action on the new-chat page is first-submission evidence'
+  );
   window.history.pushState({}, '', '/c/new-permanent?temporary-chat=true');
   hasTurns = true;
   appended = 120;
@@ -1102,6 +1107,321 @@ test('first submission migrates an empty new-chat baseline to the permanent conv
   window.history.pushState({}, '', '/c/new-permanent?temporary-chat=true');
   await controller.refreshContextEstimate({ force: true });
   assert.equal(controller.getContextEstimateState().observedTokens, 170, 'permanent conversation keeps its record');
+});
+
+test('opening an existing conversation from a new-chat page does not migrate the new-chat baseline', async () => {
+  installSidebarDom();
+  let hasTurns = false;
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 800,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: { anchorFound: true, appendedEstimatedTokens: 120 }
+        })
+      })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi, { hasProviderTurns: () => hasTurns });
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await renderWithEstimate(controller);
+  assert.equal(controller.getContextEstimateState().observedTokens, 50);
+
+  // URL change plus visible turns is not a first submission: this opens an existing chat.
+  hasTurns = true;
+  window.history.pushState({}, '', '/c/existing?temporary-chat=true');
+  await controller.refreshContextEstimate({ force: true });
+  const state = controller.getContextEstimateState();
+  assert.equal(state.observedSource, 'unobserved');
+  assert.equal(state.observedTokens, null);
+  assert.equal(state.anchorMessageId, '');
+  assert.match(panel().textContent, /not observed/i);
+  assert.doesNotMatch(panel().textContent, /~170 est\. tokens/);
+  const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
+  assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
+  const newFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary-new:new' });
+  assert.deepEqual(chromeApi.observedStored.get(`chatgpt:${newFacet}:chat_alpha`), {
+    baselineTokens: 0,
+    anchorMessageId: null,
+    awaitingAnchor: true
+  });
+});
+
+test('opening an existing conversation restores its existing destination record instead of migrating', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 800,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: {
+            anchorFound: true,
+            anchorMessageId: 'msg_existing_anchor',
+            appendedEstimatedTokens: 0
+          }
+        })
+      })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await renderWithEstimate(controller);
+  const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
+  const destinationKey = `chatgpt:${destinationFacet}:chat_alpha`;
+  chromeApi.observedStored.set(destinationKey, {
+    baselineTokens: 700,
+    anchorMessageId: 'msg_existing_anchor',
+    awaitingAnchor: false
+  });
+
+  assert.equal(controller.noteProviderSubmission(), true);
+  window.history.pushState({}, '', '/c/existing?temporary-chat=true');
+  await controller.refreshContextEstimate({ force: true });
+  const state = controller.getContextEstimateState();
+  assert.equal(state.observedSource, 'observed');
+  assert.equal(state.observedTokens, 700, 'existing destination baseline wins over the new-chat baseline');
+  assert.deepEqual(chromeApi.observedStored.get(destinationKey), {
+    baselineTokens: 700,
+    anchorMessageId: 'msg_existing_anchor',
+    awaitingAnchor: false
+  });
+  assert.match(panel().textContent, /~700 \/ 1k est\. tokens/);
+  const newFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary-new:new' });
+  assert.deepEqual(chromeApi.observedStored.get(`chatgpt:${newFacet}:chat_alpha`), {
+    baselineTokens: 0,
+    anchorMessageId: null,
+    awaitingAnchor: true
+  });
+});
+
+test('delayed observed-state write from one conversation cannot overwrite another completed estimate', async () => {
+  installSidebarDom();
+  window.history.pushState({}, '', '/c/one?temporary-chat=true');
+  let nextEstimate = null;
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({ ok: true, estimate: nextEstimate })
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const originalSend = chromeApi.runtime.sendMessage;
+  let releaseDelayedSave = null;
+  chromeApi.runtime.sendMessage = async (message) => {
+    if (
+      message.type === 'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE' &&
+      message.payload?.record?.anchorMessageId === 'msg_a'
+    ) {
+      await new Promise((resolve) => {
+        releaseDelayedSave = resolve;
+      });
+    }
+    return originalSend(message);
+  };
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
+  nextEstimate = estimateFixture({
+    archivedTokens: 500,
+    contextBoundaryMessageId: 'msg_a',
+    updatedAt: 'conversation-a',
+    observedTail: { anchorFound: true, anchorMessageId: 'msg_a', appendedEstimatedTokens: 0 }
+  });
+
+  const requestA = controller.refreshContextEstimate({ force: true });
+  for (let index = 0; index < 20 && !releaseDelayedSave; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(releaseDelayedSave, 'conversation A observed-state write should be delayed');
+  assert.equal(controller.getContextEstimateState().status, 'loading');
+
+  window.history.pushState({}, '', '/c/two?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 900 });
+  nextEstimate = estimateFixture({
+    archivedTokens: 900,
+    contextBoundaryMessageId: 'msg_b',
+    updatedAt: 'conversation-b',
+    observedTail: { anchorFound: true, anchorMessageId: 'msg_b', appendedEstimatedTokens: 0 }
+  });
+  await controller.refreshContextEstimate({ force: true });
+  const facetTwo = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:two' });
+  assert.equal(controller.getContextEstimateState().conversationFacet, facetTwo);
+  assert.equal(controller.getContextEstimateState().observedTokens, 900);
+  assert.match(panel().textContent, /~900 \/ 1k est\. tokens/);
+
+  releaseDelayedSave();
+  await requestA;
+  const state = controller.getContextEstimateState();
+  assert.equal(state.conversationFacet, facetTwo, 'stale save must not change the published conversation');
+  assert.equal(state.observedTokens, 900, 'stale save must not overwrite conversation B usage');
+  assert.equal(state.estimate?.updatedAt, 'conversation-b');
+  assert.match(panel().textContent, /~900 \/ 1k est\. tokens/);
+  assert.doesNotMatch(panel().textContent, /~100 \/ 1k est\. tokens/);
+});
+
+test('delayed observed-state write cannot publish or cache an estimate after session metadata changes', async () => {
+  installSidebarDom();
+  window.history.pushState({}, '', '/c/one?temporary-chat=true');
+  let nextEstimate = null;
+  let estimateCalls = 0;
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => {
+        estimateCalls += 1;
+        return { ok: true, estimate: nextEstimate };
+      }
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const originalSend = chromeApi.runtime.sendMessage;
+  let releaseDelayedSave = null;
+  chromeApi.runtime.sendMessage = async (message) => {
+    if (
+      message.type === 'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE' &&
+      message.payload?.record?.anchorMessageId === 'msg_old'
+    ) {
+      await new Promise((resolve) => {
+        releaseDelayedSave = resolve;
+      });
+    }
+    return originalSend(message);
+  };
+  const { controller } = createController(chromeApi, {}, { contextMeterDebounceMs: 20 });
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 500 });
+  nextEstimate = estimateFixture({
+    archivedTokens: 500,
+    contextBoundaryMessageId: 'msg_old',
+    updatedAt: 'old',
+    observedTail: { anchorFound: true, anchorMessageId: 'msg_old', appendedEstimatedTokens: 0 }
+  });
+
+  const request = controller.refreshContextEstimate({ force: true });
+  for (let index = 0; index < 20 && !releaseDelayedSave; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(releaseDelayedSave, 'observed-state anchor write should be delayed');
+  controller.setStateForTest({
+    data: {
+      ...sidebarPayload,
+      sessions: sidebarPayload.sessions.map((session) =>
+        session.id === 'chat_alpha' ? { ...session, messageCount: 7, updatedAt: '2026-08-16T21:00:00Z' } : session
+      )
+    }
+  });
+  nextEstimate = estimateFixture({
+    archivedTokens: 500,
+    contextBoundaryMessageId: 'msg_old',
+    updatedAt: 'new',
+    observedTail: { anchorFound: true, anchorMessageId: 'msg_old', appendedEstimatedTokens: 0 }
+  });
+
+  releaseDelayedSave();
+  await request;
+  assert.equal(controller.getContextEstimateState().status, 'loading', 'stale estimate must not be published');
+  assert.notEqual(controller.getContextEstimateState().estimate?.updatedAt, 'old');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const state = controller.getContextEstimateState();
+  assert.equal(estimateCalls, 2, 'exactly one debounced replacement estimate is requested');
+  assert.equal(state.status, 'ready');
+  assert.equal(state.estimate?.updatedAt, 'new');
+  assert.equal(state.observedTokens, 500);
+  assert.equal(state.observedSource, 'observed');
+  await controller.refreshContextEstimate();
+  assert.equal(estimateCalls, 2, 'validated result is cached only for the current metadata revision');
+});
+
+test('delayed new-chat transition migration cannot overwrite a newer completed estimate', async () => {
+  installSidebarDom();
+  window.history.pushState({}, '', '/?temporary-chat=true');
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: (message) =>
+        message.payload.sessionId === 'chat_beta'
+          ? {
+              ok: true,
+              estimate: estimateFixture({
+                sessionId: 'chat_beta',
+                archivedTokens: 900,
+                contextBoundaryMessageId: 'msg_beta',
+                updatedAt: 'beta',
+                observedTail: { anchorFound: true, anchorMessageId: 'msg_beta', appendedEstimatedTokens: 0 }
+              })
+            }
+          : {
+              ok: true,
+              estimate: estimateFixture({
+                sessionId: 'chat_alpha',
+                archivedTokens: 100,
+                contextBoundaryMessageId: 'msg_alpha',
+                updatedAt: 'alpha',
+                observedTail: { anchorFound: true, anchorMessageId: 'msg_alpha', appendedEstimatedTokens: 0 }
+              })
+            }
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const originalSend = chromeApi.runtime.sendMessage;
+  const facetOne = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:one' });
+  let releaseMigration = null;
+  chromeApi.runtime.sendMessage = async (message) => {
+    if (
+      message.type === 'MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE' &&
+      message.payload?.toConversationFacet === facetOne
+    ) {
+      await new Promise((resolve) => {
+        releaseMigration = resolve;
+      });
+    }
+    return originalSend(message);
+  };
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
+  await renderWithEstimate(controller);
+  assert.equal(controller.getContextEstimateState().observedTokens, 100);
+
+  assert.equal(controller.noteProviderSubmission(), true);
+  window.history.pushState({}, '', '/c/one?temporary-chat=true');
+  const staleRequest = controller.refreshContextEstimate({ force: true });
+  for (let index = 0; index < 20 && !releaseMigration; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(releaseMigration, 'new-chat migration should be delayed');
+
+  controller.setStateForTest({
+    data: {
+      ...sidebarPayload,
+      activeSessionId: 'chat_beta',
+      active: { sessionId: 'chat_beta', session: sidebarPayload.sessions[1] }
+    }
+  });
+  window.history.pushState({}, '', '/c/two?temporary-chat=true');
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_beta', baselineTokens: 900 });
+  await controller.refreshContextEstimate({ force: true });
+  assert.equal(controller.getContextEstimateState().sessionId, 'chat_beta');
+  assert.equal(controller.getContextEstimateState().observedTokens, 900);
+
+  releaseMigration();
+  await staleRequest;
+  const state = controller.getContextEstimateState();
+  assert.equal(state.sessionId, 'chat_beta');
+  assert.equal(state.observedTokens, 900);
+  assert.equal(state.estimate?.updatedAt, 'beta');
+  assert.match(panel().textContent, /~900 \/ 1k est\. tokens/);
+  assert.doesNotMatch(panel().textContent, /~100 \/ 1k est\. tokens/);
 });
 
 test('unknown provider identities and missing anchors never present archive as known provider usage', async () => {
@@ -1303,6 +1623,8 @@ test('extension bootstrap wires the meter module, fresh-chat reset and settings 
   assert.match(content, /onFreshChatReady:/);
   assert.match(content, /noteFreshProviderConversation/);
   assert.match(content, /hasProviderTurns/);
+  assert.match(content, /noteProviderSubmission/);
+  assert.match(sidebar, /noteProviderSubmission/);
   assert.match(freshChat, /onFreshChatReady\(\{ session: result\.session/);
   assert.match(sidebar, /GET_LOCAL_CHAT_CONTEXT_ESTIMATE/);
   assert.match(sidebar, /openContextSettingsDialog/);

@@ -594,6 +594,7 @@
       const text = normalizeText(rawText) || recentComposerSnapshotText();
       const saveTarget = currentLocalChatTarget();
       if (restored) {
+        if (text && !isCompactionProtocolText(text)) deps.noteProviderSubmission?.({ trigger });
         resetComposerSnapshot();
         outgoingDomSaveArmedAt = 0;
         if (isAutoSendEnabled()) armAssistantAutoSave('fresh-chat', restored.target);
@@ -605,6 +606,7 @@
         resetComposerSnapshot();
         return;
       }
+      if (text) deps.noteProviderSubmission?.({ trigger });
 
       if (!isAutoSendEnabled()) return;
 

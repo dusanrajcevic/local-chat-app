@@ -78,12 +78,12 @@
       deps.getCompactionState || (() => ({ phase: 'idle', running: false, cancellable: false, error: '' }));
     const isCompactionRunning = deps.isCompactionRunning || (() => false);
     const getProviderModel = deps.getProviderModel || (() => '');
-    const hasProviderTurns = deps.hasProviderTurns || (() => true);
     const getProviderConversationIdentity = deps.providerConversationIdentity || null;
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
 
     const CONTEXT_METER_DEBOUNCE_MS = config.contextMeterDebounceMs;
     const CONTEXT_SETTINGS_MODAL_ID = config.contextSettingsModalId;
+    const NEW_CHAT_SUBMISSION_EVIDENCE_MS = 2 * 60 * 1000;
     const contextSuggestionTracker = LocalChatContextMeter.createSuggestionTracker();
 
     let localSidebarSelectedFolderId = null;
@@ -117,6 +117,7 @@
     let lastContextActiveSessionId = '';
     let lastProviderIdentity = null;
     let pendingNewChatTransition = null;
+    let pendingNewChatSubmission = null;
     let contextDetailsExpanded = false;
 
     function isChatGptProvider() {
@@ -1001,30 +1002,89 @@
       if (!keepTarget) contextSuggestionTracker.dismiss(toKey, previousDismissal);
     }
 
-    async function completePendingNewChatTransition(providerKey, sessionId, identity, turns) {
+    function noteProviderSubmission() {
+      const providerKey = providerInfo().key || 'unknown';
+      const identity = currentProviderConversation();
+      if (!isNewChatIdentity(identity)) return false;
+      pendingNewChatSubmission = {
+        providerKey,
+        key: identity.key,
+        facet: identity.facet,
+        at: Date.now()
+      };
+      return true;
+    }
+
+    function consumeNewChatSubmissionEvidence(providerKey, previousIdentity) {
+      const evidence = pendingNewChatSubmission;
+      pendingNewChatSubmission = null;
+      if (!evidence) return false;
+      if (
+        evidence.providerKey !== providerKey ||
+        evidence.key !== previousIdentity.key ||
+        evidence.facet !== previousIdentity.facet
+      ) {
+        return false;
+      }
+      if (!Number.isFinite(evidence.at) || Date.now() - evidence.at > NEW_CHAT_SUBMISSION_EVIDENCE_MS) {
+        return false;
+      }
+      return true;
+    }
+
+    function isCurrentContextConversation(providerKey, sessionId, identity) {
+      if (!sessionId || activeContextSessionId() !== sessionId) return false;
+      if ((providerInfo().key || 'unknown') !== providerKey) return false;
+      const current = currentProviderConversation();
+      return current.key === identity.key && current.facet === identity.facet;
+    }
+
+    async function discardNewChatBaseline(providerKey, conversationFacet, sessionId) {
+      contextSuggestionTracker.clear(contextConversationKey(providerKey, conversationFacet, sessionId));
+      await saveObservedRecord(providerKey, conversationFacet, sessionId, {
+        baselineTokens: 0,
+        anchorMessageId: null,
+        awaitingAnchor: true
+      });
+    }
+
+    async function completePendingNewChatTransition(providerKey, sessionId, identity) {
       if (!pendingNewChatTransition) return false;
       if (
         pendingNewChatTransition.sessionId !== sessionId ||
         pendingNewChatTransition.toFacet !== identity.facet ||
-        !isConcreteConversationIdentity(identity) ||
-        !turns
+        (pendingNewChatTransition.providerKey && pendingNewChatTransition.providerKey !== providerKey) ||
+        !isConcreteConversationIdentity(identity)
       ) {
         return false;
       }
       const transition = pendingNewChatTransition;
       pendingNewChatTransition = null;
-      await migrateObservedRecord({
+      const current = () => isCurrentContextConversation(providerKey, sessionId, identity);
+      const existing = await loadObservedRecord(providerKey, identity.facet, sessionId);
+      if (!current()) return false;
+      if (existing) {
+        contextEstimateCacheKey = '';
+        await discardNewChatBaseline(providerKey, transition.fromFacet, sessionId);
+        return true;
+      }
+      const migrated = await migrateObservedRecord({
         providerKey,
         fromConversationFacet: transition.fromFacet,
         toConversationFacet: identity.facet,
         fromSessionId: sessionId,
         toSessionId: sessionId
       });
-      migrateContextSuggestion(
-        contextConversationKey(providerKey, transition.fromFacet, sessionId),
-        contextConversationKey(providerKey, identity.facet, sessionId)
-      );
+      if (!current()) return false;
       contextEstimateCacheKey = '';
+      if (migrated) {
+        migrateContextSuggestion(
+          contextConversationKey(providerKey, transition.fromFacet, sessionId),
+          contextConversationKey(providerKey, identity.facet, sessionId)
+        );
+      } else {
+        contextSuggestionTracker.clear(contextConversationKey(providerKey, transition.fromFacet, sessionId));
+      }
       return true;
     }
 
@@ -1034,73 +1094,100 @@
       if (!sessionId) {
         lastContextActiveSessionId = '';
         pendingNewChatTransition = null;
+        pendingNewChatSubmission = null;
         return;
       }
 
       const identity = currentProviderConversation();
       const conversationKey = contextConversationKey(providerKey, identity.facet, sessionId);
+      const current = () => isCurrentContextConversation(providerKey, sessionId, identity);
+      const previous = lastProviderIdentity;
 
       if (lastContextActiveSessionId && lastContextActiveSessionId !== sessionId) {
+        const previousSessionId = lastContextActiveSessionId;
+        lastContextActiveSessionId = sessionId;
         const active = getActiveLocalSidebarSession();
-        const isCompactedChild = active?.kind === 'compacted' && active?.parentSessionId === lastContextActiveSessionId;
+        const isCompactedChild = active?.kind === 'compacted' && active?.parentSessionId === previousSessionId;
         if (isCompactedChild) {
           migrateContextSuggestion(
-            contextConversationKey(providerKey, identity.facet, lastContextActiveSessionId),
+            contextConversationKey(providerKey, identity.facet, previousSessionId),
             conversationKey
           );
           await migrateObservedRecord({
             providerKey,
             fromConversationFacet: identity.facet,
             toConversationFacet: identity.facet,
-            fromSessionId: lastContextActiveSessionId,
+            fromSessionId: previousSessionId,
             toSessionId: sessionId
           });
+          if (!current()) return;
           contextEstimateCacheKey = '';
         }
+      } else {
+        lastContextActiveSessionId = sessionId;
       }
-      lastContextActiveSessionId = sessionId;
-      if (pendingNewChatTransition && pendingNewChatTransition.sessionId !== sessionId) pendingNewChatTransition = null;
-
-      const turns = Boolean(hasProviderTurns());
-      const previous = lastProviderIdentity;
+      if (pendingNewChatTransition && pendingNewChatTransition.sessionId !== sessionId) {
+        pendingNewChatTransition = null;
+      }
+      if (!current()) return;
+      lastProviderIdentity = identity;
 
       if (!previous) {
         if (isNewChatIdentity(identity)) {
+          pendingNewChatSubmission = null;
           const existing = await loadObservedRecord(providerKey, identity.facet, sessionId);
+          if (!current()) return;
           if (!existing) {
             await saveObservedRecord(providerKey, identity.facet, sessionId, {
               baselineTokens: 0,
               anchorMessageId: null,
               awaitingAnchor: true
             });
+            if (!current()) return;
             contextSuggestionTracker.clear(conversationKey);
             contextEstimateCacheKey = '';
           }
         }
       } else if (previous.key !== identity.key || previous.facet !== identity.facet) {
         if (isNewChatIdentity(previous) && isConcreteConversationIdentity(identity)) {
-          pendingNewChatTransition = { fromFacet: previous.facet, toFacet: identity.facet, sessionId };
-          if (turns) await completePendingNewChatTransition(providerKey, sessionId, identity, turns);
+          const verifiedFirstSubmission = consumeNewChatSubmissionEvidence(providerKey, previous);
+          if (verifiedFirstSubmission) {
+            pendingNewChatTransition = {
+              providerKey,
+              fromFacet: previous.facet,
+              toFacet: identity.facet,
+              sessionId
+            };
+            await completePendingNewChatTransition(providerKey, sessionId, identity);
+          } else {
+            pendingNewChatTransition = null;
+            await discardNewChatBaseline(providerKey, previous.facet, sessionId);
+            if (!current()) return;
+            contextEstimateCacheKey = '';
+          }
         } else if (isNewChatIdentity(identity)) {
           pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
           await saveObservedRecord(providerKey, identity.facet, sessionId, {
             baselineTokens: 0,
             anchorMessageId: null,
             awaitingAnchor: true
           });
+          if (!current()) return;
           contextSuggestionTracker.clear(conversationKey);
           contextEstimateCacheKey = '';
         } else if (isConcreteConversationIdentity(identity)) {
           pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
           contextEstimateCacheKey = '';
         } else {
           pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
           contextEstimateCacheKey = '';
         }
       } else if (isConcreteConversationIdentity(identity)) {
-        await completePendingNewChatTransition(providerKey, sessionId, identity, turns);
+        await completePendingNewChatTransition(providerKey, sessionId, identity);
       }
-      lastProviderIdentity = identity;
     }
 
     function applyContextEvaluation() {
@@ -1318,7 +1405,7 @@
       return refreshCompactionUi();
     }
 
-    function contextCacheKeyFor(sessionId, providerKey, conversationFacet, anchorMessageId) {
+    function contextMetadataKeyFor(sessionId, providerKey, conversationFacet) {
       const active = getActiveLocalSidebarSession();
       const summary =
         (Array.isArray(localSidebarData.sessions) ? localSidebarData.sessions : []).find(
@@ -1330,14 +1417,21 @@
         conversationFacet || 'unknown',
         summary?.messageCount ?? '',
         summary?.updatedAt ?? '',
-        anchorMessageId || '',
         String(getProviderModel(providerInfo()) || '')
       ].join('|');
     }
 
+    function contextCacheKeyFor(sessionId, providerKey, conversationFacet, anchorMessageId) {
+      return `${contextMetadataKeyFor(sessionId, providerKey, conversationFacet)}|${anchorMessageId || ''}`;
+    }
+
+    function contextRequestMetadataMatches(sessionId, providerKey, conversationFacet, expectedMetadataKey) {
+      return contextMetadataKeyFor(sessionId, providerKey, conversationFacet) === expectedMetadataKey;
+    }
+
     async function refreshContextEstimate({ force = false } = {}) {
+      const seq = ++contextEstimateSeq;
       if (!activeContextSessionId()) {
-        contextEstimateSeq += 1;
         contextEstimateState = {
           status: 'idle',
           sessionId: '',
@@ -1358,17 +1452,45 @@
       }
 
       await loadContextSettings();
+      if (seq !== contextEstimateSeq) return contextEstimateState;
       const providerKey = providerInfo().key || 'unknown';
       const sessionId = activeContextSessionId();
       if (!sessionId) {
-        contextEstimateSeq += 1;
+        contextEstimateState = {
+          status: 'idle',
+          sessionId: '',
+          providerKey: '',
+          conversationFacet: '',
+          estimate: null,
+          observedTokens: null,
+          observedSource: '',
+          usage: null,
+          level: 'none',
+          suggestionLevel: null,
+          error: '',
+          anchorMessageId: ''
+        };
+        contextEstimateCacheKey = '';
+        refreshContextUi();
         return contextEstimateState;
       }
+      const identityBeforeSync = currentProviderConversation();
       await syncContextConversationState();
+      if (seq !== contextEstimateSeq) return contextEstimateState;
+      if (!isCurrentContextConversation(providerKey, sessionId, identityBeforeSync)) {
+        scheduleContextEstimateRefresh();
+        return contextEstimateState;
+      }
       const identity = currentProviderConversation();
 
       const record = await loadObservedRecord(providerKey, identity.facet, sessionId);
+      if (seq !== contextEstimateSeq) return contextEstimateState;
+      if (!isCurrentContextConversation(providerKey, sessionId, identity)) {
+        scheduleContextEstimateRefresh();
+        return contextEstimateState;
+      }
       const anchorMessageId = record && !record.awaitingAnchor ? record.anchorMessageId || '' : '';
+      const requestMetadataKey = contextMetadataKeyFor(sessionId, providerKey, identity.facet);
       const cacheKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, anchorMessageId);
       if (
         !force &&
@@ -1381,7 +1503,6 @@
         return contextEstimateState;
       }
 
-      const seq = ++contextEstimateSeq;
       const switchingConversation =
         contextEstimateState.sessionId !== sessionId ||
         contextEstimateState.providerKey !== providerKey ||
@@ -1398,7 +1519,6 @@
         anchorMessageId
       };
       if (switchingConversation) refreshContextUi();
-      const requestCacheKey = cacheKey;
 
       try {
         if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
@@ -1407,16 +1527,11 @@
           payload: { sessionId, ...(anchorMessageId ? { anchorMessageId } : {}) }
         });
         if (seq !== contextEstimateSeq) return contextEstimateState;
-        if (
-          activeContextSessionId() !== sessionId ||
-          (providerInfo().key || 'unknown') !== providerKey ||
-          currentProviderConversation().facet !== identity.facet
-        ) {
+        if (!isCurrentContextConversation(providerKey, sessionId, identity)) {
           scheduleContextEstimateRefresh();
           return contextEstimateState;
         }
-        const latestRequestKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, anchorMessageId);
-        if (latestRequestKey !== requestCacheKey) {
+        if (!contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)) {
           scheduleContextEstimateRefresh();
           return contextEstimateState;
         }
@@ -1433,6 +1548,14 @@
             awaitingAnchor: false
           };
           await saveObservedRecord(providerKey, identity.facet, sessionId, currentRecord);
+          if (seq !== contextEstimateSeq) return contextEstimateState;
+          if (
+            !isCurrentContextConversation(providerKey, sessionId, identity) ||
+            !contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)
+          ) {
+            scheduleContextEstimateRefresh();
+            return contextEstimateState;
+          }
         }
         const observed = LocalChatContextMeter.estimateObservedUsage({ record: currentRecord, estimate });
         let observedTokens = observed.tokens;
@@ -1464,12 +1587,11 @@
         return contextEstimateState;
       } catch (error) {
         if (seq !== contextEstimateSeq) return contextEstimateState;
-        if (
-          activeContextSessionId() !== sessionId ||
-          (providerInfo().key || 'unknown') !== providerKey ||
-          currentProviderConversation().facet !== identity.facet
-        )
+        if (!isCurrentContextConversation(providerKey, sessionId, identity)) return contextEstimateState;
+        if (!contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)) {
+          scheduleContextEstimateRefresh();
           return contextEstimateState;
+        }
         contextEstimateState = {
           ...contextEstimateState,
           status: 'error',
@@ -1495,16 +1617,23 @@
       const safeSessionId = String(sessionId || activeContextSessionId() || '');
       if (!safeSessionId) return false;
       const identity = currentProviderConversation();
-      await saveObservedRecord(providerKey, identity.facet, safeSessionId, {
+      const saved = await saveObservedRecord(providerKey, identity.facet, safeSessionId, {
         baselineTokens: Math.max(0, Math.round(Number(baselineTokens) || 0)),
         anchorMessageId: null,
         awaitingAnchor: true
       });
+      const activeSessionNow = activeContextSessionId();
+      if (!isCurrentContextConversation(providerKey, safeSessionId, identity) && activeSessionNow) {
+        return saved;
+      }
+      if ((providerInfo().key || 'unknown') !== providerKey) return saved;
+      if (currentProviderConversation().key !== identity.key) return saved;
       contextSuggestionTracker.clear(contextConversationKey(providerKey, identity.facet, safeSessionId));
       contextEstimateCacheKey = '';
       lastContextActiveSessionId = safeSessionId;
       lastProviderIdentity = identity;
       pendingNewChatTransition = null;
+      pendingNewChatSubmission = null;
       scheduleContextEstimateRefresh({ force: true });
       return true;
     }
@@ -2777,6 +2906,7 @@
       lastContextActiveSessionId = '';
       lastProviderIdentity = null;
       pendingNewChatTransition = null;
+      pendingNewChatSubmission = null;
       contextDetailsExpanded = false;
     }
 
@@ -2837,6 +2967,7 @@
       refreshContextEstimate,
       scheduleContextEstimateRefresh,
       noteFreshProviderConversation,
+      noteProviderSubmission,
       dismissContextSuggestion,
       openContextSettingsDialog,
       loadContextSettings,

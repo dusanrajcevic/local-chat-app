@@ -428,6 +428,7 @@ autosaveController = LocalChatContentAutosave.createAutosaveController({
   freshComposerText: (input) => freshChatController?.freshComposerText(input),
   captureFreshSubmission: (text, event) => freshChatController?.captureSubmission(text, event),
   takeFreshSubmission: () => freshChatController?.takeFreshSubmission(),
+  noteProviderSubmission: () => sidebarController?.noteProviderSubmission?.(),
   assistantContentSignature,
   hasStreamingMarker,
   sendLocalChatMessage,
