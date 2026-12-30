@@ -60,7 +60,7 @@ Current hardening includes:
 The extension is split into:
 
 - `local-api.js`: shared loopback-only local API URL validation;
-- `background.js`: paired local API calls, protected extension storage, request timeouts, message routing, and the structured-compaction persistence bridge;
+- `background.js`: paired local API calls, protected extension storage, local context settings with cross-tab broadcasts, tab-scoped session storage for observed context metadata, request timeouts, message routing, and the structured-compaction persistence bridge;
 - `providers/*.js`: provider-specific host matching, conversation identities, turn selectors, content selectors, and sender/container preferences;
 - `content-providers.js`: provider adapter registry used by Node tests and the browser runtime;
 - `content-dom.js`: shared DOM/extraction orchestration used by tests and the runtime;
@@ -73,7 +73,7 @@ The extension is split into:
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
 - `content-context-meter.js`: shared context settings validation, per-provider/model window resolution, threshold evaluation, conversation identity hashing, dismissal tracking, and metadata-only observed-usage persistence;
-- `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, session-selection behavior, context meter and settings UI, dismissible compaction suggestions, and debounced stale-safe estimate refresh;
+- `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, session-selection behavior, context meter and settings UI, dismissible compaction suggestions, and debounced revision-bound estimate refresh;
 - `content-composer.js`: composer detection, transcript insertion, attachment checks, verified insertion and conditional session activation, Load past conversations modal/search behavior, draft protection, context-budget measurement/dialog, and top active-folder controls;
 - `content-runtime.js`: local-app availability checks, auto-save toggle state/UI, Save local button target selection/injection, and content-script runtime scheduling;
 - `content.js`: small bootstrap/coordinator that wires the DOM, message-save, autosave, sidebar, composer, compaction workflow, and runtime modules together;

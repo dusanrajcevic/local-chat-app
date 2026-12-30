@@ -91,6 +91,139 @@ test('context estimate bridge calls only the local metadata endpoint and never a
   await assert.rejects(() => background.getLocalChatContextEstimate({}), /session id/i);
 });
 
+test('context settings use protected local storage, validate input, and broadcast to subscribed tabs', async () => {
+  const local = createStorageArea({
+    localChatToken: 'test-token',
+    localChatPairedOrigin: 'http://localhost:3000'
+  });
+  const sync = createStorageArea({
+    localAppUrl: 'http://localhost:3000',
+    localChatContextSettings: { version: 1, providers: { chatgpt: { window: 999000 } } }
+  });
+  const session = createStorageArea({});
+  const sent = [];
+  global.chrome = {
+    runtime: { id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+    storage: { local: local.area, sync: sync.area, session: session.area },
+    tabs: {
+      async sendMessage(tabId, message) {
+        sent.push({ tabId, message });
+      }
+    }
+  };
+  const settings = {
+    version: 1,
+    thresholds: { suggestPercent: 70, warnPercent: 85, reservePercent: 15 },
+    providers: { chatgpt: { window: 1000, models: {}, activeModel: '' } }
+  };
+
+  assert.deepEqual(await background.getLocalChatContextSettings({}, { tab: { id: 7 } }), {
+    ok: true,
+    settings: null
+  });
+  await background.setLocalChatContextSettings({ settings }, { tab: { id: 7 } });
+  await background.getLocalChatContextSettings({}, { tab: { id: 9 } });
+  assert.deepEqual(local.data.localChatContextSettings, settings);
+  assert.equal(sync.data.localChatContextSettings.providers.chatgpt.window, 999000, 'sync storage remains untouched');
+
+  const updated = {
+    ...settings,
+    providers: { chatgpt: { window: 2000, models: { 'gpt-5': 4000 }, activeModel: 'gpt-5' } }
+  };
+  await background.setLocalChatContextSettings({ settings: updated }, { tab: { id: 7 } });
+  assert.deepEqual(local.data.localChatContextSettings, updated);
+  assert.ok(sent.some((entry) => entry.tabId === 7 && entry.message.type === 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED'));
+  assert.ok(sent.some((entry) => entry.tabId === 9 && entry.message.type === 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED'));
+
+  await assert.rejects(
+    () =>
+      background.setLocalChatContextSettings(
+        { settings: { ...settings, title: 'Private chat title' } },
+        { tab: { id: 7 } }
+      ),
+    /unknown|invalid|field/i
+  );
+  assert.deepEqual(local.data.localChatContextSettings, updated);
+  await assert.rejects(
+    () =>
+      background.setLocalChatContextSettings(
+        { settings: { ...settings, thresholds: { suggestPercent: 90, warnPercent: 80, reservePercent: 15 } } },
+        { tab: { id: 7 } }
+      ),
+    /greater than suggest/i
+  );
+});
+
+test('observed metadata uses extension session storage keyed by tab and conversation identity', async () => {
+  const local = createStorageArea({
+    localChatToken: 'test-token',
+    localChatPairedOrigin: 'http://localhost:3000'
+  });
+  const sync = createStorageArea({ localAppUrl: 'http://localhost:3000' });
+  const session = createStorageArea({});
+  global.chrome = {
+    runtime: { id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+    storage: { local: local.area, sync: sync.area, session: session.area },
+    tabs: { async sendMessage() {} }
+  };
+  const payload = {
+    providerKey: 'chatgpt',
+    conversationFacet: 'c_0123456789abcdef',
+    sessionId: 'chat_alpha'
+  };
+  const record = {
+    baselineTokens: 200,
+    anchorMessageId: 'msg_1700000000000_anchor00',
+    awaitingAnchor: false
+  };
+
+  await background.setLocalChatContextObservedState({ ...payload, record }, { tab: { id: 7 } });
+  assert.deepEqual(await background.getLocalChatContextObservedState(payload, { tab: { id: 7 } }), {
+    ok: true,
+    record
+  });
+  assert.deepEqual(await background.getLocalChatContextObservedState(payload, { tab: { id: 8 } }), {
+    ok: true,
+    record: null
+  });
+  const stored = JSON.stringify(session.data);
+  assert.equal(stored.includes('chatgpt.com'), false);
+  assert.equal(stored.includes('/c/'), false);
+  assert.equal(stored.includes('Private'), false);
+
+  await assert.rejects(
+    () =>
+      background.setLocalChatContextObservedState(
+        { ...payload, record: { ...record, text: 'Private conversation text' } },
+        { tab: { id: 7 } }
+      ),
+    /invalid|unsupported|field/i
+  );
+  assert.equal(JSON.stringify(session.data).includes('Private conversation text'), false);
+
+  const migrated = await background.migrateLocalChatContextObservedState(
+    {
+      providerKey: 'chatgpt',
+      fromConversationFacet: payload.conversationFacet,
+      toConversationFacet: 'c_fedcba9876543210',
+      fromSessionId: 'chat_alpha',
+      toSessionId: 'chat_alpha'
+    },
+    { tab: { id: 7 } }
+  );
+  assert.deepEqual(migrated, { ok: true, migrated: true });
+  assert.equal((await background.getLocalChatContextObservedState(payload, { tab: { id: 7 } })).record, null);
+  assert.deepEqual(
+    (
+      await background.getLocalChatContextObservedState(
+        { ...payload, conversationFacet: 'c_fedcba9876543210' },
+        { tab: { id: 7 } }
+      )
+    ).record,
+    record
+  );
+});
+
 test('runtime routing exposes the metadata estimate bridge without touching provider requests', async () => {
   installChromeStorage();
   const sessionId = 'chat_1700000000000_88888888';

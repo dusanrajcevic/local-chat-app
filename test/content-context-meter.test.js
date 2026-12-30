@@ -78,29 +78,84 @@ function settingsFixture(windowTokens, overrides = {}) {
 
 function createChromeMock(responses, initialStorage = {}) {
   const calls = [];
-  const storage = { ...initialStorage };
-  const area = {
+  const localStored = { ...initialStorage };
+  const syncStored = {};
+  const observedStored = new Map();
+  const runtimeListeners = [];
+  const createArea = (storage) => ({
     async get(defaults) {
       return { ...defaults, ...storage };
     },
     async set(values) {
       Object.assign(storage, values);
     }
-  };
-  return {
+  });
+  const observedKey = (payload) =>
+    `${payload.providerKey || 'unknown'}:${payload.conversationFacet || 'unknown'}:${payload.sessionId || ''}`;
+  const normalizeRecord = (record) =>
+    record
+      ? {
+          baselineTokens: Math.max(0, Math.round(Number(record.baselineTokens) || 0)),
+          anchorMessageId: record.anchorMessageId || null,
+          awaitingAnchor: Boolean(record.awaitingAnchor)
+        }
+      : null;
+  const chromeApi = {
     calls,
-    stored: storage,
+    localStored,
+    syncStored,
+    observedStored,
+    runtimeListeners,
+    emitRuntimeMessage(message) {
+      for (const listener of runtimeListeners) listener(message, {}, () => {});
+    },
     runtime: {
+      onMessage: {
+        addListener(listener) {
+          runtimeListeners.push(listener);
+        }
+      },
       async sendMessage(message) {
         calls.push(message);
+        const payload = message.payload || {};
+        if (message.type === 'GET_LOCAL_CHAT_CONTEXT_SETTINGS') {
+          return { ok: true, settings: localStored[meter.SETTINGS_STORAGE_KEY] ?? null };
+        }
+        if (message.type === 'SET_LOCAL_CHAT_CONTEXT_SETTINGS') {
+          localStored[meter.SETTINGS_STORAGE_KEY] = payload.settings;
+          chromeApi.emitRuntimeMessage({
+            type: 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED',
+            payload: { settings: payload.settings }
+          });
+          return { ok: true, settings: payload.settings };
+        }
+        if (message.type === 'GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+          return { ok: true, record: observedStored.get(observedKey(payload)) || null };
+        }
+        if (message.type === 'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+          const record = normalizeRecord(payload.record);
+          observedStored.set(observedKey(payload), record);
+          return { ok: true, record };
+        }
+        if (message.type === 'MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+          const sourceKey = `${payload.providerKey || 'unknown'}:${payload.fromConversationFacet || 'unknown'}:${payload.fromSessionId || ''}`;
+          const targetKey = `${payload.providerKey || 'unknown'}:${payload.toConversationFacet || 'unknown'}:${payload.toSessionId || ''}`;
+          const record = observedStored.get(sourceKey);
+          if (!record) return { ok: true, migrated: false };
+          observedStored.delete(sourceKey);
+          if (observedStored.has(targetKey)) return { ok: true, migrated: false };
+          observedStored.set(targetKey, record);
+          return { ok: true, migrated: true };
+        }
         const handler = responses[message.type];
         if (typeof handler === 'function') return handler(message, calls);
         if (handler) return handler;
         return { ok: true };
       }
     },
-    storage: { local: area, sync: area }
+    storage: { local: createArea(localStored), sync: createArea(syncStored) }
   };
+  return chromeApi;
 }
 
 function estimateFixture(overrides = {}) {
@@ -123,7 +178,7 @@ function estimateFixture(overrides = {}) {
     sessionId,
     kind: partialHistory ? 'compacted' : 'normal',
     compactionVersion: partialHistory ? 2 : null,
-    updatedAt: '2026-08-16T19:00:00Z',
+    updatedAt: overrides.updatedAt || '2026-08-16T19:00:00Z',
     estimator: 'utf8-bytes-divided-by-4-v1',
     messageCount: retainedMessages,
     archiveMessageCount: overrides.archiveMessageCount ?? 6,
@@ -446,7 +501,7 @@ test('sidebar meter labels estimates and shows unknown windows without a mislead
   const { controller, compactionStarts } = createController(chromeApi);
 
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 500 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 500 });
   await controller.refreshContextEstimate({ force: true });
   const html = panel().innerHTML;
 
@@ -463,7 +518,14 @@ test('sidebar meter labels estimates and shows unknown windows without a mislead
   assert.equal(compactionStarts.length, 0);
   assert.deepEqual(
     chromeApi.calls.map((call) => call.type),
-    ['LIST_LOCAL_SIDEBAR', 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE']
+    [
+      'LIST_LOCAL_SIDEBAR',
+      'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE',
+      'GET_LOCAL_CHAT_CONTEXT_SETTINGS',
+      'GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE',
+      'GET_LOCAL_CHAT_CONTEXT_ESTIMATE',
+      'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE'
+    ]
   );
 });
 
@@ -473,9 +535,10 @@ test('sidebar meter shows progress, thresholds, suggestions and dismissible re-e
   const chromeApi = createChromeMock(
     {
       LIST_LOCAL_SIDEBAR: sidebarPayload,
-      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: (message) => ({
         ok: true,
         estimate: estimateFixture({
+          sessionId: message.payload.sessionId,
           archivedTokens: 1200,
           workingTokens: 550,
           contextBoundaryMessageId: 'msg_1700000000000_last0000',
@@ -487,7 +550,7 @@ test('sidebar meter shows progress, thresholds, suggestions and dismissible re-e
   );
   const { controller, compactionStarts, freshStarts } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 0 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 0 });
   await controller.refreshContextEstimate({ force: true });
   appendedTokens = 699;
   await controller.refreshContextEstimate({ force: true });
@@ -547,14 +610,7 @@ test('sidebar meter shows progress, thresholds, suggestions and dismissible re-e
       active: { sessionId: 'chat_beta', session: sidebarPayload.sessions[1] }
     }
   });
-  chromeApi.calls.length = 0;
-  const betaHandler = () => ({ ok: true, estimate: estimateFixture({ sessionId: 'chat_beta', archivedTokens: 700 }) });
-  chromeApi.runtime.sendMessage = async (message) => {
-    chromeApi.calls.push(message);
-    if (message.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE') return betaHandler(message);
-    return { ok: true };
-  };
-  controller.noteFreshProviderConversation({ sessionId: 'chat_beta', baselineTokens: 700 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_beta', baselineTokens: 700 });
   await controller.refreshContextEstimate({ force: true });
   assert.ok(panel().querySelector('[data-local-context-suggestion]'), 'dismissal state is isolated per session');
 });
@@ -577,14 +633,14 @@ test('switching providers isolates dismissal and resolves provider-specific cont
   );
   const { controller, setProvider } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
   await controller.refreshContextEstimate({ force: true });
   assert.match(panel().textContent, /75% estimated · Suggestion/);
   panel().querySelector('[data-local-sidebar-context-suggestion-dismiss]').click();
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
 
   setProvider({ name: 'Claude', key: 'claude' });
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
   await controller.refreshContextEstimate({ force: true });
   const state = controller.getContextEstimateState();
   assert.equal(state.providerKey, 'claude');
@@ -610,7 +666,7 @@ test('context settings dialog validates input, persists locally and updates the 
   );
   const { controller } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 700 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 700 });
   await controller.refreshContextEstimate({ force: true });
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
 
@@ -627,7 +683,7 @@ test('context settings dialog validates input, persists locally and updates the 
   dialog.querySelector('[data-local-chat-dialog-submit]').click();
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.match(dialog.querySelector('[data-local-chat-context-settings-error]').textContent, /greater than suggest/);
-  assert.equal(chromeApi.stored[meter.SETTINGS_STORAGE_KEY], undefined);
+  assert.equal(chromeApi.localStored[meter.SETTINGS_STORAGE_KEY], undefined);
 
   // Invalid window range.
   dialog.querySelector('#localChatContextProviderWindow').value = '5';
@@ -648,12 +704,13 @@ test('context settings dialog validates input, persists locally and updates the 
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   assert.equal(document.querySelector('#local-chat-context-settings-modal'), null);
-  const persisted = chromeApi.stored[meter.SETTINGS_STORAGE_KEY];
+  const persisted = chromeApi.localStored[meter.SETTINGS_STORAGE_KEY];
   assert.equal(persisted.providers.chatgpt.window, 1000);
   assert.equal(persisted.providers.chatgpt.models['gpt-test'], 2000);
   assert.equal(persisted.providers.chatgpt.activeModel, 'gpt-test');
   assert.deepEqual(persisted.thresholds, { suggestPercent: 60, warnPercent: 80, reservePercent: 20 });
   assert.equal(JSON.stringify(persisted).includes('Alpha'), false);
+  assert.deepEqual(chromeApi.syncStored, {}, 'context settings must not be written to synced storage');
 
   await controller.refreshContextEstimate({ force: true });
   assert.match(panel().textContent, /of 2,000 configured \(35% estimated\)/);
@@ -682,7 +739,7 @@ test('stale concurrent context responses cannot overwrite a different active ses
   });
   const { controller } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
 
   const alphaRequest = controller.refreshContextEstimate({ force: true });
   await new Promise((resolve) => setTimeout(resolve, 0));
@@ -693,7 +750,7 @@ test('stale concurrent context responses cannot overwrite a different active ses
       active: { sessionId: 'chat_beta', session: sidebarPayload.sessions[1] }
     }
   });
-  controller.noteFreshProviderConversation({ sessionId: 'chat_beta', baselineTokens: 900 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_beta', baselineTokens: 900 });
   const betaRequest = controller.refreshContextEstimate({ force: true });
   await new Promise((resolve) => setTimeout(resolve, 0));
   pending.get('chat_beta')({ ok: true, estimate: estimateFixture({ sessionId: 'chat_beta', archivedTokens: 900 }) });
@@ -727,7 +784,7 @@ test('compact only keeps observed provider usage while verified fresh chat and n
   );
   const { controller } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 850 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 850 });
   await controller.refreshContextEstimate({ force: true });
 
   assert.equal(controller.getContextEstimateState().observedTokens, 850);
@@ -748,7 +805,7 @@ test('compact only keeps observed provider usage while verified fresh chat and n
   assert.match(panel().textContent, /Warning|Suggestion/);
 
   // Verified fresh-chat transition resets observed usage to the restored context baseline.
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 200 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 200 });
   currentEstimate = estimateFixture({
     archivedTokens: 850,
     workingTokens: 300,
@@ -802,7 +859,7 @@ test('confirmed new provider conversation resets observed usage to messages afte
   const { controller } = createController(chromeApi, { hasProviderTurns: () => hasTurns });
   await controller.refreshLocalSidebarReplacement(true);
   window.history.pushState({}, '', '/c/previous?temporary-chat=true');
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 1200 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 1200 });
   await controller.refreshContextEstimate({ force: true });
   assert.equal(controller.getContextEstimateState().observedTokens, 1200);
 
@@ -892,7 +949,7 @@ test('sidebar scroll and focus are preserved when an in-flight context estimate 
   );
   const { controller } = createController(chromeApi);
   await controller.refreshLocalSidebarReplacement(true);
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
   const list = () => document.querySelector('.local-chat-sidebar-chat-list');
   list().scrollTop = 600;
   const settingsButton = panel().querySelector('[data-local-sidebar-context-settings]');
@@ -928,7 +985,7 @@ test('transient provider turn disappearance does not reset observed provider usa
     { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(100000) }
   );
   const { controller } = createController(chromeApi, { hasProviderTurns: () => hasTurns });
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 91_000 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 91_000 });
   await renderWithEstimate(controller);
   assert.equal(controller.getContextEstimateState().observedTokens, 91_000);
   assert.equal(controller.getContextEstimateState().observedSource, 'observed');
@@ -967,7 +1024,7 @@ test('provider conversation identity isolates observed usage and dismissals acro
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
 
   window.history.pushState({}, '', '/c/one?temporary-chat=true');
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 100 });
   await controller.refreshContextEstimate({ force: true });
   assert.equal(controller.getContextEstimateState().observedTokens, 100);
   appended = 900;
@@ -985,7 +1042,7 @@ test('provider conversation identity isolates observed usage and dismissals acro
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
 
   window.history.pushState({}, '', '/?temporary-chat=true');
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 800 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 800 });
   await controller.refreshContextEstimate({ force: true });
   assert.equal(controller.getContextEstimateState().observedTokens, 800);
   appended = 300;
@@ -1024,7 +1081,7 @@ test('first submission migrates an empty new-chat baseline to the permanent conv
   );
   const { controller } = createController(chromeApi, { hasProviderTurns: () => hasTurns });
   window.history.pushState({}, '', '/?temporary-chat=true');
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
   await renderWithEstimate(controller);
   assert.equal(controller.getContextEstimateState().observedTokens, 50);
 
@@ -1059,7 +1116,7 @@ test('unknown provider identities and missing anchors never present archive as k
   );
   const { controller } = createController(chromeApi);
 
-  controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 200 });
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 200 });
   await renderWithEstimate(controller);
   anchorFound = false;
   await controller.refreshContextEstimate({ force: true });
@@ -1069,6 +1126,106 @@ test('unknown provider identities and missing anchors never present archive as k
   assert.equal(panel().querySelector('[data-local-context-suggestion]'), null);
   assert.match(panel().textContent, /partially observed/i);
   assert.doesNotMatch(panel().textContent, /90% estimated/);
+});
+
+test('same-session stale estimate response is rejected and one debounced refresh uses newer metadata', async () => {
+  installSidebarDom();
+  const pending = [];
+  const chromeApi = createChromeMock({
+    LIST_LOCAL_SIDEBAR: sidebarPayload,
+    GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () =>
+      new Promise((resolve) => {
+        pending.push(resolve);
+      })
+  });
+  const { controller } = createController(chromeApi, {}, { contextMeterDebounceMs: 20 });
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 500 });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  pending.length = 0;
+
+  const first = controller.refreshContextEstimate({ force: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pending.length, 1);
+
+  controller.setStateForTest({
+    data: {
+      ...sidebarPayload,
+      sessions: sidebarPayload.sessions.map((session) =>
+        session.id === 'chat_alpha' ? { ...session, messageCount: 7, updatedAt: '2026-08-16T21:00:00Z' } : session
+      )
+    }
+  });
+  pending[0]({ ok: true, estimate: estimateFixture({ archivedTokens: 100, updatedAt: 'old' }) });
+  await first;
+  assert.notEqual(controller.getContextEstimateState().estimate?.updatedAt, 'old', 'stale result must be rejected');
+
+  const normal = controller.refreshContextEstimate();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(pending.length, 2, 'newer session metadata triggers a replacement estimate');
+  pending[1]({ ok: true, estimate: estimateFixture({ archivedTokens: 200, updatedAt: 'new' }) });
+  await normal;
+  assert.equal(controller.getContextEstimateState().estimate.updatedAt, 'new');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(pending.length, 2, 'the debounced stale refresh must not duplicate the replacement request');
+});
+
+test('context settings broadcast updates an active sidebar without another estimate request', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: {
+        ok: true,
+        estimate: estimateFixture({ archivedTokens: 1200, workingTokens: 1200 })
+      }
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 750 });
+  await controller.refreshContextEstimate({ force: true });
+  assert.match(panel().textContent, /75% estimated/);
+  const estimateRequests = () =>
+    chromeApi.calls.filter((call) => call.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE').length;
+  const before = estimateRequests();
+
+  chromeApi.emitRuntimeMessage({
+    type: 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED',
+    payload: { settings: settingsFixture(2000) }
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(controller.getContextSettings().providers.chatgpt.window, 2000);
+  assert.match(panel().textContent, /37% estimated/);
+  assert.equal(estimateRequests(), before, 'settings changes reevaluate locally without a server estimate');
+});
+
+test('observed usage metadata never uses provider-origin sessionStorage', async () => {
+  installSidebarDom();
+  const chromeApi = createChromeMock(
+    {
+      LIST_LOCAL_SIDEBAR: sidebarPayload,
+      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: {
+        ok: true,
+        estimate: estimateFixture({
+          archivedTokens: 900,
+          contextBoundaryMessageId: 'msg_1700000000000_last0000',
+          observedTail: { anchorFound: true, appendedEstimatedTokens: 25 }
+        })
+      }
+    },
+    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+  );
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 200 });
+  await controller.refreshContextEstimate({ force: true });
+  assert.equal(window.sessionStorage.length, 0, 'provider sessionStorage must stay free of extension metadata');
+  const stored = JSON.stringify([...chromeApi.observedStored.entries()]);
+  assert.equal(stored.includes('test'), false);
+  assert.equal(stored.includes('chatgpt.com'), false);
+  assert.equal(stored.includes('/c/'), false);
 });
 
 test('extension bootstrap wires the meter module, fresh-chat reset and settings exclusion safely', () => {

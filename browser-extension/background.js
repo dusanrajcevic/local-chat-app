@@ -1,9 +1,12 @@
 let localApiConfig;
+let contextMeter;
 if (typeof module !== 'undefined' && module.exports) {
   localApiConfig = require('./local-api');
+  contextMeter = require('./content-context-meter');
 } else {
   globalThis.importScripts(
     'local-api.js',
+    'content-context-meter.js',
     'providers/chatgpt.js',
     'providers/claude.js',
     'providers/deepseek.js',
@@ -13,10 +16,15 @@ if (typeof module !== 'undefined' && module.exports) {
     'background-fresh-chat.js'
   );
   localApiConfig = globalThis.LocalChatApiConfig;
+  contextMeter = globalThis.LocalChatContextMeter;
 }
 
 const { DEFAULT_LOCAL_APP_URL, DEFAULT_FETCH_TIMEOUT_MS, normalizeBaseUrl, normalizeApiUrl } = localApiConfig;
 const PREFERENCE_KEYS = ['localAppUrl', 'localChatAutoSendEnabled', 'localChatSidebarSelectedFolderId'];
+const CONTEXT_SETTINGS_STORAGE_KEY = 'localChatContextSettings';
+const CONTEXT_OBSERVED_STORAGE_PREFIX = 'localChatContextObserved';
+const contextSettingsSubscriberTabs = new Set();
+const contextObservedMemory = new Map();
 let storageSecurityPromise = null;
 const responseCache = new Map();
 
@@ -57,6 +65,9 @@ async function initializeStorageSecurity() {
 
     if (local?.setAccessLevel) {
       await local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    }
+    if (chrome.storage.session?.setAccessLevel) {
+      await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
     }
   })().catch((error) => {
     storageSecurityPromise = null;
@@ -535,6 +546,152 @@ async function upsertLocalChatCompaction(payload = {}) {
   };
 }
 
+function assertKnownSettingsKeys(value, allowedKeys, label) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(`Context ${label} must be an object.`);
+  }
+  for (const key of Object.keys(value)) {
+    if (!allowedKeys.includes(key)) throw new Error(`Unknown context ${label} field: ${key}`);
+  }
+}
+
+function validateContextSettingsForStorage(raw) {
+  assertKnownSettingsKeys(raw, ['version', 'thresholds', 'providers'], 'settings');
+  if (raw.thresholds !== undefined) {
+    assertKnownSettingsKeys(raw.thresholds, ['suggestPercent', 'warnPercent', 'reservePercent'], 'threshold');
+  }
+  if (raw.providers !== undefined) {
+    if (!raw.providers || typeof raw.providers !== 'object' || Array.isArray(raw.providers)) {
+      throw new TypeError('Context providers must be an object.');
+    }
+    for (const provider of Object.values(raw.providers)) {
+      assertKnownSettingsKeys(provider, ['window', 'models', 'activeModel'], 'provider settings');
+    }
+  }
+  return contextMeter.normalizeContextSettings(raw);
+}
+
+function tabIdFromSender(sender) {
+  const tabId = sender?.tab?.id;
+  return Number.isInteger(tabId) && tabId >= 0 ? tabId : null;
+}
+
+function registerContextSettingsTab(sender) {
+  const tabId = tabIdFromSender(sender);
+  if (tabId !== null) contextSettingsSubscriberTabs.add(tabId);
+  return tabId;
+}
+
+async function broadcastContextSettings(settings, senderTabId) {
+  const targetTabs = new Set(contextSettingsSubscriberTabs);
+  if (senderTabId !== null) targetTabs.add(senderTabId);
+  if (!chrome?.tabs?.sendMessage || !targetTabs.size) return;
+  await Promise.all(
+    [...targetTabs].map(async (tabId) => {
+      try {
+        await chrome.tabs.sendMessage(tabId, {
+          type: 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED',
+          payload: { settings }
+        });
+      } catch {
+        // Closed or non-receiving tabs are ignored.
+      }
+    })
+  );
+}
+
+async function getLocalChatContextSettings(_payload = {}, sender = {}) {
+  await initializeStorageSecurity();
+  registerContextSettingsTab(sender);
+  const data = await chrome.storage.local.get({ [CONTEXT_SETTINGS_STORAGE_KEY]: null });
+  return { ok: true, settings: data?.[CONTEXT_SETTINGS_STORAGE_KEY] ?? null };
+}
+
+async function setLocalChatContextSettings(payload = {}, sender = {}) {
+  await initializeStorageSecurity();
+  const senderTabId = registerContextSettingsTab(sender);
+  const settings = validateContextSettingsForStorage(payload.settings);
+  await chrome.storage.local.set({ [CONTEXT_SETTINGS_STORAGE_KEY]: settings });
+  await broadcastContextSettings(settings, senderTabId);
+  return { ok: true, settings };
+}
+
+function validateObservedStatePart(value, label, pattern) {
+  const text = String(value || '');
+  if (!pattern.test(text)) throw new Error(`Observed context ${label} is invalid.`);
+  return text;
+}
+
+function contextObservedStorageKey(sender, payload, facetKey, sessionKey) {
+  const tabId = tabIdFromSender(sender);
+  const providerKey = validateObservedStatePart(payload.providerKey, 'provider', /^[a-z0-9_-]{1,40}$/);
+  const conversationFacet = validateObservedStatePart(payload[facetKey], 'conversation', /^[a-z0-9_]{1,80}$/);
+  const sessionId = validateObservedStatePart(payload[sessionKey], 'session', /^[A-Za-z0-9_-]{1,120}$/);
+  return `${CONTEXT_OBSERVED_STORAGE_PREFIX}:${tabId ?? 'no-tab'}:${providerKey}:${conversationFacet}:${sessionId}`;
+}
+
+function normalizeObservedStateRecord(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
+    throw new TypeError('Observed context record is invalid.');
+  }
+  for (const key of Object.keys(record)) {
+    if (!['baselineTokens', 'anchorMessageId', 'awaitingAnchor'].includes(key)) {
+      throw new Error(`Unknown observed context record field: ${key}`);
+    }
+  }
+  const normalized = contextMeter.normalizeObservedRecord(record);
+  if (!normalized) throw new Error('Observed context record is invalid.');
+  return normalized;
+}
+
+async function readContextObservedStorage(key) {
+  const session = chrome?.storage?.session;
+  if (!session?.get) return contextObservedMemory.get(key) || null;
+  const data = await session.get({ [key]: null });
+  return data?.[key] ?? null;
+}
+
+async function writeContextObservedStorage(key, record) {
+  const session = chrome?.storage?.session;
+  if (!session?.set) {
+    if (record) contextObservedMemory.set(key, record);
+    else contextObservedMemory.delete(key);
+    return;
+  }
+  if (record) await session.set({ [key]: record });
+  else if (session.remove) await session.remove(key);
+}
+
+async function getLocalChatContextObservedState(payload = {}, sender = {}) {
+  await initializeStorageSecurity();
+  const key = contextObservedStorageKey(sender, payload, 'conversationFacet', 'sessionId');
+  const raw = await readContextObservedStorage(key);
+  return { ok: true, record: raw ? contextMeter.normalizeObservedRecord(raw) : null };
+}
+
+async function setLocalChatContextObservedState(payload = {}, sender = {}) {
+  await initializeStorageSecurity();
+  const key = contextObservedStorageKey(sender, payload, 'conversationFacet', 'sessionId');
+  const record = normalizeObservedStateRecord(payload.record);
+  await writeContextObservedStorage(key, record);
+  return { ok: true, record };
+}
+
+async function migrateLocalChatContextObservedState(payload = {}, sender = {}) {
+  await initializeStorageSecurity();
+  const sourceKey = contextObservedStorageKey(sender, payload, 'fromConversationFacet', 'fromSessionId');
+  const targetKey = contextObservedStorageKey(sender, payload, 'toConversationFacet', 'toSessionId');
+  if (sourceKey === targetKey) return { ok: true, migrated: false };
+  const record = await readContextObservedStorage(sourceKey);
+  if (!record) return { ok: true, migrated: false };
+  const normalized = contextMeter.normalizeObservedRecord(record);
+  const target = await readContextObservedStorage(targetKey);
+  await writeContextObservedStorage(sourceKey, null);
+  if (target) return { ok: true, migrated: false };
+  await writeContextObservedStorage(targetKey, normalized);
+  return { ok: true, migrated: true };
+}
+
 async function getLocalChatContextEstimate(payload = {}) {
   const sessionId = String(payload.sessionId || '').trim();
   if (!sessionId) throw new Error('Session ID is required.');
@@ -730,6 +887,41 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_SETTINGS') {
+    getLocalChatContextSettings(message.payload || {}, sender)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'SET_LOCAL_CHAT_CONTEXT_SETTINGS') {
+    setLocalChatContextSettings(message.payload || {}, sender)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+    getLocalChatContextObservedState(message.payload || {}, sender)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+    setLocalChatContextObservedState(message.payload || {}, sender)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE') {
+    migrateLocalChatContextObservedState(message.payload || {}, sender)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE') {
     getLocalChatContextEstimate(message.payload || {})
       .then((result) => sendResponse(result))
@@ -751,6 +943,9 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
   initializeStorageSecurity().catch(() => {});
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   if (freshChat) chrome.tabs.onRemoved.addListener(freshChat.close);
+  if (chrome.tabs?.onRemoved?.addListener) {
+    chrome.tabs.onRemoved.addListener((tabId) => contextSettingsSubscriberTabs.delete(tabId));
+  }
 }
 
 if (typeof module !== 'undefined' && module.exports) {
@@ -782,6 +977,11 @@ if (typeof module !== 'undefined' && module.exports) {
     listLocalSidebarData,
     setActiveLocalChatSession,
     upsertLocalChatCompaction,
+    getLocalChatContextSettings,
+    setLocalChatContextSettings,
+    getLocalChatContextObservedState,
+    setLocalChatContextObservedState,
+    migrateLocalChatContextObservedState,
     getLocalChatContextEstimate,
     loadLocalChatExport,
     handleRuntimeMessage

@@ -304,12 +304,7 @@
     const records = new Map();
 
     function getStorage() {
-      if (storage) return storage;
-      try {
-        return typeof sessionStorage !== 'undefined' ? sessionStorage : null;
-      } catch {
-        return null;
-      }
+      return storage || null;
     }
 
     function persist() {
@@ -497,6 +492,7 @@
     evaluateContextUsage,
     formatEstimatedTokens,
     normalizeContextSettings,
+    normalizeObservedRecord,
     parseStoredContextSettings,
     resolveContextWindow,
     tryNormalizeContextSettings

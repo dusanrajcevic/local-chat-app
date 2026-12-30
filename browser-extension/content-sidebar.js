@@ -83,10 +83,8 @@
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
 
     const CONTEXT_METER_DEBOUNCE_MS = config.contextMeterDebounceMs;
-    const CONTEXT_SETTINGS_STORAGE_KEY = config.contextSettingsStorageKey;
     const CONTEXT_SETTINGS_MODAL_ID = config.contextSettingsModalId;
     const contextSuggestionTracker = LocalChatContextMeter.createSuggestionTracker();
-    const observedUsageTracker = LocalChatContextMeter.createObservedUsageTracker();
 
     let localSidebarSelectedFolderId = null;
     let localSidebarLastFetchAt = 0;
@@ -876,20 +874,58 @@
     `;
     }
 
-    function contextSettingsStorage() {
-      return chromeApi?.storage?.sync || chromeApi?.storage?.local || null;
+    function contextBackgroundMessage(type, payload = {}) {
+      if (!chromeApi?.runtime?.sendMessage) return Promise.resolve(null);
+      return chromeApi.runtime.sendMessage({ type, payload });
     }
 
-    function loadContextSettings() {
-      if (contextSettingsLoaded) return Promise.resolve(contextSettings);
+    async function loadObservedRecord(providerKey, conversationFacet, sessionId) {
+      try {
+        const response = await contextBackgroundMessage('GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', {
+          providerKey,
+          conversationFacet,
+          sessionId
+        });
+        if (!response?.ok) return null;
+        return LocalChatContextMeter.normalizeObservedRecord(response.record) || null;
+      } catch {
+        return null;
+      }
+    }
+
+    async function saveObservedRecord(providerKey, conversationFacet, sessionId, record) {
+      const normalized = LocalChatContextMeter.normalizeObservedRecord(record);
+      if (!normalized) return false;
+      try {
+        const response = await contextBackgroundMessage('SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', {
+          providerKey,
+          conversationFacet,
+          sessionId,
+          record: normalized
+        });
+        return Boolean(response?.ok);
+      } catch {
+        return false;
+      }
+    }
+
+    async function migrateObservedRecord(payload) {
+      try {
+        const response = await contextBackgroundMessage('MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', payload);
+        return Boolean(response?.ok && response.migrated);
+      } catch {
+        return false;
+      }
+    }
+
+    async function loadContextSettings() {
+      if (contextSettingsLoaded) return contextSettings;
       if (contextSettingsLoadPromise) return contextSettingsLoadPromise;
       contextSettingsLoadPromise = (async () => {
         try {
-          const storage = contextSettingsStorage();
-          if (storage?.get) {
-            const data = await storage.get({ [CONTEXT_SETTINGS_STORAGE_KEY]: null });
-            contextSettings = LocalChatContextMeter.parseStoredContextSettings(data?.[CONTEXT_SETTINGS_STORAGE_KEY]);
-          }
+          const response = await contextBackgroundMessage('GET_LOCAL_CHAT_CONTEXT_SETTINGS');
+          if (response && !response.ok) throw new Error(response.error || 'Could not load context settings.');
+          contextSettings = LocalChatContextMeter.parseStoredContextSettings(response?.settings ?? null);
         } catch {
           contextSettings = LocalChatContextMeter.normalizeContextSettings();
         }
@@ -898,6 +934,20 @@
         return contextSettings;
       })();
       return contextSettingsLoadPromise;
+    }
+
+    function applyContextSettingsUpdate(settings) {
+      try {
+        contextSettings = LocalChatContextMeter.normalizeContextSettings(settings);
+      } catch {
+        return false;
+      }
+      contextSettingsLoaded = true;
+      contextSettingsLoadPromise = null;
+      contextEstimateCacheKey = '';
+      applyContextEvaluation();
+      refreshContextUi();
+      return true;
     }
 
     function activeContextSessionId() {
@@ -950,7 +1000,7 @@
       if (!keepTarget) contextSuggestionTracker.dismiss(toKey, previousDismissal);
     }
 
-    function completePendingNewChatTransition(providerKey, sessionId, identity, turns) {
+    async function completePendingNewChatTransition(providerKey, sessionId, identity, turns) {
       if (!pendingNewChatTransition) return false;
       if (
         pendingNewChatTransition.sessionId !== sessionId ||
@@ -962,7 +1012,13 @@
       }
       const transition = pendingNewChatTransition;
       pendingNewChatTransition = null;
-      observedUsageTracker.migrateConversation(providerKey, transition.fromFacet, identity.facet, sessionId);
+      await migrateObservedRecord({
+        providerKey,
+        fromConversationFacet: transition.fromFacet,
+        toConversationFacet: identity.facet,
+        fromSessionId: sessionId,
+        toSessionId: sessionId
+      });
       migrateContextSuggestion(
         contextConversationKey(providerKey, transition.fromFacet, sessionId),
         contextConversationKey(providerKey, identity.facet, sessionId)
@@ -971,7 +1027,7 @@
       return true;
     }
 
-    function syncContextConversationState() {
+    async function syncContextConversationState() {
       const providerKey = providerInfo().key || 'unknown';
       const sessionId = activeContextSessionId();
       if (!sessionId) {
@@ -991,7 +1047,13 @@
             contextConversationKey(providerKey, identity.facet, lastContextActiveSessionId),
             conversationKey
           );
-          observedUsageTracker.migrateSession(providerKey, identity.facet, lastContextActiveSessionId, sessionId);
+          await migrateObservedRecord({
+            providerKey,
+            fromConversationFacet: identity.facet,
+            toConversationFacet: identity.facet,
+            fromSessionId: lastContextActiveSessionId,
+            toSessionId: sessionId
+          });
           contextEstimateCacheKey = '';
         }
       }
@@ -1003,9 +1065,13 @@
 
       if (!previous) {
         if (isNewChatIdentity(identity)) {
-          const existing = observedUsageTracker.get(providerKey, identity.facet, sessionId);
+          const existing = await loadObservedRecord(providerKey, identity.facet, sessionId);
           if (!existing) {
-            observedUsageTracker.resetForNewConversation({ providerKey, conversationFacet: identity.facet, sessionId });
+            await saveObservedRecord(providerKey, identity.facet, sessionId, {
+              baselineTokens: 0,
+              anchorMessageId: null,
+              awaitingAnchor: true
+            });
             contextSuggestionTracker.clear(conversationKey);
             contextEstimateCacheKey = '';
           }
@@ -1013,10 +1079,14 @@
       } else if (previous.key !== identity.key || previous.facet !== identity.facet) {
         if (isNewChatIdentity(previous) && isConcreteConversationIdentity(identity)) {
           pendingNewChatTransition = { fromFacet: previous.facet, toFacet: identity.facet, sessionId };
-          if (turns) completePendingNewChatTransition(providerKey, sessionId, identity, turns);
+          if (turns) await completePendingNewChatTransition(providerKey, sessionId, identity, turns);
         } else if (isNewChatIdentity(identity)) {
           pendingNewChatTransition = null;
-          observedUsageTracker.resetForNewConversation({ providerKey, conversationFacet: identity.facet, sessionId });
+          await saveObservedRecord(providerKey, identity.facet, sessionId, {
+            baselineTokens: 0,
+            anchorMessageId: null,
+            awaitingAnchor: true
+          });
           contextSuggestionTracker.clear(conversationKey);
           contextEstimateCacheKey = '';
         } else if (isConcreteConversationIdentity(identity)) {
@@ -1027,7 +1097,7 @@
           contextEstimateCacheKey = '';
         }
       } else if (isConcreteConversationIdentity(identity)) {
-        completePendingNewChatTransition(providerKey, sessionId, identity, turns);
+        await completePendingNewChatTransition(providerKey, sessionId, identity, turns);
       }
       lastProviderIdentity = identity;
     }
@@ -1274,10 +1344,10 @@
         contextEstimateSeq += 1;
         return contextEstimateState;
       }
-      syncContextConversationState();
+      await syncContextConversationState();
       const identity = currentProviderConversation();
 
-      const record = observedUsageTracker.get(providerKey, identity.facet, sessionId);
+      const record = await loadObservedRecord(providerKey, identity.facet, sessionId);
       const anchorMessageId = record && !record.awaitingAnchor ? record.anchorMessageId || '' : '';
       const cacheKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, anchorMessageId);
       if (
@@ -1308,6 +1378,7 @@
         anchorMessageId
       };
       if (switchingConversation) refreshContextUi();
+      const requestCacheKey = cacheKey;
 
       try {
         if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
@@ -1324,19 +1395,24 @@
           scheduleContextEstimateRefresh();
           return contextEstimateState;
         }
+        const latestRequestKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, anchorMessageId);
+        if (latestRequestKey !== requestCacheKey) {
+          scheduleContextEstimateRefresh();
+          return contextEstimateState;
+        }
         if (!response?.ok) throw new Error(response?.error || 'Could not estimate context.');
         const estimate = response.estimate;
         if (!estimate || estimate.sessionId !== sessionId) throw new Error('Context estimate response is invalid.');
 
         const wasAwaitingAnchor = Boolean(record?.awaitingAnchor);
-        let currentRecord = observedUsageTracker.get(providerKey, identity.facet, sessionId);
+        let currentRecord = record;
         if (currentRecord?.awaitingAnchor) {
-          currentRecord = observedUsageTracker.resolveAnchor(
-            providerKey,
-            identity.facet,
-            sessionId,
-            estimate.contextBoundaryMessageId
-          );
+          currentRecord = {
+            baselineTokens: currentRecord.baselineTokens,
+            anchorMessageId: estimate.contextBoundaryMessageId || null,
+            awaitingAnchor: false
+          };
+          await saveObservedRecord(providerKey, identity.facet, sessionId, currentRecord);
         }
         const observed = LocalChatContextMeter.estimateObservedUsage({ record: currentRecord, estimate });
         let observedTokens = observed.tokens;
@@ -1394,16 +1470,15 @@
       return contextEstimateTimer;
     }
 
-    function noteFreshProviderConversation({ sessionId, baselineTokens } = {}) {
+    async function noteFreshProviderConversation({ sessionId, baselineTokens } = {}) {
       const providerKey = providerInfo().key || 'unknown';
       const safeSessionId = String(sessionId || activeContextSessionId() || '');
       if (!safeSessionId) return false;
       const identity = currentProviderConversation();
-      observedUsageTracker.resetForFreshChat({
-        providerKey,
-        conversationFacet: identity.facet,
-        sessionId: safeSessionId,
-        baselineTokens: Number(baselineTokens) || 0
+      await saveObservedRecord(providerKey, identity.facet, safeSessionId, {
+        baselineTokens: Math.max(0, Math.round(Number(baselineTokens) || 0)),
+        anchorMessageId: null,
+        awaitingAnchor: true
       });
       contextSuggestionTracker.clear(contextConversationKey(providerKey, identity.facet, safeSessionId));
       contextEstimateCacheKey = '';
@@ -1528,10 +1603,12 @@
               reservePercent: readOptionalNumber('localChatContextReservePercent')
             };
             const validated = LocalChatContextMeter.normalizeContextSettings(next);
+            const response = await contextBackgroundMessage('SET_LOCAL_CHAT_CONTEXT_SETTINGS', {
+              settings: validated
+            });
+            if (!response?.ok) throw new Error(response?.error || 'Could not save context settings.');
             contextSettings = validated;
             contextSettingsLoaded = true;
-            const storage = contextSettingsStorage();
-            if (storage?.set) await storage.set({ [CONTEXT_SETTINGS_STORAGE_KEY]: contextSettings });
             contextEstimateCacheKey = '';
             cleanup(validated);
             applyContextEvaluation();
@@ -2660,10 +2737,19 @@
       contextSettingsLoaded = false;
       contextSettingsLoadPromise = null;
       contextSuggestionTracker.reset();
-      observedUsageTracker.resetForTest();
       lastContextActiveSessionId = '';
       lastProviderIdentity = null;
       pendingNewChatTransition = null;
+    }
+
+    const contextSettingsMessageListener = (message) => {
+      if (message?.type === 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED') {
+        applyContextSettingsUpdate(message.payload?.settings);
+      }
+      return false;
+    };
+    if (chromeApi?.runtime?.onMessage?.addListener) {
+      chromeApi.runtime.onMessage.addListener(contextSettingsMessageListener);
     }
 
     return {
