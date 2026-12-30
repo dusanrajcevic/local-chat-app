@@ -34,6 +34,8 @@
         "content-composer.js",
         "content-runtime.js",
         "content-compaction-workflow.js",
+        "fresh-chat-handoff.js",
+        "content-fresh-chat.js",
         "content.js"
       ],
       "css": ["content.css"],

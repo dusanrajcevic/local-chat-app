@@ -1,0 +1,139 @@
+(function exposeFreshChatBackground(root, factory) {
+  const api = factory();
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  if (root) root.LocalChatFreshChatBackground = api;
+})(globalThis, function createFreshChatBackgroundApi() {
+  'use strict';
+
+  function createFreshChatBackground({
+    registry,
+    destinationFor,
+    tabs,
+    getActive,
+    getExport,
+    activate,
+    timeout = 30_000
+  }) {
+    const transfers = new Map();
+
+    function finish(tabId, error) {
+      registry.discard(tabId);
+      const transfer = transfers.get(tabId);
+      if (!transfer) return;
+      transfers.delete(tabId);
+      clearTimeout(transfer.timer);
+      transfer.resolve(error ? { ok: false, error } : { ok: true });
+    }
+
+    function sourceDestination(sender) {
+      const destination = destinationFor({ href: sender?.url });
+      if (
+        !destination ||
+        sender.frameId !== 0 ||
+        !Number.isInteger(sender.tab?.id) ||
+        sender.origin !== new URL(destination).origin
+      ) {
+        throw new Error('This provider page does not support opening a fresh chat.');
+      }
+      return destination;
+    }
+
+    async function checkActive(expected) {
+      if ((await getActive()).sessionId !== expected) {
+        throw new Error('The active local session changed. Select the intended chat and prepare it again.');
+      }
+    }
+
+    async function prepare(payload, sender) {
+      sourceDestination(sender);
+      await checkActive(payload.expectedSessionId);
+      const { revision } = await getExport(payload.sessionId, 'prepare');
+      await checkActive(payload.expectedSessionId);
+      return { ok: true, revision };
+    }
+
+    async function open(payload, sender) {
+      const destination = sourceDestination(sender);
+      const { sessionId, revision, expectedSessionId } = payload;
+      if (!/^[a-f0-9]{64}$/.test(revision || '')) throw new Error('Prepare the continuation before opening it.');
+      await checkActive(expectedSessionId);
+      const { id: tabId } = await tabs.create({ url: 'about:blank', active: true, windowId: sender.tab.windowId });
+      registry.bind({ tabId, origin: sender.origin, destination, sessionId, revision });
+      const outcome = new Promise((resolve) => {
+        const timer = setTimeout(() => finish(tabId, 'The fresh chat did not become ready in time.'), timeout);
+        transfers.set(tabId, { resolve, timer, destination, expectedSessionId, sourceTabId: sender.tab.id });
+      });
+      try {
+        await tabs.update(tabId, { url: destination });
+      } catch {
+        finish(tabId, 'Could not open a fresh provider chat.');
+      }
+      return outcome;
+    }
+
+    async function receive(type, sender) {
+      const tabId = sender.tab?.id;
+      const transfer = transfers.get(tabId);
+      if (
+        !transfer ||
+        sender.frameId !== 0 ||
+        sender.url !== transfer.destination ||
+        sender.origin !== new URL(transfer.destination).origin
+      )
+        return { ok: false };
+
+      if (type === 'FRESH_CHAT_PROBE') {
+        if (!sender.documentId || !registry.peek(sender)) return { ok: false };
+        transfer.documentId ??= sender.documentId;
+        return { ok: transfer.documentId === sender.documentId };
+      }
+      if (!transfer.documentId || sender.documentId !== transfer.documentId) return { ok: false };
+      if (type === 'FRESH_CHAT_ABORT') {
+        finish(tabId, 'The destination composer was unavailable or changed. Check the fresh tab before sending.');
+        return { ok: true };
+      }
+
+      try {
+        if (type === 'FRESH_CHAT_CLAIM') {
+          const claim = registry.claim(sender);
+          if (!claim) return { ok: false };
+          transfer.claim = claim;
+          await checkActive(transfer.expectedSessionId);
+          const result = await getExport(claim.sessionId, claim.revision);
+          await checkActive(transfer.expectedSessionId);
+          if (transfers.get(tabId) !== transfer) return { ok: false };
+          return { ok: true, ...result };
+        }
+        if (!transfer.claim) return { ok: false };
+        const { sessionId, revision } = transfer.claim;
+        await checkActive(transfer.expectedSessionId);
+        const result = await getExport(sessionId, 'prepare');
+        if (result.revision !== revision) throw new Error('The continuation changed. Prepare it again.');
+        await checkActive(transfer.expectedSessionId);
+        if (transfers.get(tabId) !== transfer) return { ok: false };
+        if (type === 'FRESH_CHAT_VALIDATE') return { ok: true };
+        if (type === 'FRESH_CHAT_READY') {
+          if (sessionId !== transfer.expectedSessionId)
+            await activate({ sessionId, expectedSessionId: transfer.expectedSessionId });
+          finish(tabId);
+          return { ok: true };
+        }
+        return { ok: false };
+      } catch (error) {
+        finish(tabId, error.message);
+        return { ok: false };
+      }
+    }
+
+    function close(tabId) {
+      finish(tabId, 'The fresh chat was closed.');
+      for (const [destinationTabId, transfer] of transfers) {
+        if (transfer.sourceTabId === tabId) finish(destinationTabId, 'The source chat was closed.');
+      }
+    }
+
+    return { prepare, open, receive, close };
+  }
+
+  return { createFreshChatBackground };
+});

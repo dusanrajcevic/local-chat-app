@@ -130,6 +130,7 @@ let sidebarController = null;
 let composerController = null;
 let autosaveController = null;
 let compactionWorkflow = null;
+let freshChatController = null;
 
 function composerControllerOrNull() {
   return composerController || null;
@@ -345,6 +346,9 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   updateLoadPastControls,
   showToast,
   startCompaction: () => compactionWorkflow?.startCompaction?.(),
+  startFreshChat: () => freshChatController?.start(),
+  supportsFreshChat: () => Boolean(globalThis.LocalChatContentProviders?.freshChatDestination(location)),
+  isFreshChatRunning: () => freshChatController?.isRunning() || false,
   cancelCompaction: () => compactionWorkflow?.cancelCompaction?.() || false,
   clearCompactionStatus: () => compactionWorkflow?.clearStatus?.() || false,
   getCompactionState: () =>
@@ -417,7 +421,11 @@ autosaveController = LocalChatContentAutosave.createAutosaveController({
   cleanExtractedMessageText,
   shouldSkipExtractedMessageText,
   isCompactionProtocolText,
-  isCompactionProtocolContainer,
+  isCompactionProtocolContainer: (container, sender) =>
+    isCompactionProtocolContainer(container, sender) || freshChatController?.isRestoredTurn(container, sender),
+  freshComposerText: (input) => freshChatController?.freshComposerText(input),
+  captureFreshSubmission: (text, event) => freshChatController?.captureSubmission(text, event),
+  takeFreshSubmission: () => freshChatController?.takeFreshSubmission(),
   assistantContentSignature,
   hasStreamingMarker,
   sendLocalChatMessage,
@@ -442,7 +450,8 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
   findComposerContainer: findVisibleComposerContainer,
   restoreProtocolTurns: () =>
     compactionWorkflow.restoreProtocolTurns(LocalChatContentDom.compactionTurns(LocalChatContentCompaction)),
-  shouldHideMessageSaveTarget: (container, sender) => isCompactionProtocolContainer(container, sender),
+  shouldHideMessageSaveTarget: (container, sender) =>
+    isCompactionProtocolContainer(container, sender) || freshChatController?.isRestoredTurn(container, sender),
   showToast,
   removeLoadPastButtons,
   injectLoadPastButton,
@@ -539,5 +548,29 @@ if (typeof module !== 'undefined' && module.exports) {
     isCompactionProtocolText
   };
 } else {
-  startContentScriptRuntime();
+  freshChatController = globalThis.LocalChatFreshChatContent.createFreshChatController({
+    composer: composerController,
+    workflow: compactionWorkflow,
+    send: sendExtensionRuntimeMessage,
+    destinationFor: globalThis.LocalChatContentProviders.freshChatDestination,
+    splitRestoredContext: globalThis.LocalChatFreshChatHandoff.splitRestoredContext,
+    turns: () => LocalChatContentDom.providerTurns(),
+    inferSender,
+    extractUserText: (turn) => extractMessageTextFallback(turn, 'me', { ignoreSelection: true }),
+    normalizeText,
+    activeSessionId: () => sidebarController.getData().activeSessionId,
+    updateSession: (...args) => {
+      sidebarController.setActiveSessionFromExport(...args);
+      sidebarController.scheduleLocalSidebarRefresh(true);
+    },
+    isGenerating: () => autosaveController.hasVisibleGenerationStopControl(),
+    hasLoginForm: () =>
+      Array.from(
+        document.querySelectorAll('input[type="password"], input[autocomplete="username"], input[autocomplete="email"]')
+      ).some(isVisibleElement),
+    showToast
+  });
+  document.addEventListener('input', (event) => freshChatController.observeComposerInput(event.target), true);
+  autosaveController.installOutgoingPromptAutoSave();
+  freshChatController.receive().finally(startContentScriptRuntime);
 }

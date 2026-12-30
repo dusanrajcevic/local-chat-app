@@ -86,6 +86,19 @@ async function waitForCompactionPhase(page, phase, timeout = 15_000) {
   return page.locator(`[data-local-compaction-phase="${phase}"]`).waitFor({ timeout });
 }
 
+async function waitForFreshReview(freshPage, providerPage, freshFailures) {
+  const freshReady = freshPage.getByRole('status').filter({ hasText: 'Ready to review' });
+  try {
+    await freshReady.waitFor({ timeout: 10_000 });
+  } catch (error) {
+    const readStatus = (page) => page.locator('.local-chat-fresh-status').allTextContents();
+    throw new Error(
+      `Fresh chat failed at ${freshPage.url()}: ${[...(await readStatus(freshPage)), ...(await readStatus(providerPage)), ...freshFailures].join(' ')}`,
+      { cause: error }
+    );
+  }
+}
+
 async function assertNoCompactedChild(baseUrl, parentId) {
   const parent = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(parentId)}`);
   assert.equal(parent.kind, 'normal');
@@ -379,8 +392,29 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
     assert.equal(responseHasProtocolText(child, PROTOCOL_MARKERS), false);
 
-    await providerPage.locator('#prompt-textarea').fill('Continue after compacting the conversation.');
-    await providerPage.locator('#send-button').click();
+    const sourceDraft = 'A source draft to keep while continuing elsewhere.';
+    await input.fill(sourceDraft);
+    const expectedFresh = await apiJson(baseUrl, `/api/sessions/${childId}/export`);
+    providerPage.once('dialog', (dialog) => dialog.accept());
+    const freshPagePromise = context.waitForEvent('page');
+    await providerPage.locator('[data-local-sidebar-fresh-chat]').click();
+    const freshPage = await freshPagePromise;
+    const freshFailures = monitorBrowserFailures(freshPage);
+    await waitForFreshReview(freshPage, providerPage, freshFailures);
+    const freshInput = freshPage.locator('#prompt-textarea');
+    assert.equal(freshPage.url(), 'https://chatgpt.com/?temporary-chat=true');
+    assert.equal(await freshInput.inputValue(), expectedFresh.text);
+    assert.equal(await freshPage.evaluate(() => document.activeElement.id), 'prompt-textarea');
+    assert.equal(await freshPage.locator('[data-message-author-role]').count(), 0);
+    assert.equal(providerPage.url(), PROVIDER_URL);
+    assert.equal(await input.inputValue(), sourceDraft);
+    assert.equal(
+      await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()),
+      submittedHandoffRequest
+    );
+    assert.deepEqual((await apiJson(baseUrl, `/api/sessions/${childId}`)).messages, child.messages);
+    await freshInput.fill(`${expectedFresh.text}\n\nContinue after compacting the conversation.`);
+    await freshPage.locator('#send-button').click();
 
     child = await pollUntil(
       () => apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}`),
@@ -392,7 +426,17 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       child.messages.slice(-2).map((message) => message.sender),
       ['me', 'bot']
     );
-    assert.match(child.messages.at(-2).text, /Continue after compacting/);
+    assert.equal(child.messages.length, 6);
+    assert.equal(child.messages.at(-2).text, 'Continue after compacting the conversation.');
+    assert.equal(await freshPage.locator('[data-message-author-role="user"]').count(), 1);
+    assert.equal(await freshPage.locator('[data-message-author-role="assistant"]').count(), 1);
+    assert.equal(
+      await freshPage.locator('[data-message-author-role="user"] [data-testid="message-content"]').textContent(),
+      `${expectedFresh.text}\n\nContinue after compacting the conversation.`
+    );
+    assert.deepEqual(freshFailures, []);
+    await freshPage.close();
+    await input.fill('');
     assert.match(child.messages.at(-1).text, /Continuation response/);
     assert.equal(parent.messages.length, 10);
     assert.deepEqual(
@@ -551,6 +595,25 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     await localPage.close();
     await exerciseLoadPast(context, baseUrl, cancelledParent.id, parent, childId);
+
+    const freshParent = await createSourceSession(baseUrl, 'Fresh compaction source', 'Fresh');
+    await activateSourceSession(baseUrl, providerPage, freshParent.id);
+    await providerPage.evaluate(() => window.__localChatE2E.setMode('valid'));
+    const newContinuationPage = context.waitForEvent('page');
+    await providerPage.locator('[data-local-sidebar-fresh-chat]').click();
+    const committedFreshPage = await newContinuationPage;
+    const committedFreshFailures = monitorBrowserFailures(committedFreshPage);
+    await waitForFreshReview(committedFreshPage, providerPage, committedFreshFailures);
+    const committedParent = await apiJson(baseUrl, `/api/sessions/${freshParent.id}`);
+    assert.equal(committedParent.messages.length, 8);
+    assert.ok(committedParent.compactedSessionId);
+    assert.equal((await apiJson(baseUrl, '/api/active-session')).sessionId, committedParent.compactedSessionId);
+    const committedExport = await apiJson(baseUrl, `/api/sessions/${committedParent.compactedSessionId}/export`);
+    assert.equal(await committedFreshPage.locator('#prompt-textarea').inputValue(), committedExport.text);
+    assert.equal(await committedFreshPage.locator('[data-message-author-role]').count(), 0);
+    assert.equal(providerPage.url(), PROVIDER_URL);
+    assert.deepEqual(committedFreshFailures, []);
+    await committedFreshPage.close();
 
     assert.deepEqual(providerFailures, [], `Provider browser failures:\n${providerFailures.join('\n')}`);
     assert.deepEqual(localFailures, [], `Local app browser failures:\n${localFailures.join('\n')}`);

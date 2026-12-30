@@ -90,7 +90,21 @@
     return { name: adapter.name, key: adapter.key };
   }
 
+  function freshChatDestination(locationLike) {
+    let url;
+    try {
+      url = new URL(locationLike.href);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
+    const paths = adapterForHostname(url.hostname).freshChatPaths;
+    if (!paths || !Object.hasOwn(paths, url.hostname)) return null;
+    return new URL(paths[url.hostname], url.origin).href;
+  }
+
   return {
+    freshChatDestination,
     adapters,
     adapterForHostname,
     adapterForLocation,

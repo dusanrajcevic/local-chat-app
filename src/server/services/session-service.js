@@ -1,4 +1,5 @@
 const fs = require('fs/promises');
+const { createHash } = require('node:crypto');
 const path = require('path');
 const {
   DATA_DIR,
@@ -233,10 +234,20 @@ async function getSessionExport(sessionId, options = {}) {
       return buildSessionExportResponse(parent, parentFound.dateDir, parentFound.trashed, { scope: 'archive' });
     }
 
-    return buildSessionExportResponse(session, found.dateDir, found.trashed, {
+    const result = buildSessionExportResponse(session, found.dateDir, found.trashed, {
       scope,
       ...(session.kind === 'compacted' ? { parent } : {})
     });
+    if (options.handoff === undefined) return result;
+    if (found.trashed || parentFound?.trashed || scope !== 'continuation' || !result.text) {
+      throw appError(409, 'This conversation is unavailable for continuation.');
+    }
+    const revision = createHash('sha256')
+      .update(JSON.stringify([session, result]))
+      .digest('hex');
+    if (options.handoff === 'prepare') return { revision };
+    if (options.handoff !== revision) throw appError(409, 'The continuation changed. Prepare it again.');
+    return { ...result, revision };
   });
 }
 

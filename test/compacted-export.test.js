@@ -590,3 +590,18 @@ for (const version of [1, 2]) {
     }
   });
 }
+
+test('fresh handoff preparation returns only a revision and an old revision cannot fetch updated context', async () => {
+  const { parent, child } = await createV2Conversation('Fresh handoff revision');
+  const prepared = await getSessionExport(child.id, { handoff: 'prepare' });
+  assert.deepEqual(Object.keys(prepared), ['revision']);
+  assert.match(prepared.revision, /^[a-f0-9]{64}$/);
+  const ordinary = await getSessionExport(child.id);
+  assert.deepEqual(await getSessionExport(child.id, { handoff: prepared.revision }), {
+    ...ordinary,
+    ...prepared
+  });
+  await addMessage(parent.id, { sender: 'me', text: 'A newer message changes the continuation revision.' });
+  await assert.rejects(getSessionExport(child.id, { handoff: prepared.revision }), /continuation changed/i);
+  assert.notEqual((await getSessionExport(child.id, { handoff: 'prepare' })).revision, prepared.revision);
+});

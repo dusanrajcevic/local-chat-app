@@ -110,7 +110,9 @@ For multiple requests, review the provider, message range and estimated request 
 
 After all batches pass validation, Local Chat creates or updates one compacted child and opens it locally. The parent keeps the complete transcript. The child contains the expandable **Compacted context** with covered and retained message counts and expandable memory sections, followed by the recent exchanges and later arrivals. Export and Load past conversations use the same deterministic context: continuation instructions, the validated summary, and retained parent messages from the verified cutoff without dropping repeated text. Stale coverage is rejected explicitly. Copy entire chat and Load past never insert oversize context silently: Load past explains the measured size, offers a context-budget adjustment, and keeps a non-empty draft unchanged.
 
-**Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context. Start a fresh provider chat to use a new history.
+**Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context.
+
+Use **Compact & Continue** to prepare the same local continuation in a fresh tab on the same provider. When the composer says **Ready to review**, review the context, add your question on a new line, and send it yourself. With autosave enabled, Local Chat saves the new question and completed reply without duplicating the restored context. If you edit the context before sending, Local Chat asks which new text to save. If the transfer fails, retry with the committed context or use **Copy context** or **Load past conversations** in an empty chat.
 
 ## Security model
 

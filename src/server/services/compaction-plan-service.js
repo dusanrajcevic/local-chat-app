@@ -88,6 +88,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
         estimates: result.estimates,
         previousMemory: result.previousSummary?.memory ?? null,
         nextBatch: null,
+        ...(child && !rebuildRequired ? { continuationSessionId: child.id } : {}),
         ...(rebuildRequired && result.reason === 'no_eligible_messages' ? { continuationSessionId: parent.id } : {}),
         rebuildRequired
       };

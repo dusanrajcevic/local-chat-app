@@ -452,11 +452,11 @@
       return removed;
     }
 
-    async function waitForComposerInput(timeoutMs = config.composerReadyTimeoutMs) {
+    async function waitForComposerInput(timeoutMs = config.composerReadyTimeoutMs, { fresh = false } = {}) {
       const startedAt = Date.now();
 
       while (Date.now() - startedAt < timeoutMs) {
-        const input = chooseComposerInput();
+        const input = fresh ? freshComposerInput() : chooseComposerInput();
         if (input && document.documentElement.contains(input) && isLikelyComposerInput(input)) {
           return input;
         }
@@ -698,6 +698,9 @@
       let budgetTokens = normalizeBudgetTokens(requestedBudget);
       let measurement = measureSerializedContext(text, { budgetTokens });
       if (measurement.fitsBudget) return measurement;
+      if (options.allowBudgetAdjustment === false) {
+        throw new Error('The continuation exceeds the context budget.');
+      }
 
       const adjusted = requestContextBudgetAdjustment
         ? await requestContextBudgetAdjustment({ measurement, text })
@@ -727,6 +730,14 @@
       return String(input.innerText ?? input.textContent ?? '');
     }
 
+    function freshComposerInput() {
+      const inputs = composerInputs(document, { visibleOnly: true });
+      if (inputs.length > 1) throw new Error('The fresh page has more than one possible composer.');
+      if (!inputs.length || inputs[0].readOnly || inputs[0].closest('[aria-readonly="true"], [aria-busy="true"]'))
+        return null;
+      return inputs[0];
+    }
+
     function checkContinuationComposer(input, composer, inserted = false) {
       const inputs = composerInputs(composer, { visibleOnly: true });
       if (
@@ -735,6 +746,7 @@
         inputs.length !== 1 ||
         inputs[0] !== input ||
         input.readOnly ||
+        isDisabledControl(input) ||
         input.closest('[aria-readonly="true"], [aria-busy="true"]')
       ) {
         throw new Error('The composer changed or is not ready. Open an idle textbox and try again.');
@@ -764,6 +776,7 @@
       checkContinuationComposer(input, composer);
       await ensureSerializedContextFits(text, options);
       await sleep(config.composerClearSettleMs);
+      await options.validate?.();
       const checkEmpty = () => {
         options.checkCurrent?.();
         checkContinuationComposer(input, composer);
@@ -772,6 +785,7 @@
       input.focus();
       checkEmpty();
       if (document.activeElement !== input) throw new Error('Could not focus the composer.');
+      options.beforeInsert?.();
       insertContinuation(input, text, checkEmpty);
       // Controlled editors may truncate, rerender or convert the paste after the input event.
       await sleep(config.continuationSettleMs);
@@ -1418,6 +1432,9 @@
       loadContinuation,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,
+      rawComposerText,
+      checkContinuationComposer,
+      freshComposerInput,
       renderLocalChatList,
       debounce,
       requestLocalChatSearch,

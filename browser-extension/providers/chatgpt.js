@@ -11,6 +11,10 @@
   return {
     key: 'chatgpt',
     name: 'ChatGPT',
+    freshChatPaths: Object.freeze({
+      'chatgpt.com': '/?temporary-chat=true',
+      'chat.openai.com': '/?temporary-chat=true'
+    }),
     hostIncludes: ['chatgpt.com', 'chat.openai.com'],
     turnContainerSelectors: [
       '[data-testid^="conversation-turn"]',

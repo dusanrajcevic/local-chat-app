@@ -11,6 +11,7 @@
   return {
     key: 'deepseek',
     name: 'DeepSeek',
+    freshChatPaths: Object.freeze({ 'chat.deepseek.com': '/' }),
     hostIncludes: ['chat.deepseek.com'],
     turnContainerSelectors: ['.ds-message', 'section.chat-message', '.chat-message', '[class*="chat-message" i]'],
     roleContainerSelectors: ['[data-message-author-role]'],

@@ -19,3 +19,11 @@ Keep Compact only. Add a separate sidebar action that prepares a fresh conversat
 - Exercise ChatGPT, Claude, Gemini and DeepSeek adapter fixtures, including unsupported navigation. Test wrong tab, reused token, reload, worker restart, delayed composer, edited draft and manual fallback.
 - Extend Chromium E2E through a second conversation and the next saved exchange. Assert no duplicate summary, no automatic submission and an intact source tab.
 - Run `node --test test/content-*.test.js test/extension-*.test.js` and `npm run test:compaction-e2e`. Record live-provider checks separately.
+
+## Implementation notes
+
+The worker binds the continuation revision to the destination tab and document. It retains transfer metadata for up to 30 seconds. Closing either tab, reloading the destination after it identifies itself, or restarting the worker invalidates the transfer. The ChatGPT adapter retains the extension's temporary-chat setting in the fresh destination. Other adapters use their exact new-chat URLs.
+
+The destination verifies the export before insertion and checks the revision again before activating the local continuation. The first submitted provider turn is excluded from manual capture. Autosave archives only the confirmed new portion after the provider renders the user turn, then uses the existing completed-assistant response checks. Edited context needs explicit confirmation of the new text to save.
+
+Verification passed with 187 focused extension tests, 496 Node tests, Playwright smoke, Chromium extension compaction E2E, and packaged Electron smoke. The Chromium fixture covers a new compaction, reuse of committed context, and the next saved exchange. Live provider navigation remains unverified.

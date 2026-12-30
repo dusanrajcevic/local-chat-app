@@ -68,6 +68,8 @@ The extension is split into:
 - `compaction-prompt-v2.js`: shared, dependency-free V2 prompt serializer used by both the extension protocol and server planner token accounting, including escaped data blocks, structured previous memory, instructions, request ID, and optional requested summary token target;
 - `content-compaction.js`: versioned provider compaction prompt/response contracts for V1 and V2, request-ID generation, strict matching-envelope parsing with V2 structured-memory and duplicate-property validation, and local API payload conversion;
 - `content-compaction-workflow.js`: V2 Compact orchestration across planning, guarded composer sends, stable response validation, intermediate batches, one final commit, conditional activation and protocol-turn hiding;
+- `background-fresh-chat.js` and `fresh-chat-handoff.js`: expiring worker-local transfer bindings and revision checks for fresh provider destinations;
+- `content-fresh-chat.js`: fresh composer review flow, manual fallback, and first-submission capture coordinated with autosave;
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
 - `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
 - `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, and session-selection behavior;

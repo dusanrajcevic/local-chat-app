@@ -541,6 +541,10 @@
     }
 
     function scheduleOutgoingDomSaveIfNeeded() {
+      const fresh = deps.takeFreshSubmission?.();
+      if (fresh?.text && isAutoSendEnabled()) {
+        queueUserTextSave(fresh.text, 'fresh-chat', fresh.target);
+      }
       if (!isAutoSendEnabled()) return;
       if (!outgoingDomSaveArmedAt) return;
       if (Date.now() - outgoingDomSaveArmedAt > config.outgoingDomSaveArmWindowMs) {
@@ -581,9 +585,20 @@
       );
     }
 
-    function queueOutgoingPromptSave(rawText, trigger = 'submit') {
+    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null) {
+      const restored = deps.captureFreshSubmission?.(rawText, event);
+      if (restored?.skip) {
+        resetComposerSnapshot();
+        return;
+      }
       const text = normalizeText(rawText) || recentComposerSnapshotText();
       const saveTarget = currentLocalChatTarget();
+      if (restored) {
+        resetComposerSnapshot();
+        outgoingDomSaveArmedAt = 0;
+        if (isAutoSendEnabled()) armAssistantAutoSave('fresh-chat', restored.target);
+        return;
+      }
 
       if (text) removeEmptyChatOnlyButtons();
       if (text && isCompactionProtocolText(text)) {
@@ -601,6 +616,10 @@
         return;
       }
 
+      queueUserTextSave(text, trigger, saveTarget);
+    }
+
+    function queueUserTextSave(text, trigger, saveTarget) {
       const provider = providerInfo();
       if (wasOutgoingUserAutoSaved(provider.key, text)) return;
 
@@ -651,8 +670,9 @@
       const sendButton = findSendButtonNear(input);
       if (sendButton && isDisabledControl(sendButton)) return;
 
-      const text = textFromComposer(composer, input) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'enter');
+      const text =
+        deps.freshComposerText?.(input) ?? (textFromComposer(composer, input) || recentComposerSnapshotText());
+      queueOutgoingPromptSave(text, 'enter', event);
     }
 
     function handleOutgoingSubmitButton(event) {
@@ -665,8 +685,8 @@
       const composer = findComposerContainerNear(button);
       if (!composer) return;
 
-      const text = textFromComposer(composer) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'send-button');
+      const text = deps.freshComposerText?.() ?? (textFromComposer(composer) || recentComposerSnapshotText());
+      queueOutgoingPromptSave(text, 'send-button', event);
     }
 
     function handleOutgoingFormSubmit(event) {
@@ -674,8 +694,9 @@
       if (!form?.matches?.('form')) return;
 
       const text =
-        textFromComposer(form, findComposerInputFromTarget(document.activeElement)) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'form-submit');
+        deps.freshComposerText?.() ??
+        (textFromComposer(form, findComposerInputFromTarget(document.activeElement)) || recentComposerSnapshotText());
+      queueOutgoingPromptSave(text, 'form-submit', event);
     }
 
     function installOutgoingPromptAutoSave() {

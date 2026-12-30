@@ -2,7 +2,16 @@ let localApiConfig;
 if (typeof module !== 'undefined' && module.exports) {
   localApiConfig = require('./local-api');
 } else {
-  globalThis.importScripts('local-api.js');
+  globalThis.importScripts(
+    'local-api.js',
+    'providers/chatgpt.js',
+    'providers/claude.js',
+    'providers/deepseek.js',
+    'providers/gemini.js',
+    'content-providers.js',
+    'fresh-chat-handoff.js',
+    'background-fresh-chat.js'
+  );
   localApiConfig = globalThis.LocalChatApiConfig;
 }
 
@@ -547,8 +556,49 @@ async function loadLocalChatExport(payload = {}) {
   };
 }
 
+async function getFreshChatExport(sessionId, handoff) {
+  if (typeof sessionId !== 'string' || !sessionId) throw new Error('Session ID is required.');
+  const { localAppUrl } = await getSettings();
+  return fetchJson(
+    `${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/export?handoff=${encodeURIComponent(handoff)}`
+  );
+}
+
+const freshChat = globalThis.LocalChatFreshChatBackground?.createFreshChatBackground({
+  registry: globalThis.LocalChatFreshChatHandoff?.createHandoffRegistry({
+    isAllowedDestination: (url) => globalThis.LocalChatContentProviders.freshChatDestination(url) === url.href
+  }),
+  destinationFor: globalThis.LocalChatContentProviders?.freshChatDestination,
+  tabs: typeof chrome !== 'undefined' ? chrome.tabs : null,
+  getActive: async () => getActiveSession((await getSettings()).localAppUrl),
+  getExport: getFreshChatExport,
+  activate: setActiveLocalChatSession
+});
+
 function handleRuntimeMessage(message, sender, sendResponse) {
   if (!message) return false;
+
+  if (
+    freshChat &&
+    [
+      'FRESH_CHAT_PREPARE',
+      'FRESH_CHAT_OPEN',
+      'FRESH_CHAT_PROBE',
+      'FRESH_CHAT_CLAIM',
+      'FRESH_CHAT_VALIDATE',
+      'FRESH_CHAT_READY',
+      'FRESH_CHAT_ABORT'
+    ].includes(message.type)
+  ) {
+    const operation =
+      message.type === 'FRESH_CHAT_PREPARE'
+        ? freshChat.prepare(message.payload || {}, sender)
+        : message.type === 'FRESH_CHAT_OPEN'
+          ? freshChat.open(message.payload || {}, sender)
+          : freshChat.receive(message.type, sender);
+    operation.then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
 
   if (message.type === 'PAIR_LOCAL_CHAT_APP') {
     pairLocalChatApp(message.payload || {})
@@ -679,6 +729,7 @@ function handleRuntimeMessage(message, sender, sendResponse) {
 if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
   initializeStorageSecurity().catch(() => {});
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+  if (freshChat) chrome.tabs.onRemoved.addListener(freshChat.close);
 }
 
 if (typeof module !== 'undefined' && module.exports) {

@@ -129,6 +129,15 @@
         const conversation = document.querySelector('#conversation');
         const input = document.querySelector('#prompt-textarea');
         const sendButton = document.querySelector('#send-button');
+        const fresh = location.pathname === '/';
+        if (fresh) {
+          conversation.replaceChildren();
+          // Model providers which render the composer after their initial page load.
+          input.hidden = true;
+          setTimeout(() => {
+            input.hidden = false;
+          }, 600);
+        }
         let turn = 2;
         let mode = 'valid';
         let lastHandoffRequest = '';
@@ -260,7 +269,8 @@
             return;
           }
 
-          setTimeout(() => appendTurn('bot', `Continuation response for: ${text}`), 80);
+          const question = fresh ? text.split('===== END PREVIOUS CONVERSATION CONTEXT =====').at(-1).trim() : text;
+          setTimeout(() => appendTurn('bot', `Continuation response for: ${question}`), 80);
         });
 
         window.__localChatE2E = {

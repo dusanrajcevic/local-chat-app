@@ -60,6 +60,9 @@
     const updateLoadPastControls = deps.updateLoadPastControls || (() => {});
     const showToast = deps.showToast || (() => {});
     const startCompaction = deps.startCompaction || createNoopDependency('startCompaction');
+    const startFreshChat = deps.startFreshChat || (() => {});
+    const supportsFreshChat = deps.supportsFreshChat || (() => false);
+    const isFreshChatRunning = deps.isFreshChatRunning || (() => false);
     const cancelCompaction = deps.cancelCompaction || (() => false);
     const clearCompactionStatus = deps.clearCompactionStatus || (() => false);
     const getCompactionState =
@@ -889,10 +892,12 @@
   `;
 
       // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const activeControl = panel.ownerDocument?.activeElement;
+      const restoreFreshFocus = activeControl?.matches?.('[data-local-sidebar-fresh-chat]');
       const restoreCompactFocus =
         panel.contains?.(panel.ownerDocument?.activeElement) &&
         panel.ownerDocument.activeElement?.closest?.(
-          '[data-local-sidebar-cancel-compaction], [data-local-sidebar-dismiss-compaction], [data-local-sidebar-compact]'
+          '[data-local-sidebar-cancel-compaction], [data-local-sidebar-dismiss-compaction], [data-local-sidebar-compact], [data-local-sidebar-fresh-chat]'
         );
       const panelScrollTop = panel.scrollTop;
       const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
@@ -919,7 +924,8 @@
       <div class="local-chat-sidebar-section-row">
         <div class="local-chat-sidebar-section-title">Local chats</div>
         <div class="local-chat-sidebar-section-actions">
-          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
+          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
+          ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-fresh-chat${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Compact &amp; Continue</button>` : ''}
           <button type="button" class="local-chat-sidebar-new" data-local-sidebar-new title="Create a new local chat session">New chat</button>
         </div>
       </div>
@@ -931,9 +937,12 @@
       if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
       if (panelScrollTop) panel.scrollTop = panelScrollTop;
       if (restoreCompactFocus) {
-        panel
-          .querySelector('[data-local-sidebar-cancel-compaction], [data-local-sidebar-compact]:enabled')
-          ?.focus({ preventScroll: true });
+        const action = restoreFreshFocus ? '[data-local-sidebar-fresh-chat]' : '[data-local-sidebar-compact]';
+        const restore =
+          panel.querySelector('[data-local-sidebar-cancel-compaction]') ||
+          panel.querySelector(`${action}:enabled`) ||
+          panel.querySelector('[data-local-sidebar-refresh]');
+        restore?.focus({ preventScroll: true });
       }
     }
 
@@ -1670,11 +1679,21 @@
         return;
       }
 
+      const freshButton = event.target?.closest?.('[data-local-sidebar-fresh-chat]');
+      if (freshButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (freshButton.disabled || isCompactionRunning() || isFreshChatRunning()) return;
+        freshButton.disabled = true;
+        Promise.resolve(startFreshChat()).finally(() => scheduleLocalSidebarRefresh(true));
+        return;
+      }
+
       const compactButton = event.target?.closest?.('[data-local-sidebar-compact]');
       if (compactButton) {
         event.preventDefault();
         event.stopPropagation();
-        if (compactButton.disabled || isCompactionRunning()) return;
+        if (compactButton.disabled || isCompactionRunning() || isFreshChatRunning()) return;
         compactButton.disabled = true;
         Promise.resolve(startCompaction())
           .catch(() => {})

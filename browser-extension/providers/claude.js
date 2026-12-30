@@ -11,6 +11,7 @@
   return {
     key: 'claude',
     name: 'Claude',
+    freshChatPaths: Object.freeze({ 'claude.ai': '/new' }),
     hostIncludes: ['claude.ai'],
     turnContainerSelectors: ['[role="article"]', 'article'],
     actionBarSelectors: ['[data-cds="MessageActions"]', '[role="toolbar"][aria-label="Message actions" i]'],

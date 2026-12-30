@@ -144,7 +144,7 @@ function registerSessionRoutes(app) {
   app.get(
     '/api/sessions/:sessionId/export',
     asyncRoute(async (req, res) => {
-      res.json(await getSessionExport(req.params.sessionId, { scope: req.query.scope }));
+      res.json(await getSessionExport(req.params.sessionId, { scope: req.query.scope, handoff: req.query.handoff }));
     })
   );
 

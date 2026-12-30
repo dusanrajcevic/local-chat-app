@@ -342,8 +342,11 @@
         const detail = 'No older exchanges are eligible. Nothing was sent.';
         setState('complete', { ...expected, detail });
         showToast(detail);
-        return { ok: true, noop: true, sessionId };
+        return run.fresh
+          ? { ok: true, noop: true, sessionId: plan.continuationSessionId || sessionId, sourceSessionId: sessionId }
+          : { ok: true, noop: true, sessionId };
       }
+      if (run.fresh) checkComposer();
       run.expiresAt = Date.parse(plan.expiresAt);
       checkRun(run);
       const start = plan.nextBatch.startIndex;
@@ -394,6 +397,10 @@
       assertConversationUnchanged(expected);
       const compactedSessionId = persisted.sessionId;
       if (!compactedSessionId) throw new Error('Local Chat App did not return the compacted session ID.');
+      if (run.fresh) {
+        setState('complete', { requestId: plan.requestId, sessionId: compactedSessionId });
+        return { ok: true, sessionId: compactedSessionId, sourceSessionId: sessionId };
+      }
       setState('activating', { ...expected, sessionId: compactedSessionId });
       if (compactedSessionId !== sessionId) {
         await sendCheckedRuntimeMessage('SET_ACTIVE_LOCAL_CHAT_SESSION', {
@@ -420,7 +427,7 @@
       if (!target?.sessionId) throw new Error('Open a local chat session before compacting this conversation.');
       if (hasGeneratingAssistant())
         throw new Error('Wait for the current assistant response to finish before compacting.');
-      checkComposer();
+      if (!run.fresh) checkComposer();
       run.expected = {
         sessionId: target.sessionId,
         providerKey: providerInfo().key,
@@ -437,12 +444,12 @@
       }
     }
 
-    function startCompaction() {
+    function startCompaction({ fresh = false } = {}) {
       if (activePromise || RUNNING_PHASES.has(state.phase)) {
         return Promise.reject(new Error('A compaction is already in progress.'));
       }
 
-      const run = { cancelled: false };
+      const run = { cancelled: false, fresh };
       activeRun = run;
       activePromise = runCompaction(run)
         .catch((error) => {

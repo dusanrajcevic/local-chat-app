@@ -11,6 +11,7 @@
   return {
     key: 'gemini',
     name: 'Gemini',
+    freshChatPaths: Object.freeze({ 'gemini.google.com': '/app' }),
     hostIncludes: ['gemini.google.com'],
     turnContainerSelectors: ['article'],
     roleContainerSelectors: [],

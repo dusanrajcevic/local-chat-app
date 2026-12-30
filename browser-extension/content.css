@@ -1146,3 +1146,25 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
     animation: none;
   }
 }
+
+.local-chat-fresh-status {
+  position: fixed;
+  z-index: 2147483646;
+  inset: auto 1rem 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: fit-content;
+  max-width: calc(100vw - 2rem);
+  padding: 0.75rem;
+  border: 1px solid #64748b;
+  border-radius: 0.5rem;
+  background: #172033;
+  color: #fff;
+}
+
+.local-chat-fresh-status button {
+  padding: 0.25rem 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+}

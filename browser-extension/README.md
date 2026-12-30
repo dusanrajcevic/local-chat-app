@@ -59,6 +59,14 @@ Internal requests and replies are hidden and excluded from manual Save, autosave
 
 Load past conversations inserts the server's continuation export text without sending it. The final serialized text is measured before insertion; when it exceeds the context budget, Local Chat explains the estimated size and offers to raise the budget instead of dropping required context. Resolve drafts and attachments first. Both Load past and sidebar selection verify the complete inserted text before changing the active save target. A cancelled load, stale export, or partial paste leaves the selection unchanged. If activation cannot be confirmed, check the textbox and active chat before sending. Local Chat leaves the textbox intact so you can recover any edits.
 
+### Compact & Continue
+
+Choose **Compact & Continue** to open a fresh chat with the same provider and local continuation. When older exchanges qualify, the compaction requests run in the source tab and need an idle composer. When no exchanges qualify, confirm reuse of the existing context. The source tab stays open and any existing draft stays where it is.
+
+The new tab waits for one empty composer. Review the restored text when **Ready to review** appears, append your question on a new line, and send it yourself. Autosave excludes the exact restored prefix and saves the new question and completed reply locally. If you edit the restored text, enter just the new question when prompted, or leave the prompt blank to save only the reply.
+
+The transfer expires after 30 seconds. A closed tab, changed local session, redirected page or unavailable composer can interrupt the transfer. From the source tab, retry **Compact & Continue** to reuse the committed result, choose **Copy context**, or use **Load past conversations** in a fresh provider chat.
+
 ## Provider diagnostics
 
 Open a supported provider chat and choose **Diagnose page** from the extension popup. The report shows the detected adapter, selector hit counts, message-level copy controls, discovered/extractable message counts, inferred user/assistant coverage, streaming markers, and warnings. It intentionally does not return message text, chat titles, or the current page path. Use it after a provider UI change to identify whether the adapter, sender inference, copy-control detection, or extraction path is degrading.
