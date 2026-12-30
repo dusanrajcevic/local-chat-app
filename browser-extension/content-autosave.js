@@ -585,43 +585,75 @@
       );
     }
 
-    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null, options = {}) {
+    function composerDraftText(composer, input = null) {
+      if (!composer) return '';
+      const freshText = deps.freshComposerText?.(input);
+      return normalizeText(freshText ?? textFromComposer(composer, input) ?? '');
+    }
+
+    function createSubmissionConfirmation({ event, text, composer, input }) {
+      if (!event) return null;
+      if (event.defaultPrevented) return () => false;
+      const submittedText = normalizeText(text);
+      const draftBefore = composerDraftText(composer, input);
+      return () => {
+        // Checked after event propagation, so listeners on the send control or
+        // an ancestor can still cancel the default action during dispatch.
+        if (!event.defaultPrevented) return true;
+        // SPA providers can cancel the browser default action while still
+        // sending. Require a positive signal that the provider accepted it.
+        if (!composer || !submittedText) return false;
+        return composerDraftText(composer, input) !== draftBefore;
+      };
+    }
+
+    function noteProviderSendActivation(trigger, event = null, { text = '', composer = null, input = null } = {}) {
+      const normalized = normalizeText(text);
+      if (!normalized) return false;
+      if (!deps.noteProviderSubmission) return false;
+      const isConfirmed = createSubmissionConfirmation({ event, text: normalized, composer, input });
+      if (typeof isConfirmed === 'function' && event?.defaultPrevented) return false;
+      return Boolean(
+        deps.noteProviderSubmission({
+          trigger,
+          ...(isConfirmed ? { isConfirmed } : {})
+        })
+      );
+    }
+
+    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null) {
       const restored = deps.captureFreshSubmission?.(rawText, event);
       if (restored?.skip) {
         resetComposerSnapshot();
-        return;
+        return false;
       }
       const text = normalizeText(rawText) || recentComposerSnapshotText();
       const saveTarget = currentLocalChatTarget();
-      const confirmedSubmission = options.confirmSubmission !== false && !event?.defaultPrevented;
       if (restored) {
-        if (confirmedSubmission && text && !isCompactionProtocolText(text)) {
-          deps.noteProviderSubmission?.({ trigger });
-        }
         resetComposerSnapshot();
         outgoingDomSaveArmedAt = 0;
         if (isAutoSendEnabled()) armAssistantAutoSave('fresh-chat', restored.target);
-        return;
+        return Boolean(text) && !isCompactionProtocolText(text);
       }
 
       if (text) removeEmptyChatOnlyButtons();
       if (text && isCompactionProtocolText(text)) {
         resetComposerSnapshot();
-        return;
+        return false;
       }
-      if (confirmedSubmission && text) deps.noteProviderSubmission?.({ trigger });
 
-      if (!isAutoSendEnabled()) return;
+      if (!isAutoSendEnabled()) return Boolean(text);
 
       if (text) {
         outgoingDomSaveArmedAt = 0;
         armAssistantAutoSave(text, saveTarget);
       } else {
         armOutgoingDomSave('', trigger, saveTarget);
-        return;
+        return false;
       }
 
       queueUserTextSave(text, trigger, saveTarget);
+      return Boolean(text);
     }
 
     function queueUserTextSave(text, trigger, saveTarget) {
@@ -677,7 +709,9 @@
 
       const text =
         deps.freshComposerText?.(input) ?? (textFromComposer(composer, input) || recentComposerSnapshotText());
-      queueOutgoingPromptSave(text, 'enter', event);
+      if (queueOutgoingPromptSave(text, 'enter', event)) {
+        noteProviderSendActivation('enter', event, { text, composer, input });
+      }
     }
 
     function handleOutgoingSubmitButton(event) {
@@ -691,19 +725,27 @@
       if (!composer) return;
 
       const text = deps.freshComposerText?.() ?? (textFromComposer(composer) || recentComposerSnapshotText());
-      // Pointer presses can be cancelled before the provider receives a click, so
-      // pointerdown only arms early prompt capture. A click confirms the send.
-      queueOutgoingPromptSave(text, 'send-button', event, { confirmSubmission: event.type === 'click' });
+      // Pointer presses only arm early prompt capture. Only a click reports
+      // submission evidence, and only after the provider accepts the send.
+      if (event.type === 'pointerdown') {
+        queueOutgoingPromptSave(text, 'send-button', event);
+        return;
+      }
+      const input = findComposerInputFromTarget(button);
+      if (queueOutgoingPromptSave(text, 'send-button', event)) {
+        noteProviderSendActivation('send-button', event, { text, composer, input });
+      }
     }
 
     function handleOutgoingFormSubmit(event) {
       const form = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : null;
       if (!form?.matches?.('form')) return;
 
-      const text =
-        deps.freshComposerText?.() ??
-        (textFromComposer(form, findComposerInputFromTarget(document.activeElement)) || recentComposerSnapshotText());
-      queueOutgoingPromptSave(text, 'form-submit', event);
+      const input = findComposerInputFromTarget(document.activeElement);
+      const text = deps.freshComposerText?.() ?? (textFromComposer(form, input) || recentComposerSnapshotText());
+      if (queueOutgoingPromptSave(text, 'form-submit', event)) {
+        noteProviderSendActivation('form-submit', event, { text, composer: form, input });
+      }
     }
 
     function installOutgoingPromptAutoSave() {
@@ -762,6 +804,7 @@
       recentComposerSnapshotText,
       resetComposerSnapshot,
       queueOutgoingPromptSave,
+      noteProviderSendActivation,
       scheduleOutgoingDomSaveIfNeeded,
       installOutgoingPromptAutoSave,
       hasVisibleGenerationStopControl,

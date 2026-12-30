@@ -1002,7 +1002,7 @@
       if (!keepTarget) contextSuggestionTracker.dismiss(toKey, previousDismissal);
     }
 
-    function noteProviderSubmission() {
+    function noteProviderSubmission(details = {}) {
       const providerKey = providerInfo().key || 'unknown';
       const identity = currentProviderConversation();
       if (!isNewChatIdentity(identity)) return false;
@@ -1010,7 +1010,8 @@
         providerKey,
         key: identity.key,
         facet: identity.facet,
-        at: Date.now()
+        at: Date.now(),
+        isConfirmed: typeof details?.isConfirmed === 'function' ? details.isConfirmed : null
       };
       return true;
     }
@@ -1028,6 +1029,13 @@
       }
       if (!Number.isFinite(evidence.at) || Date.now() - evidence.at > NEW_CHAT_SUBMISSION_EVIDENCE_MS) {
         return false;
+      }
+      if (typeof evidence.isConfirmed === 'function') {
+        try {
+          if (!evidence.isConfirmed()) return false;
+        } catch {
+          return false;
+        }
       }
       return true;
     }

@@ -113,7 +113,7 @@ test('content autosave queues outgoing prompts once within the dedupe window', a
   assert.match(payloads[0].idempotencyKey, /^lc-auto-submit-claude-me-chat_target-/);
 });
 
-test('content autosave reports provider send actions as first-submission evidence', () => {
+test('content autosave separates early prompt capture from first-submission evidence', () => {
   const notes = [];
   let restored = null;
   const controller = autosave.createAutosaveController(
@@ -123,7 +123,10 @@ test('content autosave reports provider send actions as first-submission evidenc
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       isAutoSendEnabled: () => false,
       captureFreshSubmission: () => restored,
-      noteProviderSubmission: (details) => notes.push(details?.trigger || ''),
+      noteProviderSubmission: (details) => {
+        notes.push(details?.trigger || '');
+        return true;
+      },
       currentLocalChatTarget: () => null,
       removeEmptyChatOnlyButtons: () => {}
     },
@@ -132,13 +135,58 @@ test('content autosave reports provider send actions as first-submission evidenc
 
   controller.queueOutgoingPromptSave('  First message  ', 'enter');
   controller.queueOutgoingPromptSave('   ', 'send-button');
-  controller.queueOutgoingPromptSave('Early draft', 'send-button', null, { confirmSubmission: false });
+  assert.deepEqual(notes, [], 'early prompt capture does not report submission evidence');
+
+  assert.equal(controller.noteProviderSendActivation('enter', null, { text: '  First message  ' }), true);
+  assert.equal(controller.noteProviderSendActivation('send-button', null, { text: '   ' }), false);
   restored = { skip: true };
-  controller.queueOutgoingPromptSave('Ignored fresh submission', 'form-submit');
+  assert.equal(controller.queueOutgoingPromptSave('Ignored fresh submission', 'form-submit'), false);
   restored = { text: 'Kept fresh draft', target: { sessionId: 'chat_child' } };
-  controller.queueOutgoingPromptSave('Kept fresh draft', 'send-button');
+  assert.equal(controller.queueOutgoingPromptSave('Kept fresh draft', 'send-button'), true);
+  assert.equal(controller.noteProviderSendActivation('send-button', null, { text: 'Kept fresh draft' }), true);
 
   assert.deepEqual(notes, ['enter', 'send-button']);
+});
+
+test('content autosave requires provider acceptance when a send event is cancelled during propagation', () => {
+  const notes = [];
+  let composerValue = 'Draft prompt';
+  let input = null;
+  const composer = { id: 'composer' };
+  const controller = autosave.createAutosaveController({
+    normalizeText: contentDom.normalizeText,
+    hashText: contentDom.hashText,
+    providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+    isAutoSendEnabled: () => false,
+    textFromComposer: (container, preferredInput) =>
+      container === composer && preferredInput === input ? composerValue : '',
+    noteProviderSubmission: (details) => {
+      notes.push(details);
+      return true;
+    },
+    currentLocalChatTarget: () => null,
+    removeEmptyChatOnlyButtons: () => {}
+  });
+
+  const event = { defaultPrevented: false };
+  assert.equal(controller.noteProviderSendActivation('click', event, { text: 'Draft prompt', composer, input }), true);
+  const isConfirmed = notes[0].isConfirmed;
+  assert.equal(isConfirmed(), true, 'an uncancelled activation is confirmed');
+  event.defaultPrevented = true;
+  assert.equal(isConfirmed(), false, 'cancellation during propagation with an unchanged draft is not confirmed');
+  composerValue = '';
+  assert.equal(isConfirmed(), true, 'a provider that clears the composer confirms the send');
+
+  assert.equal(
+    controller.noteProviderSendActivation(
+      'click',
+      { defaultPrevented: true },
+      { text: 'Draft prompt', composer, input }
+    ),
+    false,
+    'an event cancelled before the capture listener does not report evidence'
+  );
+  assert.equal(notes.length, 1);
 });
 
 test('content autosave trusts provider completion signals once streaming has ended', () => {
