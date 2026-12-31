@@ -6,7 +6,16 @@ const { asyncRoute } = require('./helpers');
 const { getAppState, setActiveSessionId } = require('../storage/state-store');
 const { findSessionFile } = require('../storage/file-store');
 const { readSessionRecord } = require('../storage/record-validation');
-const { summarizeSession } = require('../services/session-format');
+const { summarizeSession, withSharedPinRevision } = require('../services/session-format');
+
+async function summarizeActiveSession(session, dateDir) {
+  const summary = summarizeSession(session, dateDir);
+  if (summary.kind !== 'compacted') return summary;
+  const found = await findSessionFile(summary.parentSessionId);
+  if (!found) return summary;
+  const parent = await readSessionRecord(found.filePath, { expectedId: summary.parentSessionId });
+  return withSharedPinRevision(summary, summarizeSession(parent, found.dateDir));
+}
 
 function registerActiveSessionRoutes(app) {
   app.get(
@@ -28,7 +37,7 @@ function registerActiveSessionRoutes(app) {
       const session = await readSessionRecord(found.filePath, { expectedId: activeSessionId });
       res.json({
         sessionId: activeSessionId,
-        session: summarizeSession(session, found.dateDir),
+        session: await summarizeActiveSession(session, found.dateDir),
         updatedAt: state.updatedAt || null
       });
     })

@@ -9,13 +9,13 @@ const {
   FOLDER_ID_PATTERN,
   CURRENT_SCHEMA_VERSION
 } = require('../config');
-const { summarizeSession } = require('../services/session-format');
+const { summarizeSession, withSharedPinRevision } = require('../services/session-format');
 const { normalizeSearchText } = require('../services/search-text');
 const { listDateDirs, readJson, writeJson, withLock, inspectDataFile } = require('./file-store');
 const { readSessionRecord, storedDataError } = require('./record-validation');
 const { subscribeStorageChanges } = require('./storage-events');
 
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const SEARCH_BLOOM_BYTES = 2048;
 const SEARCH_BLOOM_BITS = SEARCH_BLOOM_BYTES * 8;
 const FULL_RECONCILE_INTERVAL_MS = 30_000;
@@ -84,6 +84,8 @@ function validSummary(summary, id, dateFolder) {
         SESSION_ID_PATTERN.test(summary.parentSessionId))) &&
     Number.isInteger(summary.messageCount) &&
     summary.messageCount >= 0 &&
+    (summary.pinRevision === undefined ||
+      (summary.kind === 'normal' && Number.isSafeInteger(summary.pinRevision) && summary.pinRevision > 0)) &&
     summary.trashed === false
   );
 }
@@ -358,7 +360,9 @@ function sortedEntries(entries) {
 }
 
 function sortSummaries(entries) {
-  return sortedEntries(entries).map((entry) => entry.summary);
+  return sortedEntries(entries).map(({ summary }) =>
+    withSharedPinRevision(summary, entries.get(summary.parentSessionId)?.summary)
+  );
 }
 
 async function indexedSessionSummaries() {

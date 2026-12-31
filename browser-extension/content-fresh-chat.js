@@ -191,6 +191,7 @@
         ready: false,
         initialPage: location.href,
         previousTurns,
+        hasPins: Boolean(result.context?.pinnedContextCount),
         existingConversation
       };
       restored = insertion;
@@ -201,41 +202,49 @@
     }
 
     function observeComposerInput(input) {
-      if (
-        restored &&
-        (restored.failed || (restored.existingConversation && restored.ready && !restored.submitted)) &&
-        input === composer.chooseComposerInput() &&
-        !composer.rawComposerText(input).trim()
-      ) {
-        restored = null;
+      if (!restored || input !== composer.chooseComposerInput() || composer.rawComposerText(input).trim()) return;
+      if (restored.failed || restored.ready) {
+        // A provider can clear the composer before its submitted turn renders.
+        // Keep that capture pending, but release the cleared draft.
+        if (restored.submitted) restored.draftCleared = true;
+        else restored = null;
       }
     }
 
     function freshComposerText(input = composer.chooseComposerInput()) {
-      if (!restored || restored.firstTurn) return undefined;
+      if (!restored || restored.draftCleared || restored.firstTurn) return undefined;
       return composer.rawComposerText(input);
     }
 
     function captureSubmission(raw, event) {
       if (!restored) return null;
+      if (restored.draftCleared) return null;
+      const navigated = location.href !== restored.initialPage;
+      const wrongSession =
+        (restored.hasPins || restored.existingConversation) &&
+        restored.ready &&
+        deps.activeSessionId() !== restored.target.sessionId;
+      const retainedAfterSend =
+        restored.firstTurn &&
+        (normalizeText(raw) === normalizeText(restored.submitted) ||
+          normalizeText(raw).startsWith(normalizeText(restored.context)));
+      if ((navigated || wrongSession) && (!restored.firstTurn || retainedAfterSend)) {
+        event?.preventDefault();
+        event?.stopImmediatePropagation();
+        showToast(
+          'The conversation changed. Clear this draft, then reload context for the intended conversation.',
+          true
+        );
+        return { skip: true };
+      }
       if (restored.firstTurn) return null;
       if (restored.submitted) {
         const repeated = normalizeText(raw) === normalizeText(restored.submitted);
         if (repeated || !raw) return { skip: true };
       }
-      if (location.href !== restored.initialPage && !restored.submitted) {
-        restored = null;
-        return null;
-      }
       if (event?.type === 'pointerdown') return { skip: true };
       if (!raw && restored.failed) {
         restored = null;
-        return { skip: true };
-      }
-      if (restored.existingConversation && restored.ready && deps.activeSessionId() !== restored.target.sessionId) {
-        event?.preventDefault();
-        event?.stopImmediatePropagation();
-        showToast('The local conversation changed. Clear this draft and reload the intended continuation.', true);
         return { skip: true };
       }
       if (!restored.ready) {
@@ -277,7 +286,11 @@
       if (!restored?.capture) return null;
       const first = firstUserTurn();
       const text = first && extractUserText(first);
-      if (!text || (restored.existingConversation && normalizeText(text) !== normalizeText(restored.submitted))) {
+      if (
+        !text ||
+        ((restored.existingConversation || restored.hasPins) &&
+          normalizeText(text) !== normalizeText(restored.submitted))
+      ) {
         return null;
       }
       restored.firstTurn = first;

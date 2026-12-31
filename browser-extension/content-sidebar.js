@@ -1424,6 +1424,7 @@
         conversationFacet || 'unknown',
         summary?.messageCount ?? '',
         summary?.updatedAt ?? '',
+        summary?.pinRevision ?? 0,
         String(getProviderModel(providerInfo()) || '')
       ].join('|');
     }
@@ -2992,7 +2993,8 @@
       loadContextSettings,
       getContextSettings: () => contextSettings,
       getContinuationBudget: async () => {
-        const settings = await loadContextSettings();
+        await loadContextSettings();
+        const settings = contextSettings;
         const provider = providerInfo();
         const { window } = LocalChatContextMeter.resolveContextWindow(
           settings,

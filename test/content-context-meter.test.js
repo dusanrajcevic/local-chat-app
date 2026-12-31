@@ -1916,3 +1916,79 @@ test('extension bootstrap wires the meter module, fresh-chat reset and settings 
   assert.match(css, /prefers-reduced-motion: reduce/);
   assert.match(css, /color-mix\(in srgb, currentColor/);
 });
+
+test('a sidebar refresh sees another window’s pin edit while the compacted child stays active', async () => {
+  installSidebarDom();
+  let pinRevision = 1;
+  const chromeApi = createChromeMock({
+    LIST_LOCAL_SIDEBAR: () => ({
+      ...sidebarPayload,
+      sessions: sidebarPayload.sessions.map((session) =>
+        session.id === 'chat_alpha' ? { ...session, kind: 'compacted', pinRevision } : session
+      )
+    }),
+    GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+      ok: true,
+      estimate: estimateFixture({ archivedTokens: 500, workingTokens: pinRevision === 1 ? 164 : 2174 })
+    })
+  });
+  const { controller } = createController(chromeApi);
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.refreshContextEstimate();
+  const count = () => chromeApi.calls.filter(({ type }) => type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE').length;
+  const before = count();
+  assert.equal(controller.getContextEstimateState().estimate.workingContext.estimatedTokens, 164);
+  pinRevision++;
+  await controller.refreshLocalSidebarReplacement(true);
+  await controller.refreshContextEstimate();
+  assert.equal(count(), before + 1);
+  assert.equal(controller.getContextEstimateState().estimate.workingContext.estimatedTokens, 2174);
+  await controller.refreshContextEstimate();
+  assert.equal(count(), before + 1);
+});
+
+for (const change of ['provider', 'model', 'reply reserve']) {
+  test(`pinned insertion rechecks the ${change} changed while validation is pending`, async () => {
+    installSidebarDom();
+    document.querySelector('main').innerHTML = '<form><textarea id="prompt-textarea"></textarea></form>';
+    const { createComposerController } = require('../browser-extension/content-composer');
+    let model = '';
+    const initial = settingsFixture(change === 'reply reserve' ? 1000 : 2000, {
+      models: { small: 1000 },
+      providers: { claude: { window: 1000, models: {}, activeModel: '' } }
+    });
+    const chromeApi = createChromeMock({}, { [meter.SETTINGS_STORAGE_KEY]: initial });
+    const { controller, setProvider } = createController(chromeApi, { getProviderModel: () => model });
+    const composer = createComposerController(
+      {
+        isVisibleElement: () => true,
+        getContinuationBudget: controller.getContinuationBudget
+      },
+      { composerClearSettleMs: 0 }
+    );
+    const input = document.querySelector('textarea');
+    const pending = Promise.withResolvers();
+    const validating = Promise.withResolvers();
+    const transfer = composer.replaceComposerWithText('🧪'.repeat(change === 'reply reserve' ? 825 : 900), {
+      input,
+      hasPins: true,
+      validate() {
+        validating.resolve();
+        return pending.promise;
+      }
+    });
+    const rejected = assert.rejects(transfer, /configured provider budget after reply reserve/);
+    await validating.promise;
+    if (change === 'provider') setProvider({ name: 'Claude', key: 'claude' });
+    if (change === 'model') model = 'small';
+    if (change === 'reply reserve') {
+      chromeApi.emitRuntimeMessage({
+        type: 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED',
+        payload: { settings: settingsFixture(1000, { thresholds: { warnPercent: 80, reservePercent: 20 } }) }
+      });
+    }
+    pending.resolve();
+    await rejected;
+    assert.equal(input.value, '');
+  });
+}

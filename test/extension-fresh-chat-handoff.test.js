@@ -497,3 +497,85 @@ test('pinned fresh-chat preparation binds the preview to the source document and
   assert.equal((await worker.receive('FRESH_CHAT_VALIDATE', destinationSender)).ok, false);
   assert.match((await outcome).error, /continuation changed/);
 });
+
+for (const existingConversation of [false, true]) {
+  test(`autosave blocks a retained pinned draft after navigation (${existingConversation ? 'Load past' : 'Compact & Continue'})`, async (t) => {
+    const { createAutosaveController } = require('../browser-extension/content-autosave');
+    let activeSession = 'child';
+    const { controller, addInput, notices } = contentFixture(t, chatGptFreshUrl, {
+      activeSessionId: () => activeSession
+    });
+    const input = addInput();
+    const saves = [];
+    const form = input.closest('form');
+    const button = form.querySelector('button');
+    const autosave = createAutosaveController(
+      {
+        hashText: (value) => value,
+        findComposerContainerNear: () => form,
+        isSendButton: (control) => control === button,
+        freshComposerText: controller.freshComposerText,
+        captureFreshSubmission: controller.captureSubmission,
+        takeFreshSubmission: controller.takeFreshSubmission,
+        textFromComposer: () => input.value,
+        currentLocalChatTarget: () => ({ sessionId: activeSession }),
+        sendLocalChatMessage: async (message) => {
+          saves.push(message);
+          return {};
+        }
+      },
+      { outgoingAutoSaveDelayMs: 0, outgoingAutoSaveDedupMs: 5 }
+    );
+    document.addEventListener('input', (event) => controller.observeComposerInput(event.target), true);
+    autosave.installOutgoingPromptAutoSave();
+    const text = 'Private pinned continuation';
+    controller.trackInsertion(
+      { text, session: { id: 'child' }, context: { pinnedContextCount: 1 } },
+      existingConversation
+    )(true);
+    input.value = text + '\n\nNew question';
+    window.history.pushState({}, '', '/c/unrelated');
+    activeSession = 'unrelated';
+    const send = () => button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(send(), false);
+    assert.equal(input.value, text + '\n\nNew question');
+    assert.match(notices.at(-1), /clear.*reload/i);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(saves, []);
+    input.value = '';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    input.value = 'Ordinary new draft';
+    assert.equal(send(), true);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(
+      saves.map(({ text, sessionId }) => [text, sessionId]),
+      [['Ordinary new draft', 'unrelated']]
+    );
+
+    controller.trackInsertion(
+      { text, session: { id: 'unrelated' }, context: { pinnedContextCount: 1 } },
+      existingConversation
+    )(true);
+    input.value = text + '\n\nConfirmed question';
+    assert.equal(send(), true);
+    const turn = document.createElement('article');
+    turn.dataset.author = 'me';
+    turn.textContent = input.value;
+    form.before(turn);
+    autosave.scheduleOutgoingDomSaveIfNeeded();
+    input.value = '';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    window.history.pushState({}, '', '/c/after-send');
+    activeSession = 'after-send';
+    input.value = 'Follow-up after confirmed send';
+    assert.equal(send(), true);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(
+      saves.slice(1).map(({ text, sessionId }) => [text, sessionId]),
+      [
+        ['Confirmed question', 'unrelated'],
+        ['Follow-up after confirmed send', 'after-send']
+      ]
+    );
+  });
+}

@@ -852,6 +852,10 @@
       };
       checkEmpty();
       input.focus();
+      if (options.hasPins) {
+        // Validation and focus can outlast a provider, model or settings change.
+        await ensureSerializedContextFits(text, { ...options, allowBudgetAdjustment: false });
+      }
       checkEmpty();
       if (document.activeElement !== input) throw new Error('Could not focus the composer.');
       options.beforeInsert?.();

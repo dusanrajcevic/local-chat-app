@@ -847,3 +847,30 @@ test('a configured provider reserve blocks pinned continuation overflow before c
   await controller.replaceComposerWithText('🧪🧪', { hasPins: true });
   assert.equal(document.querySelector('textarea').value, '🧪🧪');
 });
+
+for (const latest of [2, 200]) {
+  test(`pinned insertion uses the latest provider budget of ${latest} after validation`, async (t) => {
+    const dom = installComposerDom('<form><textarea id="prompt-textarea"></textarea></form>');
+    t.after(() => dom.window.close());
+    let budget = 100;
+    const reads = [];
+    const { controller } = createController({
+      getContinuationBudget: async () => {
+        reads.push(budget);
+        return budget;
+      }
+    });
+    const text = '🧪🧪🧪';
+    const transfer = controller.replaceComposerWithText(text, {
+      hasPins: true,
+      async validate() {
+        await Promise.resolve();
+        budget = latest;
+      }
+    });
+    if (latest < 3) await assert.rejects(transfer, /configured provider budget.*2/);
+    else await transfer;
+    assert.deepEqual(reads, [100, latest]);
+    assert.equal(document.querySelector('textarea').value, latest < 3 ? '' : text);
+  });
+}

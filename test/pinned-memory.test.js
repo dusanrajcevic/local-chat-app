@@ -198,3 +198,31 @@ test('a detached child cannot expose pins or resurrect a deleted linked message'
   assert.deepEqual((await sessions.getPinnedMemory(child.id)).pins, []);
   assert.ok(!(await sessions.readSession(child.id)).messages.some((item) => item.id === message.id));
 });
+
+test('session listings project the canonical pin revision onto both active views', async () => {
+  const parent = await sessions.createSession({ title: 'Pin revision listing' });
+  const { message } = await sessions.addMessage(parent.id, { text: 'Linked archive text' });
+  const { session: child } = await sessions.upsertCompactedSession(parent.id, {
+    requestId: 'compact:req:pin-revision-listing',
+    compactedMessage: 'Generated memory'
+  });
+  async function check(revision) {
+    const listing = await sessions.listSessions();
+    assert.equal(listing.find(({ id }) => id === parent.id).pinRevision ?? 0, revision);
+    assert.equal(listing.find(({ id }) => id === child.id).pinRevision ?? 0, revision);
+  }
+  await check(0);
+  const note = await sessions.mutatePinnedMemory(child.id, { action: 'create', revision: 0, text: 'x'.repeat(8000) });
+  await check(1);
+  await sessions.mutatePinnedMemory(parent.id, { action: 'link', messageId: message.id });
+  await check(2);
+  const id = note.pins[0].id;
+  await sessions.mutatePinnedMemory(parent.id, { action: 'edit', id, revision: 2, text: 'Edited note' });
+  await check(3);
+  await sessions.mutatePinnedMemory(child.id, { action: 'move', id, revision: 3, offset: 1 });
+  await check(4);
+  await sessions.updateMessage(parent.id, message.id, { text: 'Edited linked message' });
+  await check(5);
+  await sessions.mutatePinnedMemory(parent.id, { action: 'remove', id, revision: 5 });
+  await check(6);
+});
