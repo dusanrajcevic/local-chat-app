@@ -131,6 +131,7 @@ let composerController = null;
 let autosaveController = null;
 let compactionWorkflow = null;
 let freshChatController = null;
+let automationController = null;
 
 function composerControllerOrNull() {
   return composerController || null;
@@ -295,11 +296,11 @@ function isCompactionProtocolText(text) {
   );
 }
 
-function isCompactionProtocolContainer(container, sender = null) {
+function isCompactionProtocolContainer(container, sender = null, observedText) {
   if (!container) return false;
   if (container.closest?.('[data-local-chat-compaction-turn], [data-local-chat-compaction-pending-response]'))
     return true;
-  const text = extractMessageTextFallback(container, sender || inferSender(container));
+  const text = observedText ?? extractMessageTextFallback(container, sender || inferSender(container));
   return isCompactionProtocolText(text);
 }
 
@@ -345,6 +346,9 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   loadContinuation: (...args) => requireComposerController().loadContinuation(...args),
   updateLoadPastControls,
   showToast,
+  automationStatus: () => automationController?.status(),
+  automationSettings: (...args) => automationController?.settings(...args),
+  cancelAutomation: () => automationController?.cancel(),
   startCompaction: (options) => compactionWorkflow?.startCompaction?.(options),
   startFreshChat: (options) => freshChatController?.start(options),
   supportsFreshChat: () => Boolean(globalThis.LocalChatContentProviders?.freshChatDestination(location)),
@@ -430,6 +434,8 @@ autosaveController = LocalChatContentAutosave.createAutosaveController({
   freshComposerText: (input) => freshChatController?.freshComposerText(input),
   captureFreshSubmission: (text, event) => freshChatController?.captureSubmission(text, event),
   takeFreshSubmission: () => freshChatController?.takeFreshSubmission(),
+  captureAutomationScope: () => automationController?.capture(),
+  onSavedExchange: (exchange) => automationController?.saved(exchange),
   noteProviderSubmission: (details) => sidebarController?.noteProviderSubmission?.(details),
   assistantContentSignature,
   hasStreamingMarker,
@@ -477,7 +483,8 @@ compactionWorkflow = LocalChatContentCompactionWorkflow.createCompactionWorkflow
   currentLocalChatTarget,
   currentPageIdentity: () => location.href,
   checkComposer: (expected) => requireComposerController().checkCompactionComposer(expected),
-  insertPrompt: (prompt) => requireComposerController().insertCompactionPrompt(prompt),
+  insertPrompt: (...args) => requireComposerController().insertCompactionPrompt(...args),
+  acquireManualLease: typeof module === 'undefined' ? (sessionId) => automationController.manualLease(sessionId) : null,
   findComposerContainer: findVisibleComposerContainer,
   messageContainers: () => LocalChatContentDom.providerTurns(),
   findSendButtonNear,
@@ -586,6 +593,89 @@ if (typeof module !== 'undefined' && module.exports) {
         document.querySelectorAll('input[type="password"], input[autocomplete="username"], input[autocomplete="email"]')
       ).some(isVisibleElement),
     showToast
+  });
+  const providerTurns = () => LocalChatContentDom.providerTurns();
+  automationController = globalThis.LocalChatContentAutomation.createController({
+    identity: () => globalThis.LocalChatContentProviders.providerConversationIdentity(location),
+    target: currentLocalChatTarget,
+    parentSessionId: () => sidebarController.getActiveLocalSidebarSession()?.parentSessionId,
+    turns: providerTurns,
+    role: inferSender,
+    text: (container, sender) =>
+      normalizeText(extractMessageTextFallback(container, sender, { ignoreSelection: true })),
+    protocolTurns: () => LocalChatContentDom.compactionTurns(LocalChatContentCompaction),
+    protocol: isCompactionProtocolContainer,
+    visible: () =>
+      document.visibilityState === 'visible' &&
+      document.hasFocus() &&
+      isVisibleElement(document.querySelector(`[${LOCAL_SIDEBAR_MARKER}]`)),
+    protectedDraft: () => freshChatController.hasProtectedDraft(),
+    attachments: () => composerController.hasCompactionAttachments(),
+    conflict: () =>
+      freshChatController.isRunning() ||
+      composerController.isLoadInProgress() ||
+      Boolean(document.getElementById(LOAD_PAST_MODAL_ID)) ||
+      Boolean(document.getElementById('local-chat-compaction-preferences-modal')),
+    autosaveEnabled: isAutoSendEnabled,
+    saveInProgress: autosaveController.hasSaveInProgress,
+    exchangeCurrent: (exchange) => {
+      const newest = providerTurns().findLast((turn) => !isCompactionProtocolContainer(turn, inferSender(turn)));
+      return (
+        exchange.isCurrent() &&
+        newest === exchange.container &&
+        assistantContentSignature(newest) === exchange.signature &&
+        autosaveController.isAssistantMessageReadyForButton(newest)
+      );
+    },
+    generating: compactionWorkflow.hasGeneratingAssistant,
+    checkComposer: composerController.checkCompactionComposer,
+    workflow: () => compactionWorkflow,
+    render: sidebarController.refreshCompactionUi,
+    send: sendExtensionRuntimeMessage,
+    sleep
+  });
+  for (const type of ['beforeinput', 'input', 'paste', 'drop', 'change']) {
+    document.addEventListener(
+      type,
+      (event) => {
+        if (event.isTrusted && isInsideComposer(event.target)) automationController.noteInput();
+      },
+      true
+    );
+  }
+  for (const type of ['click', 'keydown', 'submit']) {
+    document.addEventListener(
+      type,
+      (event) => {
+        if (!event.isTrusted || !automationController.hasInsertedPrompt()) return;
+        const isSubmit =
+          type === 'submit' ||
+          (type === 'keydown' && event.key === 'Enter' && !event.shiftKey) ||
+          (type === 'click' && isSendButton(event.target?.closest?.('button, [role="button"]')));
+        if (!isSubmit || (!isInsideComposer(event.target) && type !== 'submit')) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        automationController.noteInput();
+      },
+      true
+    );
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) automationController.cancel();
+    else void automationController.settings().catch(() => {});
+  });
+  window.addEventListener('blur', () => {
+    if (!document.getElementById('local-chat-compaction-preferences-modal')) automationController.cancel();
+  });
+  window.addEventListener('pagehide', () => automationController.cancel());
+  window.addEventListener('popstate', () => automationController.cancel());
+  window.navigation?.addEventListener('currententrychange', () => automationController.cancel());
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'LOCAL_CHAT_AUTOMATION_DISABLED') automationController.disabled(message.payload?.key);
+    if (['LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED', 'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED'].includes(message?.type)) {
+      automationController.cancel(false);
+      void automationController.settings().catch(() => {});
+    }
   });
   document.addEventListener('input', (event) => freshChatController.observeComposerInput(event.target), true);
   autosaveController.installOutgoingPromptAutoSave();

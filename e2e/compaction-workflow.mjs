@@ -280,6 +280,96 @@ async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
   await page.close();
 }
 
+async function exerciseAutomaticCompact(context, worker, baseUrl, { cancel = false } = {}) {
+  const parent = await createSourceSession(baseUrl, 'Automatic compact fixture');
+  const pin = 'Synthetic private pin excluded from the automatic provider request.';
+  await apiJson(baseUrl, `/api/sessions/${parent.id}/pinned-memory`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'create', text: pin, revision: 0 })
+  });
+  await worker.evaluate(() =>
+    chrome.storage.local.set({
+      localChatCompactionPreferences: { version: 1, preset: 'balanced' },
+      localChatContextSettings: {
+        version: 1,
+        thresholds: { suggestPercent: 15, warnPercent: 85, reservePercent: 15 },
+        providers: { chatgpt: { window: 60000, models: {}, activeModel: '' } }
+      }
+    })
+  );
+  const page = await context.newPage();
+  const failures = monitorBrowserFailures(page);
+  page.setDefaultTimeout(10000);
+  await page.goto('https://chatgpt.com/?temporary-chat=true&automation-fixture=1');
+  await page.locator('[data-local-chat-sidebar]').waitFor();
+  await page.locator(`[data-local-sidebar-session-id="${parent.id}"] .local-chat-sidebar-chat.active`).waitFor();
+  const input = page.locator('#prompt-textarea');
+  await input.fill('First verified exchange for automatic Compact.');
+  await page.locator('#send-button').click();
+  await page.waitForURL('**/c/local-chat-automation?temporary-chat=true');
+  await pollUntil(
+    async () => (await apiJson(baseUrl, `/api/sessions/${parent.id}`)).messages.length,
+    (count) => count === parent.messages.length + 2,
+    { label: 'both first-exchange autosaves' }
+  );
+  await pollUntil(
+    () =>
+      worker.evaluate(
+        async () =>
+          Object.values(
+            (await chrome.storage.local.get('localChatCompactionAutomation')).localChatCompactionAutomation?.records ||
+              {}
+          ).find((record) => record.sample?.count === 2)?.sample?.count
+      ),
+    (count) => count === 2,
+    { label: 'verified first provider exchange' }
+  );
+  assert.equal(await page.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
+
+  const frameReady = page.waitForEvent('framenavigated', {
+    predicate: (frame) => frame.url().includes('/compaction-preferences-dialog.html#')
+  });
+  await page.getByRole('button', { name: 'Compaction settings' }).click();
+  const dialog = (await frameReady).getByRole('dialog', { name: 'Compaction settings' });
+  await dialog.locator('summary').filter({ hasText: 'Automatic Compact' }).click();
+  await dialog.getByRole('button', { name: 'Enable automatic Compact', exact: true }).click();
+  await dialog.getByText('Enabled for this conversation.', { exact: true }).waitFor();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  const before = context.pages().length;
+  await input.fill('Second verified exchange. ' + 'Synthetic project notes. '.repeat(800));
+  await page.locator('#send-button').click();
+  const automationStatus = page.locator('[data-local-sidebar-automation] [role="status"]');
+  await automationStatus.filter({ hasText: /^Automatic Compact to ChatGPT in 10 seconds/ }).waitFor();
+  assert.equal(await page.locator('[data-local-sidebar-automation-cancel]:not([hidden])').isVisible(), true);
+  assert.equal(await page.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
+  if (cancel) {
+    await input.pressSequentially('Draft entered during the automatic countdown');
+    await automationStatus.filter({ hasText: 'Automatic Compact cancelled before sending.' }).waitFor();
+    assert.equal(await input.inputValue(), 'Draft entered during the automatic countdown');
+    assert.equal(await page.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
+    await assertNoCompactedChild(baseUrl, parent.id);
+    assert.deepEqual(failures, []);
+    await page.close();
+    return;
+  }
+  await pollUntil(
+    () => apiJson(baseUrl, `/api/sessions/${parent.id}`),
+    (session) => Boolean(session.compactedSessionId),
+    { label: 'automatic compact commit', timeoutMs: 18000 }
+  );
+  const submitted = await page.evaluate(() => window.__localChatE2E.lastHandoffRequest());
+  assert.match(submitted, /Automatic compact fixture/);
+  assert.equal(submitted.includes(pin), false);
+  const pinned = await apiJson(baseUrl, `/api/sessions/${parent.id}/pinned-memory`);
+  assert.ok(JSON.stringify(pinned).includes(pin));
+  assert.equal(context.pages().length, before);
+  assert.match(page.url(), /\/c\/local-chat-automation/);
+  assert.equal(await input.inputValue(), '');
+  assert.deepEqual(failures, []);
+  await page.close();
+}
+
 async function stopServer(serverProcess) {
   if (serverProcess.exitCode !== null) return;
   serverProcess.kill('SIGTERM');
@@ -290,7 +380,7 @@ async function stopServer(serverProcess) {
   if (serverProcess.exitCode === null) serverProcess.kill('SIGKILL');
 }
 
-test('browser extension compaction workflow works end to end', { timeout: 90_000 }, async () => {
+async function withCompactionFixture(run) {
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'local-chat-compaction-e2e-data-'));
@@ -312,7 +402,6 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
   let context;
   try {
     await waitForHealth(baseUrl);
-    const happyParent = await createSourceSession(baseUrl, 'Compaction E2E source', 'Happy');
 
     context = await launchExtensionContext({ chromium, userDataDir, extensionPath: EXTENSION_DIR });
     const serviceWorker = await extensionServiceWorker(context);
@@ -328,6 +417,20 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       await route.fulfill({ status: 204, body: '' });
     });
 
+    await run({ context, serviceWorker, baseUrl });
+  } finally {
+    await context?.close().catch(() => {});
+    await stopServer(serverProcess);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+
+  assert.equal(serverProcess.exitCode === 0 || serverProcess.signalCode === 'SIGTERM', true, stderr.join(''));
+}
+
+test('browser extension compaction workflow works end to end', { timeout: 90000 }, async () => {
+  await withCompactionFixture(async ({ context, baseUrl }) => {
+    const happyParent = await createSourceSession(baseUrl, 'Compaction E2E source', 'Happy');
     const providerPage = await context.newPage();
     const providerFailures = monitorBrowserFailures(providerPage);
     providerPage.setDefaultTimeout(15_000);
@@ -740,12 +843,21 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
 
     assert.deepEqual(providerFailures, [], `Provider browser failures:\n${providerFailures.join('\n')}`);
     assert.deepEqual(localFailures, [], `Local app browser failures:\n${localFailures.join('\n')}`);
-  } finally {
-    await context?.close().catch(() => {});
-    await stopServer(serverProcess);
-    fs.rmSync(dataDir, { recursive: true, force: true });
-    fs.rmSync(userDataDir, { recursive: true, force: true });
-  }
-
-  assert.equal(serverProcess.exitCode === 0 || serverProcess.signalCode === 'SIGTERM', true, stderr.join(''));
+  });
 });
+
+test('automatic Compact uses a saved threshold crossing in the unpacked extension', { timeout: 55000 }, async () => {
+  await withCompactionFixture(({ context, serviceWorker, baseUrl }) =>
+    exerciseAutomaticCompact(context, serviceWorker, baseUrl)
+  );
+});
+
+test(
+  'typing during the unpacked extension countdown preserves the draft and sends nothing',
+  { timeout: 45000 },
+  async () => {
+    await withCompactionFixture(({ context, serviceWorker, baseUrl }) =>
+      exerciseAutomaticCompact(context, serviceWorker, baseUrl, { cancel: true })
+    );
+  }
+);

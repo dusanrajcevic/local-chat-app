@@ -1432,3 +1432,9 @@ dialog#local-chat-compaction-preferences-modal {
 dialog#local-chat-compaction-preferences-modal::backdrop {
   background: transparent;
 }
+
+[data-local-sidebar-automation][hidden],
+[data-local-sidebar-automation] button[hidden],
+[data-automation-settings] button[hidden] {
+  display: none !important;
+}

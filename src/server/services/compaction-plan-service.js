@@ -214,6 +214,16 @@ function readyBatch(plan, result) {
   };
 }
 
+async function checkAutomaticCompactionBatch(sessionId, request) {
+  return withMutationConsistency(async () => {
+    const pair = await resolveCompactionRelationship(sessionId);
+    const plan = await validateCompactionBatch(pair, request, { preflight: true });
+    await assertActiveSession(sessionId);
+    if (plan.activeSessionId !== sessionId) throw appError(409, 'The planned session changed.');
+    return { ok: true };
+  });
+}
+
 async function nextCompactionBatch(sessionId, request) {
   return withMutationConsistency(async () => {
     const pair = await resolveCompactionRelationship(sessionId);
@@ -255,4 +265,9 @@ async function nextCompactionBatch(sessionId, request) {
   });
 }
 
-module.exports = { compactionPlanningOptions, createCompactionPlanForSession, nextCompactionBatch };
+module.exports = {
+  compactionPlanningOptions,
+  createCompactionPlanForSession,
+  checkAutomaticCompactionBatch,
+  nextCompactionBatch
+};

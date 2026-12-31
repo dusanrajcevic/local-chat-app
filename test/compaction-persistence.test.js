@@ -1854,3 +1854,32 @@ test('paired restore preserves verified historical V1 coverage across completed 
   assert.equal(await coordinator.recoverPendingMutation(), null);
   assert.match((await service.getSessionExport(child.id)).text, /Legacy memory 0/);
 });
+
+test('automatic preflight requires the active session and exact newest saved exchange', async () => {
+  const { parent, messages } = await createLongParent('Automatic preflight fixture', 12);
+  await json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId: parent.id }) });
+  const requestId = 'compact:req:auto-preflight';
+  const { data: ready } = await plan(parent.id, { requestId, providerKey: 'chatgpt', requireActive: true });
+  assert.equal(ready.status, 'ready');
+  const body = {
+    planId: ready.planId,
+    requestId,
+    providerKey: 'chatgpt',
+    promptMessageId: messages.at(-2).id,
+    exchangeMessageId: messages.at(-1).id
+  };
+  const check = (fields = {}) =>
+    json(`/api/sessions/${parent.id}/compaction/check`, {
+      method: 'POST',
+      body: JSON.stringify({ ...body, ...fields })
+    });
+  assert.deepEqual((await check()).data, { ok: true });
+  assert.equal((await check({ promptMessageId: messages[0].id })).res.status, 409);
+  const other = await createParent('Unrelated active session');
+  await json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId: other.id }) });
+  assert.equal((await check()).res.status, 409);
+  await json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId: parent.id }) });
+  await addApiMessage(parent.id, 'Append after preflight');
+  assert.equal((await check()).res.status, 409);
+  assert.equal((await json(`/api/sessions/${parent.id}`)).data.compactedSessionId, null);
+});

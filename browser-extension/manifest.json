@@ -31,6 +31,7 @@
         "content-diagnostics.js",
         "content-message-save.js",
         "content-autosave.js",
+        "content-automation.js",
         "content-context-meter.js",
         "content-compaction-preferences.js",
         "content-sidebar.js",

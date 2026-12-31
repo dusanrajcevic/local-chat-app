@@ -138,3 +138,11 @@ The repo now has public-portfolio quality gates:
 - The required smoke test fails when Chromium is unavailable and also rejects uncaught page errors, browser `console.error` messages, and failed network requests.
 - `npm run test:smoke:optional` is available only for lightweight local development where a missing browser may be skipped.
 - CI installs Chromium with Playwright and runs `xvfb-run -a npm run verify` on Linux so the packaged Electron smoke test has a display; it never uses the optional smoke command.
+
+## Automatic compaction coordination
+
+`content-autosave.js` supplies a completed exchange only when a trusted provider submission matches both successful local saves and the newest completed assistant turn. `content-automation.js` verifies consecutive rendered provider turns from a known empty chat. The worker stores fingerprints, counts, estimates and local message identifiers in protected extension storage. Local archive size, copied context, settings writes and sidebar renders do not count as provider activity.
+
+`background-automation.js` serializes worker access to consent, crossing state and the lease. Consent is bound to the configured local API origin, provider conversation identity and canonical archive. A 20-second renewable lease binds a run to its tab, document and active session. Manual provider compaction also acquires the lease. The worker persists a single-use, short-lived dispatch permit before the content script can click Send. A lost reply or abandoned lease can leave an uncertain request, so expiry pauses that scope and preserves its crossing state. Provider clicks cannot be transactionally coupled to extension storage.
+
+The automatic path delegates to the V2 compaction workflow, uses saved defaults, checks the live plan and triggering exchange through the local API, and gates each batch on the foreground tab, active session, consent, composer, generation signals and remaining estimates. It uses the existing atomic commit for the final validated memory. The provider page can change while a request is in progress, and an already dispatched request remains outside the extension’s control.

@@ -83,6 +83,9 @@
       deps.getCompactionState || (() => ({ phase: 'idle', running: false, cancellable: false, error: '' }));
     const isCompactionRunning = deps.isCompactionRunning || (() => false);
     const getProviderModel = deps.getProviderModel || (() => '');
+    const automationSettings = (command, details) =>
+      deps.automationSettings?.(command, { ...details, model: getProviderModel(providerInfo()) });
+
     const getProviderConversationIdentity = deps.providerConversationIdentity || null;
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
 
@@ -1483,6 +1486,7 @@
           scope: { ...target, key: compactionScopeKey(), providerKey: provider.key, providerName: provider.name },
           getScopeKey: compactionScopeKey,
           getBudget: getContinuationBudget,
+          automationSettings,
           supportsFresh: supportsFreshChat(),
           start: (options) => {
             if (isCompactionRunning() || isFreshChatRunning()) {
@@ -1886,8 +1890,54 @@
       });
     }
 
+    function updateAutomationUi(panel) {
+      const mount = panel.querySelector?.('[data-local-sidebar-automation]');
+      if (!mount) return;
+      const state = deps.automationStatus?.() || {};
+      const provider = providerInfo().name;
+      const progress = getCompactionState();
+      const countdown = state.status === 'countdown';
+      const running = countdown || state.status === 'running';
+      const labels = {
+        waiting: 'Automatic Compact · Waiting for threshold',
+        running:
+          progress.phase === 'waiting-response'
+            ? `Automatic Compact · Waiting for ${provider}`
+            : progress.phase === 'validating'
+              ? 'Automatic Compact · Validating memory'
+              : 'Automatic Compact · Compacting',
+        paused: 'Automatic Compact paused. Review this conversation and use manual Compact to recover.',
+        cancelled: 'Automatic Compact cancelled before sending.',
+        complete: 'Automatic Compact completed. Local memory saved.'
+      };
+      let label =
+        state.enabled || (state.status === 'paused' && state.pausedAutomatic) ? labels[state.status] || '' : '';
+      if (state.enabled && state.currentConfig !== state.config && !running && state.status !== 'paused') {
+        label = 'Automatic Compact paused. Review updated defaults in Compaction settings.';
+      }
+      if (countdown) {
+        const preset = state.preferences?.preset || state.preset;
+        const percent = Math.floor((state.used / state.window) * 100);
+        label = `Automatic Compact to ${provider} in 10 seconds · ~${percent}% of window, ${state.threshold}% trigger · ${preset} · messages ${state.start}–${state.end} · ~${state.estimate} requests`;
+      }
+      if (state.dispatched && (running || state.status === 'paused'))
+        label += ' A dispatched request may finish and remain in the provider chat.';
+      mount.hidden = !label;
+      const announcement = mount.querySelector('[role="status"]');
+      if (announcement.textContent !== label) announcement.textContent = label;
+      mount.querySelector('[data-automation-seconds]').textContent = countdown ? `${state.seconds}s` : '';
+      mount.querySelector('[data-local-sidebar-automation-cancel]').hidden = !running || !state.runId;
+      mount.querySelector('[data-local-sidebar-automation-disable]').hidden = !state.enabled;
+    }
+
     function focusRestorePlan(element) {
       if (!element?.matches) return null;
+      if (element.matches('[data-local-sidebar-automation-cancel], [data-local-sidebar-automation-disable]')) {
+        return [
+          `[${element.hasAttribute('data-local-sidebar-automation-cancel') ? 'data-local-sidebar-automation-cancel' : 'data-local-sidebar-automation-disable'}]:not([hidden])`,
+          '[data-local-sidebar-compaction-preferences]'
+        ];
+      }
       if (element.matches('[data-local-sidebar-cancel-compaction]'))
         return ['[data-local-sidebar-cancel-compaction]', '[data-local-sidebar-refresh]'];
       if (element.matches('[data-local-sidebar-dismiss-compaction]'))
@@ -2028,6 +2078,7 @@
         Boolean(contextEstimateState.suggestionLevel) &&
         contextEstimateState.sessionId === (localSidebarData.activeSessionId || localSidebarData.active?.id || '');
 
+      const automationMount = panel.querySelector?.('[data-local-sidebar-automation]');
       panel.innerHTML = `
     <div class="local-chat-sidebar-header">
       <div>
@@ -2041,6 +2092,11 @@
     </div>
     ${localSidebarError ? `<div class="local-chat-sidebar-error">${escapeHtml(localSidebarError)}</div>` : ''}
     ${renderContextMeter()}
+    <div class="local-chat-sidebar-subtitle" data-local-sidebar-automation hidden>
+      <span role="status" aria-live="polite"></span> <span data-automation-seconds aria-hidden="true"></span>
+      <button type="button" class="local-chat-sidebar-new" data-local-sidebar-automation-cancel hidden>Cancel automatic Compact</button>
+      <button type="button" class="local-chat-sidebar-new" data-local-sidebar-automation-disable hidden>Disable automatic Compact</button>
+    </div>
     <div class="local-chat-sidebar-section">
       <div class="local-chat-sidebar-section-row">
         <div class="local-chat-sidebar-section-title">Local folders</div>
@@ -2067,6 +2123,8 @@
       <div class="local-chat-sidebar-list local-chat-sidebar-chat-list" data-folder-key="${escapeHtml(folderKey)}">${chatButtons}</div>
     </div>
   `;
+      if (automationMount) panel.querySelector?.('[data-local-sidebar-automation]').replaceWith(automationMount);
+      updateAutomationUi(panel);
       if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
       if (panelScrollTop) panel.scrollTop = panelScrollTop;
       if (focusPlan) {
@@ -2109,6 +2167,7 @@
           };
           localSidebarError = '';
           localSidebarLastFetchAt = Date.now();
+          void Promise.resolve(automationSettings('status')).catch(() => {});
           return localSidebarData;
         })
         .catch((error) => {
@@ -2752,6 +2811,33 @@
     }
 
     function handleLocalSidebarClick(event) {
+      if (
+        deps.automationSettings &&
+        !event.isTrusted &&
+        event.target?.closest?.(
+          '[data-local-sidebar-compact], [data-local-sidebar-fresh-chat], [data-local-sidebar-rebuild], ' +
+            '[data-local-sidebar-context-suggestion-compact], [data-local-sidebar-context-suggestion-fresh]'
+        )
+      )
+        return;
+      const automationControl = event.target?.closest?.(
+        '[data-local-sidebar-automation-cancel], [data-local-sidebar-automation-disable]'
+      );
+      if (automationControl) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.isTrusted || !automationControl.closest(`[${LOCAL_SIDEBAR_MARKER}]`)) return;
+        if (automationControl.hasAttribute('data-local-sidebar-automation-cancel')) deps.cancelAutomation?.();
+        else
+          Promise.resolve(automationSettings('disable'))
+            .then((result) => {
+              if (!result?.ok)
+                showToast('Could not disable automatic Compact. Open Compaction settings and retry.', true);
+            })
+            .catch(() => showToast('Could not disable automatic Compact.', true));
+        return;
+      }
+
       const renameFolderButton = event.target?.closest?.('[data-local-sidebar-rename-folder]');
       if (renameFolderButton) {
         event.preventDefault();

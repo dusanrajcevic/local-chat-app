@@ -19,6 +19,7 @@ const {
   getCheckpointHistory,
   restoreCheckpoint,
   planSessionCompaction,
+  checkSessionCompaction,
   advanceSessionCompaction,
   updateSessionMetadata,
   updateBotName,
@@ -119,6 +120,14 @@ function registerSessionRoutes(app) {
     requireJsonObjectBody,
     asyncRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store').json(await advanceSessionCompaction(req.params.sessionId, req.body));
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/compaction/check',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await checkSessionCompaction(req.params.sessionId, req.body));
     })
   );
 

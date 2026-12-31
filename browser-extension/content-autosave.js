@@ -70,6 +70,8 @@
     let assistantAutoSaveArmedAt = 0;
     let assistantAutoSaveBudget = 0;
     let assistantAutoSaveTarget = null;
+    let outgoingExchange = null;
+    let savesInProgress = 0;
 
     let outgoingAutoSaveInstalled = false;
     let composerInputRevision = 0;
@@ -296,6 +298,8 @@
       const originalText = button.textContent;
       const { name, key } = providerInfo();
 
+      const exchange = isAuto && senderExchange();
+      savesInProgress++;
       button.disabled = true;
       button.textContent = isAuto ? 'Auto-saving…' : 'Saving…';
 
@@ -348,6 +352,29 @@
         showToast(
           `${isAuto ? 'Auto-saved response' : 'Saved to Local Chat'} → ${response.sessionTitle || 'active session'}`
         );
+        if (
+          exchange &&
+          sender === 'bot' &&
+          response?.sessionId === exchange.target?.sessionId &&
+          response?.message?.id
+        ) {
+          setTimeout(() => {
+            if (exchange === outgoingExchange && exchange.promptMessageId && exchange.scope) {
+              Promise.resolve(
+                deps.onSavedExchange?.({
+                  scope: exchange.scope,
+                  prompt: exchange.text,
+                  answer: text,
+                  container,
+                  signature: assistantContentSignature(container),
+                  messageId: response.message.id,
+                  promptMessageId: exchange.promptMessageId,
+                  isCurrent: () => exchange === outgoingExchange
+                })
+              ).catch(() => {});
+            }
+          }, 0);
+        }
         return { ok: true, response };
       } catch (error) {
         button.textContent = isAuto ? 'Save local' : 'Error';
@@ -359,6 +386,7 @@
         }
         return { ok: false, error };
       } finally {
+        savesInProgress--;
         setTimeout(
           () => {
             button.disabled = false;
@@ -512,6 +540,7 @@
       }
 
       pendingOutgoingAutoSaves.set(text, Date.now());
+      savesInProgress++;
 
       try {
         const target = assistantAutoSaveTarget || currentLocalChatTarget();
@@ -538,6 +567,7 @@
         showToast(`Saved your prompt → ${response.sessionTitle || 'active session'}`);
         return { ok: true, response };
       } finally {
+        savesInProgress--;
         setTimeout(() => pendingOutgoingAutoSaves.delete(text), config.outgoingAutoSaveDedupMs);
       }
     }
@@ -606,14 +636,18 @@
         .catch(() => false);
     }
 
+    function senderExchange() {
+      return outgoingExchange?.armId === assistantAutoSaveArmId ? outgoingExchange : null;
+    }
+
     function noteProviderSendActivation(trigger, event = null, { text = '', composer = null, input = null } = {}) {
-      if (!normalizeText(text) || !deps.noteProviderSubmission || event?.defaultPrevented) return false;
-      return Boolean(
-        deps.noteProviderSubmission({
-          trigger,
-          ...(event ? { confirmation: createSubmissionConfirmation({ event, composer, input }) } : {})
-        })
-      );
+      if (!normalizeText(text) || event?.defaultPrevented) return false;
+      const confirmation = event ? createSubmissionConfirmation({ event, composer, input }) : null;
+      const exchange = senderExchange();
+      if (event?.isTrusted && exchange?.text === normalizeText(text) && !exchange.scope) {
+        exchange.scope = deps.captureAutomationScope?.();
+      }
+      return Boolean(deps.noteProviderSubmission?.({ trigger, ...(confirmation ? { confirmation } : {}) }));
     }
 
     function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null) {
@@ -625,6 +659,7 @@
       const text = normalizeText(rawText) || recentComposerSnapshotText();
       const saveTarget = currentLocalChatTarget();
       if (restored) {
+        outgoingExchange = null;
         resetComposerSnapshot();
         outgoingDomSaveArmedAt = 0;
         if (isAutoSendEnabled()) armAssistantAutoSave('fresh-chat', restored.target);
@@ -661,6 +696,9 @@
       if (lastOutgoingAutoSave.text === text && now - lastOutgoingAutoSave.at < config.outgoingAutoSaveDedupMs) return;
 
       pendingOutgoingAutoSaves.set(text, now);
+      const exchange = { text, target: saveTarget, armId: assistantAutoSaveArmId };
+      outgoingExchange = exchange;
+      savesInProgress++;
 
       setTimeout(async () => {
         const provider = providerInfo();
@@ -681,10 +719,12 @@
           rememberOutgoingSave(text);
           rememberOutgoingUserAutoSaved(provider.key, text);
           outgoingDomSaveArmedAt = 0;
+          if (response?.sessionId === saveTarget?.sessionId) exchange.promptMessageId = response?.message?.id;
           showToast(`Saved your prompt → ${response.sessionTitle || 'active session'}`);
         } catch (error) {
           showToast(error.message || 'Could not auto-save your prompt.', true);
         } finally {
+          savesInProgress--;
           setTimeout(() => pendingOutgoingAutoSaves.delete(text), config.outgoingAutoSaveDedupMs);
         }
       }, config.outgoingAutoSaveDelayMs);
@@ -773,6 +813,7 @@
 
     function resetForTest() {
       assistantAutoSaveTarget = null;
+      outgoingExchange = null;
       assistantAutoSaveArmId = 0;
       lastAssistantAutoSaveArm = { key: '', at: 0 };
       assistantAutoSaveArmedAt = 0;
@@ -788,6 +829,7 @@
 
     return {
       buildSaveIdempotencyKey,
+      hasSaveInProgress: () => savesInProgress > 0,
       messageFingerprint,
       armAssistantAutoSave,
       clearTransientState,

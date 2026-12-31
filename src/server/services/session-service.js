@@ -36,7 +36,11 @@ const {
   updateSessionMessageRecoverably,
   deleteSessionMessageRecoverably
 } = require('../storage/mutation-coordinator');
-const { createCompactionPlanForSession, nextCompactionBatch } = require('./compaction-plan-service');
+const {
+  createCompactionPlanForSession,
+  checkAutomaticCompactionBatch,
+  nextCompactionBatch
+} = require('./compaction-plan-service');
 const { COMPACTION_PLAN_ID_PATTERN, validateCompactionMemory } = require('./compaction-contract');
 const { CURRENT_SESSION_SCHEMA_VERSION, readSessionRecord } = require('../storage/record-validation');
 const { botNameForSession, summarizeSession } = require('./session-format');
@@ -117,6 +121,17 @@ async function planSessionCompaction(sessionId, body = {}) {
   options.preferences = body.preferences;
   options.providerBudget = body.providerBudget;
   return createCompactionPlanForSession(safeSessionId, options);
+}
+
+async function checkSessionCompaction(sessionId, body) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  return checkAutomaticCompactionBatch(safeSessionId, {
+    requestId: validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Compaction request ID'),
+    providerKey: cleanName(body.providerKey, 80, 'Provider key'),
+    planId: validateId(body.planId, COMPACTION_PLAN_ID_PATTERN, 'Compaction plan ID'),
+    exchangeMessageId: validateId(body.exchangeMessageId, MESSAGE_ID_PATTERN, 'Assistant message ID'),
+    promptMessageId: validateId(body.promptMessageId, MESSAGE_ID_PATTERN, 'User message ID')
+  });
 }
 
 async function advanceSessionCompaction(sessionId, body) {
@@ -441,6 +456,7 @@ module.exports = {
   getCheckpointHistory,
   restoreCheckpoint,
   planSessionCompaction,
+  checkSessionCompaction,
   advanceSessionCompaction,
   updateSessionMetadata,
   updateBotName,

@@ -394,6 +394,7 @@
       captureSubmission,
       takeFreshSubmission,
       isRestoredTurn,
+      hasProtectedDraft: () => Boolean(restored && (!restored.firstTurn || restored.draftCleared)),
       isRunning: () => running
     };
   }

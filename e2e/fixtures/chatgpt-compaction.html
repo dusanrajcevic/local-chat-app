@@ -231,6 +231,9 @@
           input.value = '';
           input.dispatchEvent(new Event('input', { bubbles: true }));
           appendTurn('me', text);
+          if (fresh && new URLSearchParams(location.search).has('automation-fixture')) {
+            history.replaceState(null, '', '/c/local-chat-automation?temporary-chat=true');
+          }
 
           if (text.includes(REQUEST_START)) {
             lastHandoffRequest = text;

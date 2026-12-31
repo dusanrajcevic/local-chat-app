@@ -18,6 +18,7 @@
     scope,
     getScopeKey,
     getBudget,
+    automationSettings,
     start,
     supportsFresh,
     onSave,
@@ -82,7 +83,13 @@
         if (command === 'close') return close();
         let response;
         if (command === 'load') response = await send('GET_LOCAL_CHAT_COMPACTION_PREFERENCES');
-        else if (command === 'save') {
+        else if (
+          ['automation-status', 'automation-enable', 'automation-disable', 'automation-recover'].includes(command)
+        ) {
+          response = (await automationSettings?.(command.slice('automation-'.length), { config: data.config })) || {
+            ok: false
+          };
+        } else if (command === 'save') {
           const preferences = shared.normalizePreferences(data.preferences);
           response = await send('SET_LOCAL_CHAT_COMPACTION_PREFERENCES', { preferences });
           if (response?.ok && checkScope()) onSave();

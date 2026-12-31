@@ -1,10 +1,14 @@
 let localApiConfig;
 let contextMeter;
 let compactionPreferences;
+let automationModule;
+let automationProviders;
 if (typeof module !== 'undefined' && module.exports) {
   localApiConfig = require('./local-api');
   contextMeter = require('./content-context-meter');
   compactionPreferences = require('./compaction-preferences');
+  automationModule = require('./background-automation');
+  automationProviders = require('./content-providers');
 } else {
   globalThis.importScripts(
     'local-api.js',
@@ -16,11 +20,14 @@ if (typeof module !== 'undefined' && module.exports) {
     'providers/gemini.js',
     'content-providers.js',
     'fresh-chat-handoff.js',
-    'background-fresh-chat.js'
+    'background-fresh-chat.js',
+    'background-automation.js'
   );
   localApiConfig = globalThis.LocalChatApiConfig;
   contextMeter = globalThis.LocalChatContextMeter;
   compactionPreferences = globalThis.LocalChatCompactionPreferences;
+  automationModule = globalThis.LocalChatBackgroundAutomation;
+  automationProviders = globalThis.LocalChatContentProviders;
 }
 
 const { DEFAULT_LOCAL_APP_URL, DEFAULT_FETCH_TIMEOUT_MS, normalizeBaseUrl, normalizeApiUrl } = localApiConfig;
@@ -663,6 +670,130 @@ async function setCompactionPreferences(payload, sender) {
   return { ok: true, preferences };
 }
 
+const AUTOMATION_STORAGE_KEY = 'localChatCompactionAutomation';
+const automation = automationModule.createCoordinator({
+  read: async () => {
+    if (!chrome.storage.local.setAccessLevel) throw new Error('Protected automation storage is unavailable.');
+    await initializeStorageSecurity();
+    return (await chrome.storage.local.get(AUTOMATION_STORAGE_KEY))[AUTOMATION_STORAGE_KEY];
+  },
+  write: (data) => chrome.storage.local.set({ [AUTOMATION_STORAGE_KEY]: data })
+});
+
+async function automationMessage(command, payload, sender) {
+  const tabId = tabIdFromSender(sender);
+  const documentId = sender.documentId;
+  if (tabId === null || sender.frameId !== 0 || !documentId || !sender.url)
+    throw new Error('Automation requires a provider tab.');
+  const senderUrl = new URL(sender.url);
+  // The sender URL can describe the document before an SPA route change.
+  const url = new URL(payload.page || sender.url);
+  if (url.origin !== senderUrl.origin || !automationProviders.freshChatDestination(url))
+    throw new Error('Unknown automation provider.');
+  const identity = automationProviders.providerConversationIdentity(url);
+  const conversation = identity?.key || url.origin;
+  const concrete = ['conversation', 'temporary'].includes(identity?.kind);
+  const { localAppUrl } = await getSettings();
+  const sessionId = validateObservedStatePart(payload.sessionId, 'session', /^[A-Za-z0-9_-]{1,120}$/);
+  let parent = payload.parent;
+  if (!['finish', 'disable'].includes(command)) {
+    const active = await getActiveSession(localAppUrl);
+    if (active.sessionId !== sessionId) throw new Error('The active Local Chat session changed.');
+    parent = active.session?.kind === 'compacted' ? active.session.parentSessionId : sessionId;
+  }
+  validateObservedStatePart(parent, 'archive', /^[A-Za-z0-9_-]{1,120}$/);
+  const scope = {
+    conversation,
+    parent,
+    sessionId,
+    key: command === 'finish' ? payload.key : JSON.stringify([localAppUrl, conversation, parent])
+  };
+  const owner = { tabId, documentId };
+  if (command === 'manual' || command === 'finish' || (['renew', 'dispatch'].includes(command) && !payload.automatic))
+    return { ...(await automation.handle(command, scope, owner, payload)), parent, key: scope.key };
+  if (!concrete || identity.key !== payload.identity) throw new Error('Open the matching provider conversation.');
+
+  const { settings } = await getLocalChatContextSettings({}, sender);
+  const { preferences } = await getCompactionPreferences(sender);
+  const { window, model } = contextMeter.resolveContextWindow(settings, identity.providerKey, payload.model);
+  const { suggestPercent, reservePercent } = settings.thresholds;
+  const config = window ? JSON.stringify([window, model, suggestPercent, reservePercent, preferences]) : '';
+  const limit = window ? Math.ceil((window * suggestPercent) / 100) : null;
+  const budget = window ? Math.floor((window * (100 - reservePercent)) / 100) : null;
+  const automatic = ['enable', 'observe', 'dispatch', 'renew', 'commit'].includes(command);
+  const focused = async () =>
+    (await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some((tab) => tab.id === tabId);
+  if (automatic && command !== 'observe' && (!window || config !== payload.config || !(await focused())))
+    throw new Error('Automation settings or the active tab changed.');
+
+  if (
+    ['dispatch', 'commit'].includes(command) &&
+    !(await validateAutomationPlan(localAppUrl, sessionId, identity.providerKey, payload))
+  ) {
+    throw new Error('The automatic compaction plan changed.');
+  }
+  const result = await automation.handle(command, scope, owner, {
+    ...payload,
+    config,
+    eligible: payload.eligible === true && Boolean(window) && (command !== 'observe' || (await focused())),
+    ...(command === 'observe'
+      ? { sample: { ...payload.sample, config, limit: limit ?? Number.MAX_SAFE_INTEGER } }
+      : {}),
+    ...(['dispatch', 'commit'].includes(command)
+      ? {
+          validate: async () => {
+            const current = await getLocalChatContextSettings({}, sender);
+            const saved = await getCompactionPreferences(sender);
+            const resolved = contextMeter.resolveContextWindow(current.settings, identity.providerKey, payload.model);
+            const signature = JSON.stringify([
+              resolved.window,
+              resolved.model,
+              current.settings.thresholds.suggestPercent,
+              current.settings.thresholds.reservePercent,
+              saved.preferences
+            ]);
+            return signature === config && (await focused());
+          }
+        }
+      : {})
+  });
+  if (command === 'disable') {
+    const tabs = await chrome.tabs.query({});
+    await Promise.allSettled(
+      tabs.map((tab) =>
+        chrome.tabs.sendMessage(tab.id, {
+          type: 'LOCAL_CHAT_AUTOMATION_DISABLED',
+          payload: { key: scope.key }
+        })
+      )
+    );
+  }
+  return {
+    ...result,
+    currentConfig: config,
+    budget,
+    threshold: suggestPercent,
+    window,
+    preferences,
+    parent,
+    key: scope.key
+  };
+}
+
+async function validateAutomationPlan(localAppUrl, sessionId, providerKey, payload) {
+  const result = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/compaction/check`, {
+    method: 'POST',
+    body: JSON.stringify({
+      providerKey,
+      planId: payload.planId,
+      requestId: payload.requestId,
+      exchangeMessageId: payload.exchangeMessageId,
+      promptMessageId: payload.promptMessageId
+    })
+  });
+  return result?.ok === true;
+}
+
 function validateObservedStatePart(value, label, pattern) {
   const text = String(value || '');
   if (!pattern.test(text)) throw new Error(`Observed context ${label} is invalid.`);
@@ -825,6 +956,13 @@ function handleRuntimeMessage(message, sender, sendResponse) {
           ? freshChat.open(message.payload || {}, sender)
           : freshChat.receive(message.type, sender);
     operation.then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'LOCAL_CHAT_AUTOMATION') {
+    automationMessage(message.command, message.payload || {}, sender)
+      .then(sendResponse)
+      .catch(() => sendResponse({ ok: false, error: 'Automatic compaction is unavailable for this conversation.' }));
     return true;
   }
 
@@ -1012,8 +1150,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage?.addListener) {
   initializeStorageSecurity().catch(() => {});
   chrome.runtime.onMessage.addListener(handleRuntimeMessage);
   if (freshChat) chrome.tabs.onRemoved.addListener(freshChat.close);
+  chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+    if (change.status === 'loading') automation.handle('close', null, { tabId }).catch(() => {});
+  });
   if (chrome.tabs?.onRemoved?.addListener) {
-    chrome.tabs.onRemoved.addListener((tabId) => contextSettingsSubscriberTabs.delete(tabId));
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      contextSettingsSubscriberTabs.delete(tabId);
+      automation.handle('close', null, { tabId }).catch(() => {});
+    });
   }
 }
 

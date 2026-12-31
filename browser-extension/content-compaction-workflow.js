@@ -12,6 +12,7 @@
 
   const RUNNING_PHASES = new Set([
     'loading-source',
+    'countdown',
     'sending-request',
     'waiting-response',
     'validating',
@@ -20,7 +21,13 @@
     'activating'
   ]);
 
-  const CANCELLABLE_PHASES = new Set(['loading-source', 'sending-request', 'waiting-response', 'validating']);
+  const CANCELLABLE_PHASES = new Set([
+    'loading-source',
+    'countdown',
+    'sending-request',
+    'waiting-response',
+    'validating'
+  ]);
 
   const DEFAULTS = Object.freeze({
     sendButtonTimeoutMs: 5000,
@@ -263,18 +270,35 @@
       if (hasGeneratingAssistant())
         throw new Error('Wait for the current assistant response to finish before compacting.');
       checkComposer();
-      const undo = await insertPrompt(prompt);
+      if (run.automatic) {
+        run.automatic.checkCapacity(plan);
+        run.automatic.captureComposer();
+      }
+      const undo = await insertPrompt(prompt, { automatic: Boolean(run.automatic) });
+      run.automatic?.trackUndo(undo);
       let clicked = false;
       try {
         checkRun(run);
-        const sendButton = await waitForSendButton(run);
+        let sendButton = await waitForSendButton(run);
+        const deadline = run.automatic
+          ? await run.automatic.authorize('dispatch', { plan, prompt })
+          : await run.lease?.authorize();
+        if (run.automatic || run.lease) {
+          const composer = findComposerContainer();
+          sendButton = composer ? findSendButtonNear(composer) : null;
+          if (!sendButton || !sendButton.isConnected || isDisabledControl(sendButton))
+            throw new Error('The provider send control changed.');
+        }
         checkRun(run);
         checkComposer(prompt);
         if (hasGeneratingAssistant()) throw new Error('The provider is busy. Retry when generation finishes.');
+        run.automatic?.check(prompt);
         expected.before = new Set(messageContainers());
+        if (deadline !== undefined && Date.now() >= deadline) throw new Error('The provider dispatch permit expired.');
         clicked = true;
         sendButton.click();
       } finally {
+        run.automatic?.trackUndo(null);
         if (!clicked) undo?.();
       }
     }
@@ -342,6 +366,16 @@
       }
     }
 
+    async function releaseManualLease(run, outcome) {
+      if (!run.lease) return;
+      try {
+        await run.lease.finish(outcome);
+      } catch {
+        // A lost release expires in the worker and remains uncertain after a dispatch.
+      }
+      run.lease = null;
+    }
+
     async function executePlan(run, replanning) {
       const expected = run.expected;
       expected.requestId = (!replanning && run.requestId) || protocol.createCompactionRequestId();
@@ -360,11 +394,22 @@
       if (plan.status === 'noop') {
         if (plan.warning) throw new Error(plan.warning.message);
         const detail = 'No older exchanges are eligible. Nothing was sent.';
+        await releaseManualLease(run, 'complete');
         setState('complete', { ...expected, detail });
         showToast(detail);
         return run.fresh
           ? { ok: true, noop: true, sessionId: plan.continuationSessionId || sessionId, sourceSessionId: sessionId }
           : { ok: true, noop: true, sessionId };
+      }
+      if (
+        run.automatic &&
+        (plan.parentSessionId !== run.automatic.parent ||
+          plan.rebuildRequired ||
+          plan.willPruneCheckpoint ||
+          plan.preview?.overflow ||
+          plan.warning)
+      ) {
+        throw new Error('This plan needs manual review in Compaction settings.');
       }
       if (run.fresh) checkComposer();
       run.expiresAt = Date.parse(plan.expiresAt);
@@ -375,7 +420,17 @@
       }
       const estimate = Math.ceil((plan.coverageEnd - start) / plan.nextBatch.messages.length);
       const preview = run.settings ? preferences.describePreview(plan, providerInfo().name, run.sessionTitle) : '';
-      if (
+      if (run.automatic) {
+        setState('countdown', expected);
+        await run.automatic.countdown({
+          start: start + 1,
+          end: plan.coverageEnd,
+          estimate,
+          settings: run.settings,
+          plan
+        });
+        checkRun(run);
+      } else if (
         run.rebuild ||
         estimate > 1 ||
         replanning ||
@@ -408,6 +463,7 @@
         expected.requestId = plan.requestId;
         expected.progress = `Batch ${++batchNumber} · Messages ${plan.nextBatch.startIndex + 1}–${plan.nextBatch.endNumber} of ${plan.coverageEnd}`;
         setState('sending-request', { ...expected, detail: batchNumber === 1 ? quickPreview : '' });
+        if (run.automatic && (plan.rebuildRequired || plan.warning)) throw new Error('This batch needs manual review.');
         await sendCompactionRequest(expected, run, plan);
         checkRun(run);
         setState('waiting-response', expected);
@@ -427,12 +483,17 @@
         validatePlan(next.plan, expected, run, plan);
         plan = next.plan;
       }
+      if (run.automatic) {
+        await run.automatic.authorize('commit', { plan });
+        checkRun(run);
+      }
       setState('persisting', expected);
       const persisted = await sendCheckedRuntimeMessage('UPSERT_LOCAL_CHAT_COMPACTION', payload);
       assertConversationUnchanged(expected);
       const compactedSessionId = persisted.sessionId;
       if (!compactedSessionId) throw new Error('Local Chat App did not return the compacted session ID.');
       if (run.fresh) {
+        await releaseManualLease(run, 'complete');
         setState('complete', { requestId: plan.requestId, sessionId: compactedSessionId });
         return { ok: true, sessionId: compactedSessionId, sourceSessionId: sessionId };
       }
@@ -446,6 +507,7 @@
       }
       setActiveSession({ sessionId: compactedSessionId, session: persisted.session });
       refreshSidebar(true);
+      await releaseManualLease(run, 'complete');
       setState('complete', { requestId: plan.requestId, sessionId: compactedSessionId });
       showToast(`Compacted → ${persisted.sessionTitle || 'compacted session'}`);
       return {
@@ -470,18 +532,25 @@
         document: currentDocument()
       };
       run.sessionTitle = target.sessionTitle || 'Selected local chat';
+      if (!run.automatic && deps.acquireManualLease) {
+        run.lease = await deps.acquireManualLease(target.sessionId);
+        checkRun(run);
+      }
       if (loadPreferences || run.override !== undefined) {
         setState('loading-source', run.expected);
         const choice = run.override ?? (await loadPreferences());
-        run.settings = preferences.resolvePreferences(choice);
-        run.providerBudget = preferences.normalizeProviderBudget(await getProviderBudget());
+        run.settings = preferences.resolvePreferences(
+          run.automatic ? preferences.normalizePreferences(choice) : choice
+        );
+        run.providerBudget = preferences.normalizeProviderBudget(run.automatic?.budget ?? (await getProviderBudget()));
         checkRun(run);
       }
       try {
         return await executePlan(run, false);
       } catch (error) {
         assertNotCancelled(run);
-        if (error.action !== 'replan' || !['persisting', 'validating'].includes(state.phase)) throw error;
+        if (run.automatic || error.action !== 'replan' || !['persisting', 'validating'].includes(state.phase))
+          throw error;
         assertConversationUnchanged(run.expected);
         return executePlan(run, true);
       }
@@ -492,31 +561,44 @@
       rebuild = false,
       preferences: override,
       requestId,
-      review = false
+      review = false,
+      automatic
     } = {}) {
       if (activePromise || RUNNING_PHASES.has(state.phase)) {
         return Promise.reject(new Error('A compaction is already in progress.'));
       }
 
-      const run = { cancelled: false, fresh, rebuild, override, requestId, review };
+      const run = {
+        cancelled: false,
+        fresh: !automatic && fresh,
+        rebuild: !automatic && rebuild,
+        override,
+        requestId,
+        review,
+        automatic
+      };
       activeRun = run;
       activePromise = runCompaction(run)
-        .catch((error) => {
+        .catch(async (error) => {
           if (run.cancelled || isCancellationError(error)) {
+            await releaseManualLease(run, 'cancelled');
             setState('cancelled', {
               requestId: state.requestId,
               sessionId: state.sessionId
             });
-            showToast('Compaction cancelled.');
+            if (!automatic) showToast('Compaction cancelled.');
             return { ok: false, cancelled: true, requestId: state.requestId, sessionId: state.sessionId };
           }
 
+          await releaseManualLease(run, 'paused');
           setState('error', {
             requestId: state.requestId,
             sessionId: state.sessionId,
-            error: error?.message || 'Compaction failed.'
+            error: automatic
+              ? 'Automatic compaction paused. Review the conversation and use manual Compact to recover.'
+              : error?.message || 'Compaction failed.'
           });
-          showToast(error?.message || 'Could not compact this conversation.', true);
+          if (!automatic) showToast(error?.message || 'Could not compact this conversation.', true);
           throw error;
         })
         .finally(() => {
@@ -548,6 +630,7 @@
 
     return {
       restoreProtocolTurns,
+      hasGeneratingAssistant,
       getState,
       isRunning,
       startCompaction,

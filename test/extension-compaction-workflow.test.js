@@ -125,6 +125,7 @@ function createHarness(options = {}) {
       },
       findComposerContainer: () => ({ id: 'composer' }),
       findSendButtonNear: () => ({
+        isConnected: true,
         click() {
           sent = true;
           const request = prompts.length ? fakeContainer('me', '') : requestContainer;
@@ -913,4 +914,119 @@ test('a modified or outdated configured plan cannot reach the provider', async (
   });
   await assert.rejects(harness.workflow.startCompaction(), /settings did not match/);
   assert.equal(harness.sent, false);
+});
+
+function automaticHarness(options = {}) {
+  const { resolvePreferences } = require('../browser-extension/compaction-preferences');
+  const requestId = 'compact:req:workflow-001';
+  const parent = 'chat_1700000000000_11111111';
+  const providerBudget = 30000;
+  const plan = planFor(requestId, {
+    parentSessionId: parent,
+    settings: resolvePreferences({ preset: 'programming' }),
+    providerBudget,
+    summaryTargetTokens: 3000,
+    preview: { start: 1, end: 2, requestCount: 1 },
+    estimates: { promptTokens: 600, outputTargetTokens: 3000, inputTokenLimit: 30000, retainedMessages: 2 },
+    ...options.plan
+  });
+  const authorization = [];
+  const harness = createHarness({
+    ...options,
+    plan,
+    confirmRun() {
+      throw new Error('Automatic Compact unexpectedly requested manual confirmation.');
+    }
+  });
+  const run = {
+    budget: providerBudget,
+    parent,
+    check() {},
+    checkCapacity() {},
+    captureComposer() {},
+    trackUndo() {},
+    countdown: async () => {},
+    async authorize(command) {
+      authorization.push(command);
+      return options.authorize?.(harness, command);
+    }
+  };
+  return { ...harness, authorization, run, plan };
+}
+
+test('automatic mode uses saved preferences, rejects one-run focus and cannot rebuild or continue', async () => {
+  const h = automaticHarness();
+  const result = await h.workflow.startCompaction({
+    automatic: h.run,
+    fresh: true,
+    rebuild: true,
+    preferences: { preset: 'programming', focus: 'Private manual focus' }
+  });
+  assert.equal(result.ok, true);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(protocol.isCompactionRequestText(h.prompts[0]));
+  assert.doesNotMatch(h.prompts[0], /Private manual focus/);
+  assert.deepEqual(h.authorization, ['dispatch', 'commit']);
+  assert.deepEqual(
+    h.runtimeMessages.map(({ type }) => type),
+    ['PLAN_LOCAL_CHAT_COMPACTION', 'UPSERT_LOCAL_CHAT_COMPACTION', 'SET_ACTIVE_LOCAL_CHAT_SESSION']
+  );
+  assert.equal(h.runtimeMessages[0].payload.rebuildFromParent, undefined);
+});
+
+test('exceptional automatic plans stop before provider submission', async () => {
+  for (const plan of [{ willPruneCheckpoint: true }, { rebuildRequired: true }]) {
+    const h = automaticHarness({ plan });
+    await assert.rejects(
+      h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }),
+      /manual review/
+    );
+    assert.equal(h.prompts.length, 0);
+  }
+});
+
+test('automatic cancel immediately before the click sends nothing', async () => {
+  const h = automaticHarness({ authorize: async ({ workflow }) => workflow.cancelCompaction() });
+  const result = await h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } });
+  assert.equal(result.cancelled, true);
+  assert.equal(h.prompts.length, 0);
+});
+
+test('automatic timeout, malformed output, or failed persistence never sends another provider request', async () => {
+  for (const options of [
+    { response: false, responseTimeoutMs: 1, sleep: () => new Promise((resolve) => setTimeout(resolve, 1)) },
+    { responseText: 'Provider refusal' },
+    { runtime: ({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION' && { ok: false, action: 'replan' } }
+  ]) {
+    const h = automaticHarness(options);
+    await assert.rejects(h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }));
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.runtimeMessages.filter(({ type }) => type === 'PLAN_LOCAL_CHAT_COMPACTION').length, 1);
+    assert.ok(!h.runtimeMessages.some(({ type }) => type === 'SET_ACTIVE_LOCAL_CHAT_SESSION'));
+  }
+});
+
+test('a reduced budget at the second automatic batch preserves the last committed memory', async () => {
+  let next;
+  let dispatches = 0;
+  const h = automaticHarness({
+    plan: { coverageEnd: 3 },
+    runtime: ({ type }) => type === 'NEXT_LOCAL_CHAT_COMPACTION' && { ok: true, plan: next },
+    authorize: async (_harness, command) => {
+      if (command === 'dispatch' && ++dispatches === 2) throw new Error('Current budget is insufficient.');
+    }
+  });
+  next = {
+    ...h.plan,
+    requestId: 'handoff:req:second',
+    previousMemory: memory(),
+    nextBatch: { startIndex: 2, endNumber: 3, messages: [{ sender: 'me', text: 'Next archived message.' }] }
+  };
+  await assert.rejects(
+    h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }),
+    /budget is insufficient/
+  );
+  assert.deepEqual(h.authorization, ['dispatch', 'dispatch']);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(!h.runtimeMessages.some(({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION'));
 });

@@ -11,6 +11,8 @@
     const action = find('#localChatCompactionAction');
     const preview = find('[role="status"]');
     const error = find('[role="alert"]');
+    const automation = find('[data-automation-settings]');
+    let automationConfig;
     let loaded = false;
     let saving = false;
     let sequence = 0;
@@ -76,7 +78,7 @@
       }
       if (event.key !== 'Tab') return;
       const controls = [...overlay.querySelectorAll('button, select, input, textarea')].filter(
-        (control) => !control.disabled
+        (control) => !control.disabled && !control.hidden && !control.closest('details:not([open])')
       );
       const first = controls[0];
       const last = controls.at(-1);
@@ -84,6 +86,42 @@
         event.preventDefault();
         (event.shiftKey ? last : first)?.focus();
       }
+    }
+
+    async function refreshAutomation() {
+      if (!automation) return;
+      const state = await send('automation-status');
+      automation.hidden = false;
+      const label = find('[data-automation-status]');
+      const disclosure = find('[data-automation-disclosure]');
+      const enable = find('[data-action="automation-enable"]');
+      const disable = find('[data-action="automation-disable"]');
+      const recover = find('[data-action="automation-recover"]');
+      automationConfig = state?.currentConfig;
+      enable.hidden = !state?.ok || !automationConfig || (state.enabled && state.config === automationConfig);
+      disable.hidden = !state?.enabled;
+      recover.hidden = !state?.enabled || state.status !== 'paused';
+      if (!state?.ok) {
+        disclosure.textContent = 'Open an identifiable provider conversation with an active Local Chat session.';
+        label.textContent = 'Off';
+        return;
+      }
+      const preset = state.preferences && shared.resolvePreferences(state.preferences);
+      disclosure.textContent =
+        `Send older archived messages and previous generated memory from ${scope.sessionTitle} to this ${scope.providerName} conversation. Compact only leaves the provider’s existing context in place. ` +
+        (automationConfig
+          ? `The trigger is ${state.threshold}% of the configured window. Saved preset: ${shared.PRESETS[preset.preset].label}, ${preset.summaryTargetTokens} summary tokens and ${preset.retainTokens} recent tokens. `
+          : 'Set a provider or model window in Context settings to enable. ') +
+        'A run can make multiple requests and consume provider usage or rate limits. Cancel during the 10-second sidebar countdown or disable here or in the sidebar. A dispatched request cannot be recalled.';
+      label.textContent =
+        state.status === 'paused'
+          ? 'Paused. Review the provider chat and local memory. Resume watching to allow a future crossing.' +
+            (state.dispatched ? ' A request may already be in the provider chat.' : '')
+          : state.enabled
+            ? state.config === automationConfig
+              ? 'Enabled for this conversation.'
+              : 'Settings changed. Review and enable again.'
+            : 'Off';
     }
 
     function clearPreview() {
@@ -102,6 +140,14 @@
       clearPreview();
       const request = sequence;
       try {
+        if (command.startsWith('automation-')) {
+          if (!event.isTrusted) return;
+          saving = true;
+          const response = await send(command, { config: automationConfig });
+          if (!response?.ok) throw new Error('Could not update automatic Compact for this conversation.');
+          await refreshAutomation();
+          return;
+        }
         if (command === 'defaults') {
           updateFields();
           focus.value = '';
@@ -117,6 +163,7 @@
           saving = false;
           if (request !== sequence) return;
           preview.textContent = 'Defaults saved. Any focus text still applies only to this run.';
+          void refreshAutomation();
           return;
         }
         const settings = shared.resolvePreferences({ ...choice, focus: focus.value });
@@ -155,6 +202,7 @@
         overlay.querySelectorAll('button[data-action]').forEach((button) => {
           button.disabled = false;
         });
+        void refreshAutomation();
         if (document.activeElement === find('[data-action="cancel"]')) preset.focus();
       })
       .catch((failure) => {

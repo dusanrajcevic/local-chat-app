@@ -570,12 +570,12 @@
       return input;
     }
 
-    function insertCompactionPrompt(prompt) {
+    function insertCompactionPrompt(prompt, { automatic = false } = {}) {
       // Compaction sends a prompt and must avoid paste-to-attachment conversion.
       const input = checkCompactionComposer();
-      input.focus();
+      if (!automatic) input.focus();
       if (input !== checkCompactionComposer()) throw new Error('The composer changed.');
-      if (!input.isContentEditable || !document.execCommand?.('insertText', false, prompt)) {
+      if (automatic || !input.isContentEditable || !document.execCommand?.('insertText', false, prompt)) {
         setNativeValue(input, prompt);
         dispatchComposerInputEvents(input, prompt);
       }
@@ -1531,6 +1531,8 @@
       removePastedTextAttachmentsNearComposer,
       waitForComposerInput,
       clearComposerForLocalChatLoad,
+      isLoadInProgress: () => Boolean(currentLoad),
+      hasCompactionAttachments: () => composerAttachments(findComposerContainer({ visibleOnly: true })).length > 0,
       checkCompactionComposer,
       insertCompactionPrompt,
       measureSerializedContext,

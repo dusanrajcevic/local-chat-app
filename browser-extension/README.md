@@ -87,6 +87,16 @@ The settings dialog runs in an extension-origin frame inside a closed shadow roo
 
 Changing the preset or focus cannot recover information omitted from prior summaries. Use **Rebuild from original archive** to reconsider older messages with the new priorities.
 
+### Automatic Compact
+
+Automatic Compact is off until you enable it in **Compaction settings → Automatic Compact**. Consent applies to the named provider conversation and its canonical Local Chat archive. Its compacted child shares that consent. Every other provider conversation requires its own opt-in. The dialog shows the saved preset, the destination, the data sent, the threshold and possible provider usage. One-run focus and pinned notes are excluded from automatic compaction prompts. Archived messages that are also linked pins remain eligible as archive content.
+
+Use **Context settings** to configure a provider or model window, the **Suggest** threshold and the reply reserve. Automatic Compact watches only a provider transcript the extension has verified from an empty new chat through successfully auto-saved user and assistant turns. It estimates visible text with the same UTF-8-based units as the meter. Opening a historical chat, importing local messages or changing settings cannot create a crossing. Gaps, unsupported attachments and an unknown window can prevent a send. A settings change requires renewed consent and a verified below-threshold baseline before another crossing. Usage stays above the threshold after Compact only because the provider keeps its conversation history.
+
+A crossing starts a local plan and a **10-second countdown** in the sidebar. It shows the provider, estimated usage, threshold, preset, message coverage and request count. Use **Cancel automatic Compact** to stop this run or **Disable automatic Compact** to revoke consent across tabs. Typing, leaving the conversation or losing the foreground tab stops pending work. Each batch must fit alongside the estimated provider history and reserved output. Provider-side hidden context and actual tokenization remain unknown.
+
+**Waiting for provider**, **Validating memory**, **Completed** and **Paused** distinguish provider work from local persistence. A request already dispatched may finish, remain in the provider conversation and consume usage. A timeout, stale plan, uncertain submission or interrupted run pauses automatic retries. Review the provider chat and local memory, then use manual **Compact** if appropriate. **Resume watching future crossings** acknowledges a pause without sending a request. Rebuilds, checkpoint pruning and other exceptional plans require manual review. Automatic Compact stays in the current provider chat and submits only compaction requests.
+
 ### Rebuild from original archive
 
 Select the local chat and choose **Rebuild from original archive** in the sidebar. Confirm the provider, message range and estimated request count even for a single batch. The first request uses no prior memory. Each later batch carries only the validated memory from the preceding batch and the next bounded range. If a conflict requires a fresh plan, approve that plan before any requests are resent. Cancel before saving to keep the last committed memory. Any requests already sent stay in the provider conversation.

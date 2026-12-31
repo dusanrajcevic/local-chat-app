@@ -109,6 +109,7 @@ test('only routes that consume bodies install the JSON-object middleware', () =>
     'POST /api/sessions',
     'POST /api/sessions/:sessionId/compaction/plan',
     'POST /api/sessions/:sessionId/compaction/next',
+    'POST /api/sessions/:sessionId/compaction/check',
     'POST /api/sessions/:sessionId/compaction/history/:revisionId',
     'PUT /api/sessions/:sessionId/compaction',
     'PATCH /api/sessions/:sessionId',

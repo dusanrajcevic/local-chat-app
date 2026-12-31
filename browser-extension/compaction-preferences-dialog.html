@@ -66,6 +66,20 @@
             archive to reconsider older messages.
           </p>
           <div class="local-chat-modal-error" role="alert"></div>
+          <details data-automation-settings hidden>
+            <summary>Automatic Compact</summary>
+            <p data-automation-disclosure></p>
+            <p data-automation-status aria-live="polite"></p>
+            <button type="button" class="local-chat-modal-button" data-action="automation-enable" hidden>
+              Enable automatic Compact
+            </button>
+            <button type="button" class="local-chat-modal-button" data-action="automation-disable" hidden>
+              Disable automatic Compact
+            </button>
+            <button type="button" class="local-chat-modal-button" data-action="automation-recover" hidden>
+              Resume watching future crossings
+            </button>
+          </details>
           <div class="local-chat-compaction-preview" role="status" aria-live="polite"></div>
           <div class="local-chat-modal-actions local-chat-compaction-preferences-actions">
             <button type="button" class="local-chat-modal-button" data-action="defaults" disabled>

@@ -118,6 +118,8 @@ The sidebar context meter shows estimated tokens for the observed provider conve
 
 **Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context.
 
+**Automatic Compact** is off by default. Enable it for a specific provider conversation in **Compaction settings**. It requires a verified, auto-saved threshold crossing, shows a cancellable ten-second countdown and uses Compact only. [Automatic Compact setup and recovery](browser-extension/README.md#automatic-compact)
+
 Use **Compaction settings** in the sidebar to choose a preset, adjust Custom token targets or give the current run a focus. Preview the planned coverage and estimated sizes before sending. Saved defaults stay in this browser profile. To reconsider details omitted by earlier summaries, choose **Rebuild from original archive**. [Compaction preset and budget details](browser-extension/README.md#compaction-settings)
 
 Use **Compact & Continue** to prepare the same local continuation in a fresh tab on the same provider. When the composer says **Ready to review**, review the context, add your question on a new line, and send it yourself. With autosave enabled, Local Chat saves the new question and completed reply without duplicating the restored context. If you edit the context before sending, Local Chat asks which new text to save. If the transfer fails, retry with the committed context or use **Copy context** or **Load past conversations** in an empty chat.

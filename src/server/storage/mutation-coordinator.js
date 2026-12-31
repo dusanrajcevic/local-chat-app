@@ -2356,7 +2356,7 @@ async function prepareCompactionPayload({ parent, parentDateDir, child, childFou
   };
 }
 
-async function validateCompactionBatch({ parent, child }, request) {
+async function validateCompactionBatch({ parent, child }, request, { preflight = false } = {}) {
   if (!request.planId) {
     throw compactionReplanError('plan_missing', 'A compaction plan is required before saving v2 memory.');
   }
@@ -2382,7 +2382,7 @@ async function validateCompactionBatch({ parent, child }, request) {
   }
 
   await assertActiveSession(plan.activeSessionId);
-  if (estimateTokens(JSON.stringify(request.memory)) > plan.summaryTargetTokens) {
+  if (!preflight && estimateTokens(JSON.stringify(request.memory)) > plan.summaryTargetTokens) {
     throw appError(400, 'Compaction memory exceeds the planned summary token budget.');
   }
   const snapshot = plan.snapshot;
@@ -2451,6 +2451,22 @@ async function validateCompactionBatch({ parent, child }, request) {
       'stale_plan_prefix',
       'Conversation messages changed after planning; plan again before saving.'
     );
+  }
+
+  if (
+    preflight &&
+    (!plan.activeSessionId ||
+      plan.allowLegacyConflict ||
+      plan.rebuildRequired ||
+      plan.invalidated ||
+      (child?.checkpoints?.length ?? 0) >= CHECKPOINT_LIMIT ||
+      parentMessages.length !== cutoff.messageCount ||
+      parentMessages.at(-1)?.id !== request.exchangeMessageId ||
+      parentMessages.at(-1)?.sender !== 'bot' ||
+      parentMessages.at(-2)?.id !== request.promptMessageId ||
+      parentMessages.at(-2)?.sender !== 'me')
+  ) {
+    throw compactionReplanError('stale_exchange', 'The saved exchange or automatic compaction plan changed.');
   }
 
   return plan;
