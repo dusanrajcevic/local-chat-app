@@ -499,7 +499,7 @@ test('pinned fresh-chat preparation binds the preview to the source document and
 });
 
 for (const existingConversation of [false, true]) {
-  test(`autosave blocks a retained pinned draft after navigation (${existingConversation ? 'Load past' : 'Compact & Continue'})`, async (t) => {
+  test(`autosave blocks a retained or restored pinned draft after navigation (${existingConversation ? 'Load past' : 'Compact & Continue'})`, async (t) => {
     const { createAutosaveController } = require('../browser-extension/content-autosave');
     let activeSession = 'child';
     const { controller, addInput, notices } = contentFixture(t, chatGptFreshUrl, {
@@ -534,9 +534,11 @@ for (const existingConversation of [false, true]) {
       existingConversation
     )(true);
     input.value = text + '\n\nNew question';
+    const send = () => button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    button.addEventListener('click', (event) => event.preventDefault(), { once: true });
+    assert.equal(send(), false, 'the provider cancels the initial send');
     window.history.pushState({}, '', '/c/unrelated');
     activeSession = 'unrelated';
-    const send = () => button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
     assert.equal(send(), false);
     assert.equal(input.value, text + '\n\nNew question');
     assert.match(notices.at(-1), /clear.*reload/i);
@@ -544,7 +546,16 @@ for (const existingConversation of [false, true]) {
     assert.deepEqual(saves, []);
     input.value = '';
     input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    input.value = text + '\n\nNew question';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    assert.equal(send(), false, 'a provider restoring the draft must not release the guard');
+    assert.equal(input.value, text + '\n\nNew question');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.deepEqual(saves, []);
+    input.value = '';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
     input.value = 'Ordinary new draft';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
     assert.equal(send(), true);
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.deepEqual(

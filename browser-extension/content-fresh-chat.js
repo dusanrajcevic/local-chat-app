@@ -5,6 +5,8 @@
 })(globalThis, function createFreshChatContentApi() {
   'use strict';
 
+  const CLEARED_DRAFT_GRACE_MS = 60_000;
+
   function createFreshChatController(deps) {
     const {
       send,
@@ -21,6 +23,7 @@
       showToast
     } = deps;
     let restored = null;
+    let clearedDraftTimer = null;
     let running = false;
     let retry = null;
     let status = null;
@@ -194,6 +197,7 @@
         hasPins: Boolean(result.context?.pinnedContextCount),
         existingConversation
       };
+      clearTimeout(clearedDraftTimer);
       restored = insertion;
       return (ready) => {
         insertion.ready = ready;
@@ -201,34 +205,61 @@
       };
     }
 
+    function containsRestoredDraft(raw) {
+      const text = normalizeText(raw);
+      return (
+        text.includes(normalizeText(restored.context)) ||
+        Boolean(restored.submitted && text.includes(normalizeText(restored.submitted)))
+      );
+    }
+
     function observeComposerInput(input) {
-      if (!restored || input !== composer.chooseComposerInput() || composer.rawComposerText(input).trim()) return;
-      if (restored.failed || restored.ready) {
-        // A provider can clear the composer before its submitted turn renders.
-        // Keep that capture pending, but release the cleared draft.
-        if (restored.submitted) restored.draftCleared = true;
-        else restored = null;
+      if (!restored || input !== composer.chooseComposerInput()) return;
+      const raw = composer.rawComposerText(input);
+      if (raw.trim()) {
+        if (restored.draftCleared && containsRestoredDraft(raw)) {
+          clearTimeout(clearedDraftTimer);
+          restored.draftCleared = false;
+        }
+        return;
+      }
+      if (restored.draftCleared || (!restored.failed && !restored.ready)) return;
+      // A provider may clear and restore the textbox or render a sent turn later.
+      // Keep one cleared draft in memory briefly so it can still be recognized.
+      restored.draftCleared = true;
+      if (!restored.firstTurn) {
+        const insertion = restored;
+        clearedDraftTimer = setTimeout(() => {
+          if (restored !== insertion || !insertion.draftCleared || insertion.firstTurn) return;
+          if (containsRestoredDraft(composer.rawComposerText(composer.chooseComposerInput()))) {
+            insertion.draftCleared = false;
+          } else {
+            restored = null;
+          }
+        }, CLEARED_DRAFT_GRACE_MS);
+        clearedDraftTimer?.unref?.();
       }
     }
 
     function freshComposerText(input = composer.chooseComposerInput()) {
-      if (!restored || restored.draftCleared || restored.firstTurn) return undefined;
+      if (!restored || (restored.firstTurn && !restored.draftCleared)) return undefined;
       return composer.rawComposerText(input);
     }
 
     function captureSubmission(raw, event) {
       if (!restored) return null;
-      if (restored.draftCleared) return null;
+      if (restored.draftCleared) {
+        if (!normalizeText(raw)) return { skip: true };
+        if (!containsRestoredDraft(raw)) return null;
+        clearTimeout(clearedDraftTimer);
+        restored.draftCleared = false;
+      }
       const navigated = location.href !== restored.initialPage;
       const wrongSession =
         (restored.hasPins || restored.existingConversation) &&
         restored.ready &&
         deps.activeSessionId() !== restored.target.sessionId;
-      const retainedAfterSend =
-        restored.firstTurn &&
-        (normalizeText(raw) === normalizeText(restored.submitted) ||
-          normalizeText(raw).startsWith(normalizeText(restored.context)));
-      if ((navigated || wrongSession) && (!restored.firstTurn || retainedAfterSend)) {
+      if ((navigated || wrongSession) && (!restored.firstTurn || containsRestoredDraft(raw))) {
         event?.preventDefault();
         event?.stopImmediatePropagation();
         showToast(
@@ -243,10 +274,7 @@
         if (repeated || !raw) return { skip: true };
       }
       if (event?.type === 'pointerdown') return { skip: true };
-      if (!raw && restored.failed) {
-        restored = null;
-        return { skip: true };
-      }
+      if (!raw && restored.failed) return { skip: true };
       if (!restored.ready) {
         event?.preventDefault();
         event?.stopImmediatePropagation();
