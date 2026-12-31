@@ -314,6 +314,7 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
       assertPattern(key, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'deletedMessageKeys');
   }
   if (session.detached !== undefined) validateDetachEvidence(session.detached);
+  if (session.pairedTrashEvidence !== undefined) validateDetachEvidence(session.pairedTrashEvidence);
 
   if (!Array.isArray(session.messages)) throw storedDataError(kind, 'messages must be an array');
   const messageIds = new Set();

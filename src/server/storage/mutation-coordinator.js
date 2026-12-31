@@ -61,7 +61,7 @@ const {
   assertConsistentCopies,
   detachEvidence,
   recordDigest,
-  reconcileDetachedChild,
+  reconcileTrashedChild,
   childRevisionMatches,
   computeChildRevision,
   compactedBoundaryIndex,
@@ -364,6 +364,7 @@ function validateCompactedLifecycleMutationPayload(payload) {
   }
 
   if (payload.action === 'trash-pair') {
+    if (payload.pairedTrashEvidence !== undefined) validateDetachEvidence(payload.pairedTrashEvidence);
     validateSessionLocation(payload, 'parent');
     validateSessionLocation(payload, 'child');
     if (payload.parentLocation !== 'active') {
@@ -603,6 +604,8 @@ async function applyTrashSession(mutation) {
     if (sourceSession) {
       sourceSession = { ...sourceSession, deletedAt: mutation.startedAt };
       if (mutation.payload.detached) sourceSession.detached = mutation.payload.detached;
+      if (mutation.payload.pairedTrashEvidence)
+        sourceSession.pairedTrashEvidence = mutation.payload.pairedTrashEvidence;
       if (trashSession) {
         if (recordDigest(sourceSession) !== recordDigest(trashSession)) throw recoveryConflict();
       } else {
@@ -925,6 +928,7 @@ async function prepareTrashMutationPlan(sessionId, sourceDateDir) {
     }
     const payload = {
       action: 'trash-pair',
+      ...(!childFound.trashed && { pairedTrashEvidence: detachEvidence(target, child) }),
       parentSessionId: target.id,
       childSessionId: child.id
     };
@@ -954,6 +958,33 @@ function restoreDateForSession(session) {
   return dateFolderName(new Date(session.createdAt));
 }
 
+function checkPairRestoration(parent, child) {
+  if (
+    parent.kind !== 'normal' ||
+    child.kind !== 'compacted' ||
+    parent.compactedSessionId !== child.id ||
+    child.parentSessionId !== parent.id
+  ) {
+    throw recoveryConflict();
+  }
+  reconcileTrashedChild(parent, structuredClone(child), new Date().toISOString());
+}
+
+function preparePairRestore(parent, child, requestedSessionId) {
+  checkPairRestoration(parent, child);
+  return {
+    type: 'compacted-session-lifecycle',
+    payload: {
+      action: 'restore-pair',
+      requestedSessionId,
+      parentSessionId: parent.id,
+      childSessionId: child.id,
+      parentRestoreDate: restoreDateForSession(parent),
+      childRestoreDate: restoreDateForSession(child)
+    }
+  };
+}
+
 async function prepareRestoreMutationPlan(sessionId) {
   const trashFile = path.join(TRASH_DIR, `${sessionId}.json`);
   const target = await readSessionIfExists(trashFile, { expectedId: sessionId, trashed: true });
@@ -974,23 +1005,8 @@ async function prepareRestoreMutationPlan(sessionId) {
     if (child.kind !== 'compacted' || child.parentSessionId !== target.id) {
       throw storedDataError('session', 'compacted session relationship is inconsistent');
     }
-    if (!childFound.trashed) {
-      return {
-        type: 'restore-session',
-        payload: { sessionId, restoreDate: restoreDateForSession(target) }
-      };
-    }
-    return {
-      type: 'compacted-session-lifecycle',
-      payload: {
-        action: 'restore-pair',
-        requestedSessionId: target.id,
-        parentSessionId: target.id,
-        childSessionId: child.id,
-        parentRestoreDate: restoreDateForSession(target),
-        childRestoreDate: restoreDateForSession(child)
-      }
-    };
+    if (!childFound.trashed) throw recoveryConflict();
+    return preparePairRestore(target, child, target.id);
   }
 
   const parentFound = await findSessionFile(target.parentSessionId, true);
@@ -1002,24 +1018,14 @@ async function prepareRestoreMutationPlan(sessionId) {
     if (parent.compactedSessionId !== target.id) {
       throw appError(409, 'Cannot restore compacted session because its parent no longer references it.');
     }
-    return {
-      type: 'compacted-session-lifecycle',
-      payload: {
-        action: 'restore-pair',
-        requestedSessionId: target.id,
-        parentSessionId: parent.id,
-        childSessionId: target.id,
-        parentRestoreDate: restoreDateForSession(parent),
-        childRestoreDate: restoreDateForSession(target)
-      }
-    };
+    return preparePairRestore(parent, target, target.id);
   }
 
   if (parent.compactedSessionId && parent.compactedSessionId !== target.id) {
     throw appError(409, 'Parent session already has a different compacted session.');
   }
   // Fail before journaling if the trash file contains independent content.
-  reconcileDetachedChild(parent, structuredClone(target), new Date().toISOString());
+  reconcileTrashedChild(parent, structuredClone(target), new Date().toISOString());
   const payload = {
     action: 'restore-child',
     requestedSessionId: target.id,
@@ -1085,13 +1091,8 @@ async function syncCompactedChildMetadata(parent, child, childFile, mutation) {
   await writeJson(childFile, child);
 }
 
-function purgeStaleMemoryOnRestore(parent, child, startedAt) {
+function purgeStaleMemoryOnRestore(parent, child) {
   pruneInvalidCheckpoints(parent, child);
-  const revision = checkpointFromCompaction(child.compaction);
-  if (revision && !checkpointMatchesParent(parent, revision)) {
-    child.compaction.invalidatedAt = startedAt;
-    child.compaction.invalidatedReason = 'parent-changed-in-trash';
-  }
   if (child.compaction.invalidatedAt) redactInvalidMemory(child);
 }
 
@@ -1108,7 +1109,11 @@ async function applyCompactedSessionLifecycle(mutation) {
     if (payload.childLocation === 'active') {
       await applyTrashSession({
         ...mutation,
-        payload: { sessionId: childSessionId, sourceDateDir: payload.childDateDir }
+        payload: {
+          sessionId: childSessionId,
+          sourceDateDir: payload.childDateDir,
+          pairedTrashEvidence: payload.pairedTrashEvidence
+        }
       });
     }
     await checkpoint('compacted-lifecycle:after-child-trash', mutation);
@@ -1142,6 +1147,13 @@ async function applyCompactedSessionLifecycle(mutation) {
   }
 
   if (action === 'restore-pair') {
+    const parentFound = await findSessionFile(parentSessionId, true);
+    const childFound = await findSessionFile(childSessionId, true);
+    if (!parentFound || !childFound) throw recoveryConflict();
+    checkPairRestoration(
+      await readFoundSessionForLifecycle(parentFound, parentSessionId),
+      await readFoundSessionForLifecycle(childFound, childSessionId)
+    );
     await applyRestoreSession({
       ...mutation,
       payload: { sessionId: parentSessionId, restoreDate: payload.parentRestoreDate }
@@ -1162,7 +1174,8 @@ async function applyCompactedSessionLifecycle(mutation) {
       if (!storedParent || !storedChild) {
         throw storedDataError('mutation journal', 'restored compacted pair is incomplete');
       }
-      purgeStaleMemoryOnRestore(storedParent, storedChild, mutation.startedAt);
+      reconcileTrashedChild(storedParent, storedChild, mutation.startedAt);
+      purgeStaleMemoryOnRestore(storedParent, storedChild);
       storedParent.compactedSessionId = childSessionId;
       storedParent.updatedAt = mutation.startedAt;
       await writeJson(parentFile, storedParent);
@@ -1188,8 +1201,8 @@ async function applyCompactedSessionLifecycle(mutation) {
       if (parent.compactedSessionId && parent.compactedSessionId !== childSessionId) {
         throw storedDataError('mutation journal', 'parent references a different compacted session');
       }
-      reconcileDetachedChild(parent, child, mutation.startedAt);
-      purgeStaleMemoryOnRestore(parent, child, mutation.startedAt);
+      reconcileTrashedChild(parent, child, mutation.startedAt);
+      purgeStaleMemoryOnRestore(parent, child);
       parent.compactedSessionId = childSessionId;
       parent.updatedAt = mutation.startedAt;
       await writeJson(parentFile, parent);

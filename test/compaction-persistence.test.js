@@ -1778,3 +1778,79 @@ test('verified legacy detachment evidence survives a completed reattachment repl
   assert.equal(restored.compaction.text, 'Legacy memory 0');
   assert.equal((await service.readSession(parent.id)).compactedSessionId, child.id);
 });
+
+test('paired restore through the parent cannot expose unverified historical V1 memory', async () => {
+  const parent = await createParent('Legacy paired coverage');
+  await addApiMessage(parent.id, 'Original covered source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await rewriteSessionFile(child.id, (record) => {
+    delete record.compaction.coveredDigest;
+  });
+  await service.moveSessionToTrash(parent.id);
+  await rewriteSessionFile(parent.id, (record) => {
+    record.messages[0].text = 'REDACTED';
+  });
+  assert.ok((await service.readSession(child.id)).compaction.invalidatedAt);
+  assert.equal((await service.restoreSessionFromTrash(parent.id)).id, parent.id);
+  assert.ok((await service.readSession(child.id)).compaction.invalidatedAt);
+  assert.doesNotMatch((await service.readSession(child.id)).compaction.text, /Legacy memory/);
+  await assert.rejects(service.getSessionExport(child.id), { code: 'compaction_invalidated' });
+});
+
+test('paired restore through the child replaces a proven stale shared tail after interruption', async () => {
+  const { parent, child } = await createPair('Paired tail redaction');
+  const { message } = await service.addMessage(child.id, { text: 'PRIVATE OLD TAIL' });
+  await service.moveSessionToTrash(parent.id);
+  await rewriteSessionFile(parent.id, (record) => {
+    record.messages.find(({ id }) => id === message.id).text = 'REDACTED';
+  });
+  assert.equal((await service.readSession(child.id)).messages.at(-1).text, 'REDACTED');
+  await interrupt('compacted-lifecycle:after-child-restore', () => service.restoreSessionFromTrash(child.id));
+  await interrupt('compacted-lifecycle:after-pair-sync', () => coordinator.recoverPendingMutation());
+  await coordinator.recoverPendingMutation();
+  assert.equal(await coordinator.recoverPendingMutation(), null);
+  const restored = await service.readSession(child.id);
+  assert.equal(restored.trashed, false);
+  assert.equal(restored.messages.at(-1).text, 'REDACTED');
+  const { text } = await service.getSessionExport(child.id);
+  assert.match(text, /REDACTED/);
+  assert.doesNotMatch(text, /PRIVATE OLD TAIL/);
+});
+
+for (const restoreFrom of ['parent', 'child']) {
+  test('paired restore through the ' + restoreFrom + ' rejects independent changes before journaling', async () => {
+    const { parent, child } = await createPair('Conflicting paired restore');
+    await service.addMessage(child.id, { text: 'Shared starting copy' });
+    await service.moveSessionToTrash(parent.id);
+    await rewriteSessionFile(parent.id, (record) => {
+      record.messages.at(-1).text = 'Updated archive copy';
+    });
+    await rewriteSessionFile(child.id, (record) => {
+      record.messages.at(-1).text = 'Independent child copy';
+    });
+    await assert.rejects(service.restoreSessionFromTrash({ parent, child }[restoreFrom].id), {
+      code: 'legacy_conflict',
+      action: 'resolve_legacy_conflict'
+    });
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    assert.equal(await findSessionFile(parent.id), null);
+    assert.equal(await findSessionFile(child.id), null);
+    assert.equal((await readActiveSession(parent.id)).session.messages.at(-1).text, 'Updated archive copy');
+    assert.equal((await readActiveSession(child.id)).session.messages.at(-1).text, 'Independent child copy');
+  });
+}
+
+test('paired restore preserves verified historical V1 coverage across completed replay', async () => {
+  const parent = await createParent('Verified paired V1');
+  await addApiMessage(parent.id, 'Source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await rewriteSessionFile(child.id, (record) => {
+    delete record.compaction.coveredDigest;
+  });
+  await service.moveSessionToTrash(parent.id);
+  assert.equal((await service.readSession(child.id)).compaction.text, 'Legacy memory 0');
+  await interrupt('compacted-lifecycle:after-pair-sync', () => service.restoreSessionFromTrash(parent.id));
+  await coordinator.recoverPendingMutation();
+  assert.equal(await coordinator.recoverPendingMutation(), null);
+  assert.match((await service.getSessionExport(child.id)).text, /Legacy memory 0/);
+});

@@ -184,7 +184,7 @@ function verifyTrashedMemory(parent, child) {
   return (
     compactionVersion(child) === 1 &&
     parent.messages[boundary - 1]?.id === child.compaction.throughMessageId &&
-    child.detached?.prefixDigest === recordDigest(parent.messages.slice(0, boundary))
+    (child.detached ?? child.pairedTrashEvidence)?.prefixDigest === recordDigest(parent.messages.slice(0, boundary))
   );
 }
 
@@ -214,8 +214,8 @@ function projectTrashedCompaction(parent, child) {
   return session;
 }
 
-function reconcileDetachedChild(parent, child, startedAt) {
-  const evidence = child.detached;
+function reconcileTrashedChild(parent, child, startedAt) {
+  const evidence = child.detached ?? child.pairedTrashEvidence;
   if (evidence?.sharedRevision !== computeChildRevision(child)) {
     assertConsistentCopies(parent, child, { detached: true });
   }
@@ -231,13 +231,14 @@ function reconcileDetachedChild(parent, child, startedAt) {
   }
   child.messages = suffixMessagesForCoverage(parent, boundary ?? 0);
   delete child.detached;
+  delete child.pairedTrashEvidence;
 }
 
 module.exports = {
   assertConsistentCopies,
   detachEvidence,
   recordDigest,
-  reconcileDetachedChild,
+  reconcileTrashedChild,
   verifyTrashedMemory,
   projectTrashedCompaction,
   childRevisionMatches,
