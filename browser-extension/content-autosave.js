@@ -72,6 +72,7 @@
     let assistantAutoSaveTarget = null;
 
     let outgoingAutoSaveInstalled = false;
+    let composerInputRevision = 0;
     let lastOutgoingAutoSave = { text: '', at: 0 };
     const pendingOutgoingAutoSaves = new Map();
     const autoSavedOutgoingUserFingerprints = new Map();
@@ -439,6 +440,7 @@
     }
 
     function handleComposerSnapshotEvent(event) {
+      if (event.type === 'input' && findComposerInputFromTarget(event.target)) composerInputRevision++;
       rememberComposerSnapshot(event.target);
     }
 
@@ -591,32 +593,25 @@
       return normalizeText(freshText ?? textFromComposer(composer, input) ?? '');
     }
 
-    function createSubmissionConfirmation({ event, text, composer, input }) {
-      if (!event) return null;
-      if (event.defaultPrevented) return () => false;
-      const submittedText = normalizeText(text);
+    function createSubmissionConfirmation({ event, composer, input }) {
       const draftBefore = composerDraftText(composer, input);
-      return () => {
-        // Checked after event propagation, so listeners on the send control or
-        // an ancestor can still cancel the default action during dispatch.
-        if (!event.defaultPrevented) return true;
-        // SPA providers can cancel the browser default action while still
-        // sending. Require a positive signal that the provider accepted it.
-        if (!composer || !submittedText) return false;
-        return composerDraftText(composer, input) !== draftBefore;
-      };
+      const inputRevision = composerInputRevision;
+      // Use a task so provider listeners and their microtasks can finish first.
+      // Sample once, while the composer change can still be tied to this send.
+      return sleep(0)
+        .then(() => {
+          if (inputRevision !== composerInputRevision) return false;
+          return !event.defaultPrevented || Boolean(composer && composerDraftText(composer, input) !== draftBefore);
+        })
+        .catch(() => false);
     }
 
     function noteProviderSendActivation(trigger, event = null, { text = '', composer = null, input = null } = {}) {
-      const normalized = normalizeText(text);
-      if (!normalized) return false;
-      if (!deps.noteProviderSubmission) return false;
-      const isConfirmed = createSubmissionConfirmation({ event, text: normalized, composer, input });
-      if (typeof isConfirmed === 'function' && event?.defaultPrevented) return false;
+      if (!normalizeText(text) || !deps.noteProviderSubmission || event?.defaultPrevented) return false;
       return Boolean(
         deps.noteProviderSubmission({
           trigger,
-          ...(isConfirmed ? { isConfirmed } : {})
+          ...(event ? { confirmation: createSubmissionConfirmation({ event, composer, input }) } : {})
         })
       );
     }

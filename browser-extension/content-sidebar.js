@@ -1006,13 +1006,18 @@
       const providerKey = providerInfo().key || 'unknown';
       const identity = currentProviderConversation();
       if (!isNewChatIdentity(identity)) return false;
-      pendingNewChatSubmission = {
+      const evidence = {
         providerKey,
         key: identity.key,
         facet: identity.facet,
         at: Date.now(),
-        isConfirmed: typeof details?.isConfirmed === 'function' ? details.isConfirmed : null
+        confirmed: !details.confirmation
       };
+      evidence.confirmation = details.confirmation?.then((confirmed) => {
+        evidence.confirmed = confirmed;
+        evidence.confirmation = null;
+      });
+      pendingNewChatSubmission = evidence;
       return true;
     }
 
@@ -1030,14 +1035,7 @@
       if (!Number.isFinite(evidence.at) || Date.now() - evidence.at > NEW_CHAT_SUBMISSION_EVIDENCE_MS) {
         return false;
       }
-      if (typeof evidence.isConfirmed === 'function') {
-        try {
-          if (!evidence.isConfirmed()) return false;
-        } catch {
-          return false;
-        }
-      }
-      return true;
+      return evidence.confirmed;
     }
 
     function isCurrentContextConversation(providerKey, sessionId, identity) {
@@ -1460,6 +1458,9 @@
       }
 
       await loadContextSettings();
+      // An SPA can assign its conversation URL before the send check finishes.
+      // Wait before synchronizing identity so that transition can use the result.
+      if (pendingNewChatSubmission?.confirmation) await pendingNewChatSubmission.confirmation;
       if (seq !== contextEstimateSeq) return contextEstimateState;
       const providerKey = providerInfo().key || 'unknown';
       const sessionId = activeContextSessionId();

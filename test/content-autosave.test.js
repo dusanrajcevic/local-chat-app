@@ -148,7 +148,7 @@ test('content autosave separates early prompt capture from first-submission evid
   assert.deepEqual(notes, ['enter', 'send-button']);
 });
 
-test('content autosave requires provider acceptance when a send event is cancelled during propagation', () => {
+test('content autosave requires provider acceptance when a send event is cancelled during propagation', async () => {
   const notes = [];
   let composerValue = 'Draft prompt';
   let input = null;
@@ -168,14 +168,31 @@ test('content autosave requires provider acceptance when a send event is cancell
     removeEmptyChatOnlyButtons: () => {}
   });
 
-  const event = { defaultPrevented: false };
-  assert.equal(controller.noteProviderSendActivation('click', event, { text: 'Draft prompt', composer, input }), true);
-  const isConfirmed = notes[0].isConfirmed;
-  assert.equal(isConfirmed(), true, 'an uncancelled activation is confirmed');
-  event.defaultPrevented = true;
-  assert.equal(isConfirmed(), false, 'cancellation during propagation with an unchanged draft is not confirmed');
+  function activate() {
+    const event = { defaultPrevented: false };
+    assert.equal(
+      controller.noteProviderSendActivation('click', event, { text: 'Draft prompt', composer, input }),
+      true
+    );
+    return { event, confirmation: notes.at(-1).confirmation };
+  }
+
+  const uncancelled = activate();
+  assert.equal(await uncancelled.confirmation, true, 'an uncancelled activation is confirmed');
+
+  const cancelled = activate();
+  cancelled.event.defaultPrevented = true;
+  assert.equal(await cancelled.confirmation, false, 'cancellation with an unchanged draft is not confirmed');
   composerValue = '';
-  assert.equal(isConfirmed(), true, 'a provider that clears the composer confirms the send');
+  assert.equal(await cancelled.confirmation, false, 'a later change cannot confirm a rejected send');
+
+  composerValue = 'Draft prompt';
+  const accepted = activate();
+  accepted.event.defaultPrevented = true;
+  composerValue = '';
+  assert.equal(await accepted.confirmation, true, 'a provider that clears the composer confirms the send');
+  composerValue = 'Draft prompt';
+  assert.equal(await accepted.confirmation, true, 'a later draft cannot undo confirmation');
 
   assert.equal(
     controller.noteProviderSendActivation(
@@ -186,7 +203,7 @@ test('content autosave requires provider acceptance when a send event is cancell
     false,
     'an event cancelled before the capture listener does not report evidence'
   );
-  assert.equal(notes.length, 1);
+  assert.equal(notes.length, 3);
 });
 
 test('content autosave trusts provider completion signals once streaming has ended', () => {

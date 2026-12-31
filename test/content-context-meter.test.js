@@ -1297,43 +1297,51 @@ test('cancelled pointer action on send cannot authorize new-chat baseline migrat
   assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
 });
 
-test('provider click listener cancelling during propagation cannot authorize new-chat baseline migration', async () => {
-  installSidebarDom();
-  const chromeApi = createChromeMock(
-    {
-      LIST_LOCAL_SIDEBAR: sidebarPayload,
-      GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
-        ok: true,
-        estimate: estimateFixture({
-          archivedTokens: 800,
-          contextBoundaryMessageId: 'msg_1700000000000_last0000',
-          observedTail: { anchorFound: true, appendedEstimatedTokens: 120 }
+for (const editTiming of ['no edit', 'immediate edit', 'later edit']) {
+  test(`cancelled provider click cannot authorize baseline migration (${editTiming})`, async () => {
+    installSidebarDom();
+    const chromeApi = createChromeMock(
+      {
+        LIST_LOCAL_SIDEBAR: sidebarPayload,
+        GET_LOCAL_CHAT_CONTEXT_ESTIMATE: () => ({
+          ok: true,
+          estimate: estimateFixture({
+            archivedTokens: 800,
+            contextBoundaryMessageId: 'msg_1700000000000_last0000',
+            observedTail: { anchorFound: true, appendedEstimatedTokens: 120 }
+          })
         })
-      })
-    },
-    { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
-  );
-  const { controller } = createController(chromeApi);
-  window.history.pushState({}, '', '/?temporary-chat=true');
-  await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
-  await renderWithEstimate(controller);
-  assert.equal(controller.getContextEstimateState().observedTokens, 50);
+      },
+      { [meter.SETTINGS_STORAGE_KEY]: settingsFixture(1000) }
+    );
+    const { controller } = createController(chromeApi);
+    window.history.pushState({}, '', '/?temporary-chat=true');
+    await controller.noteFreshProviderConversation({ sessionId: 'chat_alpha', baselineTokens: 50 });
+    await renderWithEstimate(controller);
+    assert.equal(controller.getContextEstimateState().observedTokens, 50);
 
-  const submission = installWiredSubmission(controller, { text: 'Draft prompt' });
-  submission.send.addEventListener('click', (event) => event.preventDefault());
-  submission.pointerDown();
-  const dispatched = submission.click();
-  assert.equal(dispatched, false, 'provider listener cancels the click during propagation');
+    const submission = installWiredSubmission(controller, { text: 'Draft prompt' });
+    submission.send.addEventListener('click', (event) => event.preventDefault());
+    submission.pointerDown();
+    const dispatched = submission.click();
+    assert.equal(dispatched, false, 'provider listener cancels the click during propagation');
 
-  window.history.pushState({}, '', '/c/existing?temporary-chat=true');
-  await controller.refreshContextEstimate({ force: true });
-  const state = controller.getContextEstimateState();
-  assert.equal(state.observedSource, 'unobserved');
-  assert.equal(state.observedTokens, null);
-  assert.match(panel().textContent, /not observed/i);
-  const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
-  assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
-});
+    if (editTiming === 'later edit') await new Promise((resolve) => setTimeout(resolve, 0));
+    if (editTiming !== 'no edit') {
+      submission.input.value = 'Edited unsent draft';
+      submission.input.dispatchEvent(new window.InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+    }
+
+    window.history.pushState({}, '', '/c/existing?temporary-chat=true');
+    await controller.refreshContextEstimate({ force: true });
+    const state = controller.getContextEstimateState();
+    assert.equal(state.observedSource, 'unobserved');
+    assert.equal(state.observedTokens, null);
+    assert.match(panel().textContent, /not observed/i);
+    const destinationFacet = meter.conversationIdentityFacet({ key: 'chatgpt:temporary:existing' });
+    assert.equal(chromeApi.observedStored.has(`chatgpt:${destinationFacet}:chat_alpha`), false);
+  });
+}
 
 test('SPA provider that cancels default browser action but accepts the prompt still migrates the baseline', async () => {
   installSidebarDom();
