@@ -83,6 +83,8 @@ Targets are estimated tokens. The newest complete exchange stays local even abov
 
 **Save defaults** writes the selected preset and numeric Custom targets to protected storage in this browser profile. They apply to future runs across tabs, providers and chats. **Restore defaults** selects Balanced in the dialog, and **Save defaults** applies it. Closing or pressing Escape discards unsaved changes. Focus is limited to 2,000 UTF-16 code units, supports multiline Unicode, and is scoped to the selected local and provider conversation in this tab. It is sent to the named provider only as part of a confirmed compaction request. Each run keeps its initial settings across batches and asks again before a conflict retry. Editing preferences makes no provider request.
 
+The settings dialog runs in an extension-origin frame inside a closed shadow root. Provider-page DOM queries cannot read the input or preview, and interaction events such as keyboard input and paste stay in the frame. The provider page still controls its surrounding UI and can interfere with the dialog. Closing the dialog or leaving its conversation discards the frame and its temporary contents. Preview uses the same generated request ID as the first execution plan and creates no server plan.
+
 Changing the preset or focus cannot recover information omitted from prior summaries. Use **Rebuild from original archive** to reconsider older messages with the new priorities.
 
 ### Rebuild from original archive

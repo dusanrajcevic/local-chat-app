@@ -289,3 +289,35 @@ test('local preview and meter account for pins and subsequent batches keep the e
   assert.equal((await planSessionCompaction(parent.id, { providerKey: 'chatgpt' })).settings, undefined);
   await assert.rejects(planSessionCompaction(parent.id, { preferences: { preset: 'custom' } }), { status: 400 });
 });
+
+test('preview and execution agree at an exact request budget and one token below', async () => {
+  const { createCompactionRequestId, buildCompactionPromptV2 } = require('../browser-extension/content-compaction');
+  const { estimateTokens } = require('../src/server/services/compaction-planner');
+  const parent = await createConversation('Exact preview boundary', 2, (index) => (index ? 'new' : 'old'));
+  // Separate the messages into two exchanges so only the oldest is eligible.
+  await updateMessage(parent.id, parent.messages[1].id, { text: 'new', sender: 'me' });
+  const preferences = { preset: 'custom', summaryTargetTokens: 2000, retainTokens: 0, focus: 'focus' };
+  const requestId = createCompactionRequestId();
+  const prompt = buildCompactionPromptV2({
+    requestId,
+    settings: preferences,
+    messages: parent.messages.slice(0, 1),
+    summaryTargetTokens: 2000
+  });
+  const exactBudget = estimateTokens(prompt) + 2000;
+  for (const providerBudget of [exactBudget, exactBudget - 1]) {
+    const options = { preferences, providerBudget, requestId };
+    const preview = await planSessionCompaction(parent.id, {
+      ...options,
+      previewOnly: true
+    });
+    const execution = await planSessionCompaction(parent.id, options);
+    assert.equal(preview.status, execution.status);
+    assert.equal(preview.reason, execution.reason);
+    assert.deepEqual(preview.preview, execution.preview);
+    assert.equal(preview.estimates.promptTokens, execution.estimates.promptTokens);
+    assert.equal(preview.planId, undefined);
+    assert.equal(preview.nextBatch, undefined);
+    assert.equal(execution.status, providerBudget === exactBudget ? 'ready' : 'noop');
+  }
+});

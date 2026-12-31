@@ -27,6 +27,8 @@ Programming and Research provide domain-specific priorities. Aggressive also pri
 
 Saved defaults apply to the extension browser profile. One-run focus stays scoped to the selected local and provider conversation and is limited to 2,000 UTF-16 code units. Focus is serialized in an escaped JSON block, counted in the exact prompt estimate and excluded from saved defaults, session records and diagnostics. See the [extension guide](../browser-extension/README.md#compaction-settings) and [API contract](../docs/API.md#compaction-contracts-v2).
 
+The preferences dialog isolates unsent input and previews in an extension-origin frame. Preview and initial execution share a generated request ID so its serialized overhead matches at exact budget boundaries. Preview creates no server plan.
+
 ## Acceptance
 
 - Test all presets and custom input, including marker text, long guidance, incompatible budgets, cancellation and mid-run changes. Check settings isolation and default behavior after upgrade.

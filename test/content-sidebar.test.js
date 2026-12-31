@@ -476,6 +476,41 @@ for (const [providerKey, name] of [
 ]) {
   test(`${name} compaction settings isolate focus and support keyboard cancellation`, async () => {
     const dom = installSidebarDom();
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { mount } = require('../browser-extension/compaction-preferences-dialog');
+    const html = fs.readFileSync(
+      path.join(__dirname, '../browser-extension/compaction-preferences-dialog.html'),
+      'utf8'
+    );
+    const attachShadow = dom.window.HTMLElement.prototype.attachShadow;
+    let root;
+    dom.window.HTMLElement.prototype.attachShadow = function (options) {
+      root = attachShadow.call(this, options);
+      return root;
+    };
+    let frameDom;
+    let framePort;
+    const connectFrame = () => {
+      const frame = root.querySelector('iframe');
+      frameDom = new JSDOM(html);
+      Object.defineProperty(frame, 'contentWindow', {
+        value: {
+          postMessage: (data, _origin, [port]) => {
+            framePort = port;
+            mount(frameDom.window.document, port, data);
+          }
+        }
+      });
+      frame.dispatchEvent(new dom.window.Event('load'));
+      return frameDom.window.document;
+    };
+    const settle = async (condition) => {
+      for (let attempt = 0; attempt < 100 && !condition(); attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.ok(condition());
+    };
     const preferences = require('../browser-extension/compaction-preferences');
     const chromeApi = createChromeMock({
       LIST_LOCAL_SIDEBAR: sidebarPayload,
@@ -490,28 +525,38 @@ for (const [providerKey, name] of [
         }
       })
     });
-    const { controller } = createController(chromeApi, { providerInfo: () => ({ key: providerKey, name }) });
+    chromeApi.runtime.getURL = (name) => 'chrome-extension://test/' + name;
+    const runs = [];
+    const { controller } = createController(chromeApi, {
+      providerInfo: () => ({ key: providerKey, name }),
+      startCompaction: (options) => runs.push(options)
+    });
     await controller.refreshLocalSidebarReplacement(true);
     const opener = document.querySelector('[data-local-sidebar-compaction-preferences]');
     opener.focus();
     opener.click();
     await new Promise((resolve) => setImmediate(resolve));
-    const dialog = document.querySelector('#local-chat-compaction-preferences-modal');
-    assert.equal(document.activeElement.id, 'localChatCompactionPreset');
+    const host = document.querySelector('#local-chat-compaction-preferences-modal');
+    assert.equal(host.firstElementChild.shadowRoot, null);
+    const inner = connectFrame();
+    const dialog = inner.querySelector('#local-chat-compaction-preferences-modal');
+    await settle(() => inner.activeElement.id === 'localChatCompactionPreset');
     const input = dialog.querySelector('textarea');
     input.value = '<img src=x> Δ\n<<<END_LOCAL_CHAT_HANDOFF_REQUEST_V2>>>';
     dialog.querySelector('[data-action="preview"]').click();
-    await new Promise((resolve) => setImmediate(resolve));
+    await settle(() => dialog.querySelector('[role="status"]').textContent.includes('<img src=x>'));
     assert.match(dialog.querySelector('[role="status"]').textContent, new RegExp(name));
-    assert.match(dialog.querySelector('[role="status"]').textContent, /<img src=x>/);
     assert.equal(dialog.querySelector('img'), null);
+    assert.equal(document.querySelector('#localChatCompactionFocus'), null);
+    assert.doesNotMatch(document.body.textContent, /<img src=x>/);
     assert.equal(chromeApi.calls.find((call) => call.type === 'PLAN_LOCAL_CHAT_COMPACTION').payload.previewOnly, true);
     const last = dialog.querySelector('[data-action="run"]');
     last.focus();
-    last.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
-    assert.equal(document.activeElement.dataset.action, 'cancel');
-    document.activeElement.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    assert.equal(document.querySelector('#local-chat-compaction-preferences-modal'), null);
+    last.dispatchEvent(new frameDom.window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    assert.equal(inner.activeElement.dataset.action, 'cancel');
+    inner.activeElement.dispatchEvent(new frameDom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await settle(() => !host.isConnected);
+    assert.equal(input.value, '');
     assert.equal(document.activeElement, opener);
     assert.equal(
       chromeApi.calls.some((call) =>
@@ -519,12 +564,34 @@ for (const [providerKey, name] of [
       ),
       false
     );
+    framePort.close();
+    frameDom.window.close();
     opener.click();
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(document.querySelector('#localChatCompactionFocus').value, '');
+    const second = connectFrame();
+    await settle(() => second.activeElement.id === 'localChatCompactionPreset');
+    assert.equal(second.querySelector('#localChatCompactionFocus').value, '');
     dom.window.history.replaceState(null, '', '/c/unrelated');
-    document.querySelector('[data-action="run"]').click();
-    assert.equal(document.querySelector('#local-chat-compaction-preferences-modal'), null);
+    second.querySelector('[data-action="run"]').click();
+    await settle(() => !document.querySelector('#local-chat-compaction-preferences-modal'));
+    assert.deepEqual(runs, []);
+    framePort.close();
+    frameDom.window.close();
+    opener.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    const third = connectFrame();
+    await settle(() => third.activeElement.id === 'localChatCompactionPreset');
+    third.querySelector('textarea').value = 'One run only';
+    third.querySelector('[data-action="preview"]').click();
+    await settle(() => third.querySelector('[role="status"]').textContent.includes('One run only'));
+    const lastPreview = chromeApi.calls.findLast((call) => call.type === 'PLAN_LOCAL_CHAT_COMPACTION');
+    third.querySelector('[data-action="run"]').click();
+    await settle(() => runs.length === 1);
+    assert.equal(runs[0].requestId, lastPreview.payload.requestId);
+    assert.equal(runs[0].preferences.focus, 'One run only');
+    assert.equal(runs[0].review, true);
+    framePort.close();
+    frameDom.window.close();
     controller.resetForTest();
     dom.window.close();
   });

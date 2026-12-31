@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Compaction settings</title>
+    <link rel="stylesheet" href="content.css" />
+    <script src="compaction-preferences.js" defer></script>
+    <script src="compaction-preferences-dialog.js" defer></script>
+  </head>
+  <body>
+    <div id="local-chat-compaction-preferences-modal" class="local-chat-modal-backdrop">
+      <div
+        class="local-chat-modal-card local-chat-modal-card--compact"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="localChatCompactionPreferencesTitle"
+      >
+        <div class="local-chat-modal-header">
+          <div>
+            <h2 id="localChatCompactionPreferencesTitle">Compaction settings</h2>
+            <p>Saved presets and token targets apply in this browser profile. Focus applies only to this run.</p>
+          </div>
+          <button type="button" class="local-chat-modal-close" aria-label="Cancel" data-action="cancel">×</button>
+        </div>
+        <div class="local-chat-modal-form local-chat-context-settings-form">
+          <label for="localChatCompactionPreset">Preset</label>
+          <select id="localChatCompactionPreset" class="local-chat-modal-input" disabled></select>
+          <p data-description></p>
+          <label for="localChatSummaryTarget">Summary target (tokens)</label>
+          <input
+            id="localChatSummaryTarget"
+            class="local-chat-modal-input"
+            type="number"
+            step="1"
+            min=""
+            max=""
+            disabled
+          />
+          <label for="localChatRecentTarget">Recent-history target (tokens)</label>
+          <input
+            id="localChatRecentTarget"
+            class="local-chat-modal-input"
+            type="number"
+            step="1"
+            min="0"
+            max=""
+            disabled
+          />
+          <label for="localChatCompactionFocus">One-run focus (optional)</label>
+          <textarea
+            id="localChatCompactionFocus"
+            class="local-chat-modal-input"
+            rows="3"
+            maxlength=""
+            autocomplete="off"
+            spellcheck="false"
+          ></textarea>
+          <label for="localChatCompactionAction">Run action</label>
+          <select id="localChatCompactionAction" class="local-chat-modal-input">
+            <option value="compact">Compact</option>
+            <option value="fresh">Compact &amp; Continue</option>
+            <option value="rebuild">Rebuild from original archive</option>
+          </select>
+          <p>
+            Changing these settings cannot recover details omitted by earlier summaries. Use Rebuild from original
+            archive to reconsider older messages.
+          </p>
+          <div class="local-chat-modal-error" role="alert"></div>
+          <div class="local-chat-compaction-preview" role="status" aria-live="polite"></div>
+          <div class="local-chat-modal-actions local-chat-compaction-preferences-actions">
+            <button type="button" class="local-chat-modal-button" data-action="defaults" disabled>
+              Restore defaults
+            </button>
+            <button type="button" class="local-chat-modal-button" data-action="save" disabled>Save defaults</button>
+            <button type="button" class="local-chat-modal-button" data-action="preview" disabled>Preview</button>
+            <button
+              type="button"
+              class="local-chat-modal-button local-chat-modal-button--primary"
+              data-action="run"
+              disabled
+            >
+              Review &amp; run
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

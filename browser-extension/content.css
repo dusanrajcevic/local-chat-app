@@ -1414,3 +1414,21 @@ html:has(.local-chat-modal-backdrop[data-local-chat-provider='chatgpt']) .local-
 #local-chat-compaction-preferences-modal p {
   margin: 0;
 }
+
+dialog#local-chat-compaction-preferences-modal {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+dialog#local-chat-compaction-preferences-modal::backdrop {
+  background: transparent;
+}

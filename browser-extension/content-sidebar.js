@@ -1479,6 +1479,7 @@
       preferencesDialog =
         compactionPreferencesDialog.open({
           send: contextBackgroundMessage,
+          dialogUrl: chromeApi?.runtime?.getURL?.('compaction-preferences-dialog.html'),
           scope: { ...target, key: compactionScopeKey(), providerKey: provider.key, providerName: provider.name },
           getScopeKey: compactionScopeKey,
           getBudget: getContinuationBudget,
@@ -1491,6 +1492,7 @@
             Promise.resolve(options.fresh ? startFreshChat(options) : startCompaction(options)).catch(() => {});
           },
           onSave: () => refreshContextEstimate({ force: true }).catch(() => {}),
+          onError: (message) => showToast(message, true),
           focusFallback: () => document.querySelector('[data-local-sidebar-compaction-preferences]')
         }) || preferencesDialog;
     }

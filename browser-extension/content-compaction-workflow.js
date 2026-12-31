@@ -344,7 +344,7 @@
 
     async function executePlan(run, replanning) {
       const expected = run.expected;
-      expected.requestId = protocol.createCompactionRequestId();
+      expected.requestId = (!replanning && run.requestId) || protocol.createCompactionRequestId();
       run.expiresAt = null;
       setState('loading-source', expected);
       const { sessionId, providerKey, requestId } = expected;
@@ -487,12 +487,18 @@
       }
     }
 
-    function startCompaction({ fresh = false, rebuild = false, preferences: override, review = false } = {}) {
+    function startCompaction({
+      fresh = false,
+      rebuild = false,
+      preferences: override,
+      requestId,
+      review = false
+    } = {}) {
       if (activePromise || RUNNING_PHASES.has(state.phase)) {
         return Promise.reject(new Error('A compaction is already in progress.'));
       }
 
-      const run = { cancelled: false, fresh, rebuild, override, review };
+      const run = { cancelled: false, fresh, rebuild, override, requestId, review };
       activeRun = run;
       activePromise = runCompaction(run)
         .catch((error) => {

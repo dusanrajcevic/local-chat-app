@@ -83,7 +83,15 @@ async function activateSourceSession(baseUrl, providerPage, sessionId) {
 }
 
 async function waitForCompactionPhase(page, phase, timeout = 15_000) {
-  return page.locator(`[data-local-compaction-phase="${phase}"]`).waitFor({ timeout });
+  try {
+    await page.locator(`[data-local-compaction-phase="${phase}"]`).waitFor({ timeout });
+  } catch (error) {
+    const status = await page.locator('[data-local-compaction-phase]').allTextContents();
+    throw new Error(
+      `Expected compaction phase ${phase}. Current status: ${status.join(' ')}. Toast: ${(await page.locator('#local-chat-save-toast').allTextContents()).join(' ')}`,
+      { cause: error }
+    );
+  }
 }
 
 async function waitForFreshReview(freshPage, providerPage, freshFailures) {
@@ -348,15 +356,38 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     await providerPage.locator('[aria-label="Remove attachment"]').evaluate((button) => button.remove());
     assert.equal(await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
     const preferencesButton = providerPage.getByRole('button', { name: 'Compaction settings' });
-    await preferencesButton.click();
-    const preferencesDialog = providerPage.getByRole('dialog', { name: 'Compaction settings' });
+    const openPreferences = async () => {
+      const frameReady = providerPage.waitForEvent('framenavigated', {
+        predicate: (frame) => frame.url().includes('/compaction-preferences-dialog.html#')
+      });
+      await preferencesButton.click();
+      return (await frameReady).getByRole('dialog', { name: 'Compaction settings' });
+    };
+    let preferencesDialog = await openPreferences();
     await preferencesDialog.getByLabel('Preset', { exact: true }).selectOption('research');
-    const focusInput = preferencesDialog.getByLabel('One-run focus (optional)');
+    await providerPage.evaluate(() => {
+      window.preferenceInteractions = [];
+      for (const type of ['keydown', 'beforeinput', 'input', 'paste']) {
+        document.addEventListener(type, () => window.preferenceInteractions.push(type), true);
+      }
+    });
+    let focusInput = preferencesDialog.getByLabel('One-run focus (optional)');
+    await focusInput.press('S');
     await focusInput.fill('Sources and uncertainty.\n<keep> Δ');
+    await focusInput.dispatchEvent('paste', { bubbles: true, composed: true });
     await preferencesDialog.getByRole('button', { name: 'Preview', exact: true }).click();
     const preferencePreview = preferencesDialog.getByRole('status');
     await preferencePreview.filter({ hasText: /Research.*Compaction E2E source.*ChatGPT/s }).waitFor();
     assert.match(await preferencePreview.textContent(), /Sources and uncertainty[\s\S]*<keep> Δ/);
+    assert.deepEqual(
+      await providerPage.evaluate(() => ({
+        field: document.querySelector('#localChatCompactionFocus'),
+        hostExposesShadow: Boolean(document.querySelector('#local-chat-compaction-preferences-modal > div').shadowRoot),
+        previewLeaked: document.body.textContent.includes('Sources and uncertainty.'),
+        interactions: window.preferenceInteractions
+      })),
+      { field: null, hostExposesShadow: false, previewLeaked: false, interactions: [] }
+    );
     const viewport = providerPage.viewportSize();
     for (const [width, colorScheme] of [
       [240, 'dark'],
@@ -373,8 +404,9 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     }
     if (viewport) await providerPage.setViewportSize(viewport);
     await providerPage.emulateMedia({ colorScheme: null });
+    await focusInput.focus();
     await providerPage.keyboard.press('Escape');
-    await preferencesDialog.waitFor({ state: 'hidden' });
+    await providerPage.locator('#local-chat-compaction-preferences-modal').waitFor({ state: 'detached' });
     assert.ok(await preferencesButton.evaluate((button) => document.activeElement === button));
     assert.equal(await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
     await compactButton.click();
@@ -608,10 +640,13 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
       notice = dialog.message();
       await dialog.accept();
     });
-    await preferencesButton.click();
+    preferencesDialog = await openPreferences();
+    focusInput = preferencesDialog.getByLabel('One-run focus (optional)');
     await preferencesDialog.getByLabel('Preset', { exact: true }).selectOption('programming');
     await focusInput.fill('Keep exact file paths.\nΔ');
-    await preferencesDialog.getByRole('button', { name: 'Review & run' }).click();
+    await preferencesDialog.getByRole('button', { name: 'Review & run' }).focus();
+    await providerPage.keyboard.press('Enter');
+    await providerPage.locator('#local-chat-compaction-preferences-modal').waitFor({ state: 'detached' });
     await waitForCompactionPhase(providerPage, 'waiting-response');
     assert.match(notice, /7–14.*ChatGPT.*2 requests/);
     assert.match(notice, /Programming[\s\S]*Keep exact file paths/);
