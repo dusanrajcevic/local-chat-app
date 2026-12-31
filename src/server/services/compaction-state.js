@@ -2,6 +2,8 @@ const { appError } = require('../errors');
 const nodeCrypto = require('node:crypto');
 const { COMPACTION_MEMORY_VERSION, computeCoveredMessagesDigest } = require('./compaction-contract');
 
+const { checkpointFromCompaction, checkpointMatchesParent, redactInvalidMemory } = require('./compaction-checkpoints');
+
 const { detectCompactedCopyConflicts } = require('../../../public/app/compaction-copies.mjs');
 
 function compactionVersion(compactionOrSession) {
@@ -174,17 +176,56 @@ function detachEvidence(parent, child) {
   };
 }
 
+function verifyTrashedMemory(parent, child) {
+  if (child.compaction.invalidatedAt) return false;
+  const revision = checkpointFromCompaction(child.compaction);
+  if (revision) return checkpointMatchesParent(parent, revision);
+  const boundary = child.compaction.sourceMessageCount;
+  return (
+    compactionVersion(child) === 1 &&
+    parent.messages[boundary - 1]?.id === child.compaction.throughMessageId &&
+    child.detached?.prefixDigest === recordDigest(parent.messages.slice(0, boundary))
+  );
+}
+
+function projectTrashedCompaction(parent, child) {
+  const boundary = compactedBoundaryIndex(parent, child);
+  const session = {
+    ...child,
+    compaction: { ...child.compaction },
+    messages: suffixMessagesForCoverage(parent, boundary ?? parent.messages.length)
+  };
+  if (!verifyTrashedMemory(parent, child)) {
+    session.compaction.invalidatedAt ||= child.deletedAt;
+    session.compaction.invalidatedReason ||= 'trash-coverage-unverified';
+    redactInvalidMemory(session);
+  } else if (child.detached?.sharedRevision) {
+    // A divergent child is inspectable only when its original shared copies can
+    // still be reconstructed from the parent and match the recorded revision.
+    const canonicalById = new Map(session.messages.map((message) => [message.id, message]));
+    const canonicalCopies = child.messages.map(({ id }) => canonicalById.get(id));
+    if (
+      canonicalCopies.every(Boolean) &&
+      child.detached.sharedRevision === computeChildRevision({ ...child, messages: canonicalCopies })
+    ) {
+      session.messages = child.messages;
+    }
+  }
+  return session;
+}
+
 function reconcileDetachedChild(parent, child, startedAt) {
   const evidence = child.detached;
   if (evidence?.sharedRevision !== computeChildRevision(child)) {
     assertConsistentCopies(parent, child, { detached: true });
   }
   const boundary = compactedBoundaryIndex(parent, child);
-  const valid =
-    compactionVersion(child) === 2
-      ? verifyV2SnapshotAgainstParent(parent, child).valid
-      : boundary && (!evidence || evidence.prefixDigest === recordDigest(parent.messages.slice(0, boundary)));
-  if (!valid && !child.compaction.invalidatedAt) {
+  if (verifyTrashedMemory(parent, child)) {
+    if (compactionVersion(child) === 1 && !child.compaction.coveredDigest) {
+      // Replay must still be able to verify coverage after detachment evidence is removed.
+      child.compaction.coveredDigest = computeCoveredMessagesDigest(parent.messages.slice(0, boundary));
+    }
+  } else if (!child.compaction.invalidatedAt) {
     child.compaction.invalidatedAt = startedAt;
     child.compaction.invalidatedReason = 'parent-changed-while-detached';
   }
@@ -197,6 +238,8 @@ module.exports = {
   detachEvidence,
   recordDigest,
   reconcileDetachedChild,
+  verifyTrashedMemory,
+  projectTrashedCompaction,
   childRevisionMatches,
   compactedBoundaryIndex,
   compactionVersion,

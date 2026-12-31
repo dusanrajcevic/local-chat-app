@@ -1651,3 +1651,130 @@ test('permanent deletion resumes after removing a detached checkpoint copy', asy
     await coordinator.recoverPendingMutation();
   }
 });
+
+async function damageUntrackedDetachedCheckpoint() {
+  const parent = await createParent('Legacy detached archive');
+  const prefix = await addApiMessage(parent.id, 'Synthetic covered source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  const edited = await addApiMessage(child.id, 'Old continuation text');
+  const deleted = await addApiMessage(child.id, 'Deleted continuation text');
+  await service.moveSessionToTrash(child.id);
+  await rewriteSessionFile(parent.id, (record) => {
+    delete record.detachedCompactedSessionIds;
+  });
+  const { found, session } = await readActiveSession(child.id);
+  assert.equal(session.checkpoints.length, 1);
+  await fs.writeFile(found.filePath, '{');
+  return { parent, child, prefix, edited, deleted, file: found.filePath, session };
+}
+
+test('repairing an untracked trash file cannot expose a permanently deleted archive', async () => {
+  const { parent, child, file, session } = await damageUntrackedDetachedCheckpoint();
+  await service.moveSessionToTrash(parent.id);
+  await interrupt('permanent-delete-trash:after-trash-delete', () =>
+    service.permanentlyDeleteTrashedSession(parent.id)
+  );
+  assert.equal(await findSessionFile(parent.id, true), null);
+  assert.equal(await fs.readFile(file, 'utf8'), '{');
+  await writeJson(file, session);
+  await coordinator.recoverPendingMutation();
+  assert.equal(await coordinator.recoverPendingMutation(), null);
+  const legitimate = await createParent('Legitimate trash');
+  await service.moveSessionToTrash(legitimate.id);
+  const trash = await service.listTrash();
+  assert.ok(trash.some(({ id }) => id === legitimate.id));
+  assert.ok(!trash.some(({ id }) => id === child.id));
+  assert.equal((await json('/api/sessions/' + child.id)).res.status, 409);
+  await assert.rejects(service.readSession(child.id), { status: 409 });
+  await assert.rejects(service.getSessionExport(child.id), { status: 409 });
+  await assert.rejects(service.getSessionExport(child.id, { scope: 'archive' }), { status: 409 });
+  await assert.rejects(service.restoreSessionFromTrash(child.id), { status: 409 });
+  assert.equal(await coordinator.recoverPendingMutation(), null);
+  assert.ok(await findSessionFile(child.id, true));
+});
+
+test('repairing an untracked trash file exposes only canonical continuation after redaction', async () => {
+  const { parent, child, prefix, edited, deleted, file, session } = await damageUntrackedDetachedCheckpoint();
+  await service.updateMessage(parent.id, prefix.id, { text: 'Redacted covered source' });
+  await service.updateMessage(parent.id, edited.id, { text: 'Redacted continuation' });
+  await service.deleteMessage(parent.id, deleted.id);
+  await writeJson(file, session);
+  const { data, res } = await json('/api/sessions/' + child.id);
+  assert.equal(res.status, 200);
+  assert.equal(data.trashed, true);
+  assert.ok(data.compaction.invalidatedAt);
+  assert.deepEqual(
+    data.messages.map(({ id, text }) => ({ id, text })),
+    [{ id: edited.id, text: 'Redacted continuation' }]
+  );
+  assert.doesNotMatch(JSON.stringify(data), /Legacy memory|Old continuation text|Deleted continuation text/);
+  await assert.rejects(service.getSessionExport(child.id), { status: 409 });
+  const archive = await service.getSessionExport(child.id, { scope: 'archive' });
+  assert.match(archive.text, /Redacted covered source/);
+  assert.doesNotMatch(archive.text, /Old continuation text|Deleted continuation text/);
+  assert.deepEqual((await readActiveSession(child.id)).session, session);
+  await service.restoreSessionFromTrash(child.id);
+  const restored = await service.readSession(child.id);
+  assert.deepEqual(restored.messages, data.messages);
+  assert.ok(restored.compaction.invalidatedAt);
+  assert.deepEqual((await readActiveSession(child.id)).session.checkpoints, []);
+});
+
+test('valid V2 Trash memory does not authenticate repaired continuation copies', async () => {
+  const { parent, child } = await createPair('Legacy detached V2', 'Verified memory');
+  const { message: removed } = await service.addMessage(child.id, { text: 'Removed V2 continuation' });
+  const { message: changed } = await service.addMessage(child.id, { text: 'Original V2 continuation' });
+  await service.moveSessionToTrash(child.id);
+  await rewriteSessionFile(parent.id, (record) => {
+    delete record.detachedCompactedSessionIds;
+  });
+  const { found, session } = await readActiveSession(child.id);
+  await fs.writeFile(found.filePath, '{');
+  await service.deleteMessage(parent.id, removed.id);
+  await service.updateMessage(parent.id, changed.id, { text: 'Current V2 continuation' });
+  await writeJson(found.filePath, session);
+
+  const view = await service.readSession(child.id);
+  assert.equal(view.compaction.memory.objective, 'Verified memory');
+  assert.ok(!view.messages.some((message) => message.id === removed.id));
+  assert.equal(view.messages.find((message) => message.id === changed.id).text, 'Current V2 continuation');
+  assert.doesNotMatch(JSON.stringify(view), /Removed V2 continuation|Original V2 continuation/);
+  await service.restoreSessionFromTrash(child.id);
+  assert.deepEqual((await service.readSession(child.id)).messages, view.messages);
+});
+
+test('a legacy Trash summary without digest or detachment evidence cannot be read or restored as memory', async () => {
+  const parent = await createParent('Unverified legacy Trash');
+  await addApiMessage(parent.id, 'Covered source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await service.moveSessionToTrash(child.id);
+  await rewriteSessionFile(child.id, (record) => {
+    delete record.compaction.coveredDigest;
+    delete record.detached;
+  });
+  assert.ok((await service.readSession(child.id)).compaction.invalidatedAt);
+  await assert.rejects(service.getSessionExport(child.id), { code: 'compaction_invalidated' });
+  await service.restoreSessionFromTrash(child.id);
+  assert.ok((await service.readSession(child.id)).compaction.invalidatedAt);
+  assert.doesNotMatch((await service.readSession(child.id)).compaction.text, /Legacy memory/);
+});
+
+test('verified legacy detachment evidence survives a completed reattachment replay', async () => {
+  const parent = await createParent('Legacy coverage replay');
+  await addApiMessage(parent.id, 'Covered source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await rewriteSessionFile(child.id, (record) => {
+    delete record.compaction.coveredDigest;
+  });
+  await service.moveSessionToTrash(child.id);
+  assert.equal((await service.readSession(child.id)).compaction.text, 'Legacy memory 0');
+
+  await interrupt('compacted-lifecycle:after-parent-reattach', () => service.restoreSessionFromTrash(child.id));
+  await coordinator.recoverPendingMutation();
+  assert.equal(await coordinator.recoverPendingMutation(), null);
+  const restored = await service.readSession(child.id);
+  assert.equal(restored.compaction.invalidatedAt, undefined);
+  assert.equal(restored.compaction.text, 'Legacy memory 0');
+  assert.equal((await service.readSession(parent.id)).compactedSessionId, child.id);
+});

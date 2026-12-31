@@ -39,6 +39,7 @@ const { createCompactionPlanForSession, nextCompactionBatch } = require('./compa
 const { COMPACTION_PLAN_ID_PATTERN, validateCompactionMemory } = require('./compaction-contract');
 const { CURRENT_SESSION_SCHEMA_VERSION, readSessionRecord } = require('../storage/record-validation');
 const { botNameForSession, summarizeSession } = require('./session-format');
+const { projectTrashedCompaction, verifyTrashedMemory } = require('./compaction-state');
 const { buildSessionExportResponse } = require('./export-service');
 const { createMessageRequestPayload, fingerprintMessageRequest } = require('./message-idempotency');
 
@@ -224,6 +225,21 @@ function withSessionRead(sessionId, consume) {
   });
 }
 
+async function findCompactionParent(session) {
+  if (session.kind !== 'compacted') return {};
+  const found = await findSessionFile(session.parentSessionId, true);
+  const parent = found && (await readFoundSession(found, session.parentSessionId));
+  return { parent: parent?.kind === 'normal' ? parent : null, parentFound: found };
+}
+
+function unavailableTrashedCompaction(session, reason) {
+  return appError(409, 'The compacted conversation in Trash needs a verifiable original archive.', {
+    code: 'compaction_invalidated',
+    action: 'rebuild_from_parent',
+    details: { parentSessionId: session.parentSessionId, reason }
+  });
+}
+
 async function getSessionExport(sessionId, options = {}) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
   const scope = options.scope === undefined ? 'continuation' : options.scope;
@@ -231,22 +247,8 @@ async function getSessionExport(sessionId, options = {}) {
     throw appError(400, 'Export scope must be "continuation" or "archive".');
   }
 
-  return withMutationConsistency(async () => {
-    const found = await findSessionFile(safeSessionId, true);
-    if (!found) throw appError(404, 'Session not found.');
-    const session = await readFoundSession(found, safeSessionId);
-
-    let parent = null;
-    let parentFound = null;
-    if (session.kind === 'compacted' && session.parentSessionId) {
-      parentFound = await findSessionFile(session.parentSessionId, true);
-      if (parentFound) {
-        parent = await readSessionRecord(parentFound.filePath, {
-          expectedId: session.parentSessionId,
-          trashed: parentFound.trashed
-        });
-      }
-    }
+  return withSessionRead(safeSessionId, async (session, found) => {
+    const { parent, parentFound } = await findCompactionParent(session);
 
     if (scope === 'archive' && session.kind === 'compacted') {
       if (!parent) {
@@ -259,6 +261,9 @@ async function getSessionExport(sessionId, options = {}) {
       return buildSessionExportResponse(parent, parentFound.dateDir, parentFound.trashed, { scope: 'archive' });
     }
 
+    if (found.trashed && session.kind === 'compacted' && (!parent || !verifyTrashedMemory(parent, session))) {
+      throw unavailableTrashedCompaction(session, parent ? 'trash-coverage-unverified' : 'parent-missing');
+    }
     const result = buildSessionExportResponse(session, found.dateDir, found.trashed, {
       scope,
       ...(session.kind === 'compacted' ? { parent } : {})
@@ -277,7 +282,12 @@ async function getSessionExport(sessionId, options = {}) {
 }
 
 async function readSession(sessionId) {
-  return withSessionRead(sessionId, (session, found) => {
+  return withSessionRead(sessionId, async (session, found) => {
+    if (found.trashed && session.kind === 'compacted') {
+      const { parent } = await findCompactionParent(session);
+      if (!parent) throw unavailableTrashedCompaction(session, 'parent-missing');
+      session = projectTrashedCompaction(parent, session);
+    }
     const response = { ...session, aiName: botNameForSession(session), trashed: found.trashed };
     delete response.checkpoints;
     return response;
@@ -352,6 +362,7 @@ async function listTrash() {
   const sessions = [];
   for (const file of files.filter((f) => f.endsWith('.json'))) {
     const session = await readSessionRecord(path.join(TRASH_DIR, file), { trashed: true });
+    if (session.kind === 'compacted' && !(await findSessionFile(session.parentSessionId, true))) continue;
     sessions.push(summarizeSession(session, null, true));
   }
   sessions.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
