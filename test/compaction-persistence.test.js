@@ -1460,3 +1460,194 @@ test('trash restoration purges checkpoints whose archive prefix changed in stora
   assert.ok(session.compaction.invalidatedAt);
   assert.doesNotMatch(JSON.stringify(session), /Legacy memory/);
 });
+
+async function corruptUnrelatedTrash() {
+  const unrelated = await createParent('Unrelated damaged trash');
+  await service.moveSessionToTrash(unrelated.id);
+  const { filePath } = await findSessionFile(unrelated.id, true);
+  await writeJson(filePath, {});
+  return filePath;
+}
+
+test('unrelated damaged trash cannot block an archive edit or leave a journal', async () => {
+  const parent = await createParent('Healthy archive');
+  const { id } = await addApiMessage(parent.id, 'Original');
+  const corrupt = await corruptUnrelatedTrash();
+  try {
+    assert.equal((await service.readSession(parent.id)).messages[0].text, 'Original');
+    await service.updateMessage(parent.id, id, { text: 'Edited' });
+    assert.equal((await service.readSession(parent.id)).messages[0].text, 'Edited');
+    await service.createSession({ title: 'Still writable' });
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    assert.deepEqual(JSON.parse(await fs.readFile(corrupt, 'utf8')), {});
+  } finally {
+    await fs.unlink(corrupt);
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('unrelated damaged trash cannot poison recovery after permanent child deletion', async () => {
+  const parent = await createParent('Delete a healthy pair');
+  await addApiMessage(parent.id, 'Source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  await service.moveSessionToTrash(parent.id);
+  const corrupt = await corruptUnrelatedTrash();
+  try {
+    await interrupt('compacted-lifecycle:after-child-delete', () => service.permanentlyDeleteTrashedSession(parent.id));
+    assert.equal(await findSessionFile(child.id, true), null);
+    assert.ok(await findSessionFile(parent.id, true));
+    await coordinator.recoverPendingMutation();
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    assert.equal(await findSessionFile(parent.id, true), null);
+    assert.deepEqual(JSON.parse(await fs.readFile(corrupt, 'utf8')), {});
+  } finally {
+    await fs.unlink(corrupt);
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('backup validation checks ownership before rejecting damage and before journaling related edits', async () => {
+  const parent = await createParent('Backup owner');
+  const message = await addApiMessage(parent.id, 'Original backup source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  const unrelated = await createParent('Unrelated backup owner');
+  await addApiMessage(unrelated.id, 'Synthetic backup source');
+  const { id: otherChild } = (await saveLegacyCheckpoint(unrelated, 0)).session;
+  const directory = path.join(tempDataDir, '.compaction-conflicts');
+  const unrelatedFile = path.join(directory, otherChild + '-' + 'b'.repeat(64) + '.json');
+  const relatedFile = path.join(directory, child.id + '-' + 'c'.repeat(64) + '.json');
+  await writeJson(unrelatedFile, {});
+  await fs.writeFile(unrelatedFile, '{');
+  try {
+    await service.updateMessage(parent.id, message.id, { text: 'Healthy edit' });
+    await writeJson(relatedFile, {});
+    await assert.rejects(service.updateMessage(parent.id, message.id, { text: 'Should not commit' }));
+    await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+    assert.equal((await service.readSession(parent.id)).messages[0].text, 'Healthy edit');
+    await service.moveSessionToTrash(parent.id);
+    await assert.rejects(service.permanentlyDeleteTrashedSession(parent.id));
+    await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+    assert.ok(await findSessionFile(parent.id, true));
+    assert.ok(await findSessionFile(child.id, true));
+  } finally {
+    await fs.rm(unrelatedFile, { force: true });
+    await fs.rm(relatedFile, { force: true });
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('damaged detached child blocks redaction and permanent deletion before any journal or write', async () => {
+  const parent = await createParent('Known detached owner');
+  const message = await addApiMessage(parent.id, 'Source');
+  const { session: detached } = await saveLegacyCheckpoint(parent, 0);
+  await service.moveSessionToTrash(detached.id);
+  const { found, session } = await readActiveSession(detached.id);
+  await writeJson(found.filePath, {});
+  try {
+    await assert.rejects(service.deleteMessage(parent.id, message.id));
+    await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+    assert.equal((await service.readSession(parent.id)).messages[0].id, message.id);
+    const { session: current } = await saveLegacyCheckpoint(parent, 1);
+    await service.moveSessionToTrash(parent.id);
+    await assert.rejects(service.permanentlyDeleteTrashedSession(parent.id));
+    await assert.rejects(fs.access(path.join(tempDataDir, '.mutation-journal.json')), { code: 'ENOENT' });
+    assert.ok(await findSessionFile(current.id, true));
+    assert.ok(await findSessionFile(parent.id, true));
+  } finally {
+    await writeJson(found.filePath, session);
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('a pending legacy deletion journal completes with unrelated damaged trash and backups', async () => {
+  const parent = await createParent('Legacy partial deletion');
+  await addApiMessage(parent.id, 'Source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await service.moveSessionToTrash(parent.id);
+  const corrupt = await corruptUnrelatedTrash();
+  const unrelatedId = path.basename(corrupt, '.json');
+  const backup = path.join(tempDataDir, '.compaction-conflicts', unrelatedId + '-' + 'c'.repeat(64) + '.json');
+  await writeJson(backup, {});
+  const journal = path.join(tempDataDir, '.mutation-journal.json');
+  try {
+    await interrupt('compacted-lifecycle:after-child-delete', () => service.permanentlyDeleteTrashedSession(parent.id));
+    assert.equal(await findSessionFile(child.id, true), null);
+    const pending = JSON.parse(await fs.readFile(journal, 'utf8'));
+    delete pending.payload.derivedCopies;
+    await writeJson(journal, pending);
+    await coordinator.recoverPendingMutation();
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    assert.equal(await findSessionFile(parent.id, true), null);
+    assert.deepEqual(JSON.parse(await fs.readFile(backup, 'utf8')), {});
+  } finally {
+    await fs.unlink(corrupt);
+    await fs.unlink(backup);
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('redaction replay checks planned related copies and resumes after a damaged target is repaired', async () => {
+  const parent = await createParent('Replay guarded derived copy');
+  const message = await addApiMessage(parent.id, 'Original source');
+  const { session: detached } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  await service.moveSessionToTrash(detached.id);
+  const { found, session } = await readActiveSession(detached.id);
+  const unrelated = await corruptUnrelatedTrash();
+  const journal = path.join(tempDataDir, '.mutation-journal.json');
+  try {
+    await interrupt('archive-message-change:after-journal-write', () => service.deleteMessage(parent.id, message.id));
+    const pending = await fs.readFile(journal, 'utf8');
+    await fs.writeFile(found.filePath, '{');
+    await assert.rejects(coordinator.recoverPendingMutation());
+    assert.equal(await fs.readFile(journal, 'utf8'), pending);
+    assert.equal((await readActiveSession(parent.id)).session.messages[0].id, message.id);
+    await writeJson(found.filePath, session);
+
+    await interrupt('archive-message-change:after-derived-write', () => coordinator.recoverPendingMutation());
+    assert.deepEqual((await readActiveSession(detached.id)).session.checkpoints, []);
+    await coordinator.recoverPendingMutation();
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    await service.restoreSessionFromTrash(detached.id);
+    const restored = await service.readSession(detached.id);
+    assert.deepEqual(restored.messages, []);
+    assert.ok(restored.compaction.invalidatedAt);
+    assert.doesNotMatch(restored.compaction.text, /Legacy memory/);
+  } finally {
+    try {
+      await readActiveSession(detached.id);
+    } catch {
+      await writeJson(found.filePath, session);
+    }
+    await fs.unlink(unrelated);
+    await coordinator.recoverPendingMutation();
+  }
+});
+
+test('permanent deletion resumes after removing a detached checkpoint copy', async () => {
+  const parent = await createParent('Partial derived deletion');
+  await addApiMessage(parent.id, 'Source');
+  const { session: detached } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  await service.moveSessionToTrash(detached.id);
+  const { session: current } = await saveLegacyCheckpoint(parent, 2);
+  await service.moveSessionToTrash(parent.id);
+  const corrupt = await corruptUnrelatedTrash();
+  try {
+    await interrupt('compacted-session-lifecycle:after-derived-write', () =>
+      service.permanentlyDeleteTrashedSession(parent.id)
+    );
+    assert.equal(await findSessionFile(detached.id, true), null);
+    assert.ok(await findSessionFile(current.id, true));
+    assert.ok(await findSessionFile(parent.id, true));
+    await coordinator.recoverPendingMutation();
+    assert.equal(await coordinator.recoverPendingMutation(), null);
+    assert.equal(await findSessionFile(current.id, true), null);
+    assert.equal(await findSessionFile(parent.id, true), null);
+    assert.deepEqual(JSON.parse(await fs.readFile(corrupt, 'utf8')), {});
+  } finally {
+    await fs.unlink(corrupt);
+    await coordinator.recoverPendingMutation();
+  }
+});

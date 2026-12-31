@@ -289,6 +289,18 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
       }
     }
   }
+  if (session.detachedCompactedSessionIds !== undefined) {
+    const ids = session.detachedCompactedSessionIds;
+    if (
+      session.kind !== 'normal' ||
+      !Array.isArray(ids) ||
+      new Set(ids).size !== ids.length ||
+      ids.includes(session.id)
+    ) {
+      throw storedDataError(kind, 'invalid detachedCompactedSessionIds');
+    }
+    for (const childId of ids) assertPattern(childId, SESSION_ID_PATTERN, kind, 'detachedCompactedSessionIds');
+  }
   if (session.compactionRequestIds !== undefined) {
     if (session.kind !== 'normal' || !Array.isArray(session.compactionRequestIds))
       throw storedDataError(kind, 'invalid compactionRequestIds');

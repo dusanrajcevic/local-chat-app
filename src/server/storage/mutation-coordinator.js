@@ -32,6 +32,7 @@ const {
 } = require('./file-store');
 const {
   validateDetachEvidence,
+  validateSessionRecord,
   readFoldersDocument,
   readSessionRecord,
   storedDataError
@@ -389,6 +390,48 @@ function validateCompactedLifecycleMutationPayload(payload) {
   }
 }
 
+function isArchiveChange(type) {
+  return ['archive-message-change', 'update-session-message', 'delete-session-message'].includes(type);
+}
+
+function isPermanentDeletion(type, payload) {
+  return (
+    type === 'permanent-delete-trash' ||
+    (type === 'compacted-session-lifecycle' && ['delete-pair', 'delete-child'].includes(payload.action))
+  );
+}
+
+function validateDerivedCopies(mutation) {
+  const { derivedCopies } = mutation.payload;
+  if (derivedCopies === undefined) return;
+  const editing = isArchiveChange(mutation.type);
+  if (!Array.isArray(derivedCopies) || (!editing && !isPermanentDeletion(mutation.type, mutation.payload))) {
+    throw storedDataError('mutation journal', 'invalid derived cleanup');
+  }
+  const paths = new Set();
+  for (const entry of derivedCopies) {
+    assertJournalId(entry?.id, SESSION_ID_PATTERN, 'derived copy ID');
+    if (entry.backup !== undefined) assertJournalId(entry.backup, /^[a-f0-9]{64}$/, 'derived backup suffix');
+    assertJournalId(entry.before, IDEMPOTENCY_FINGERPRINT_PATTERN, 'derived copy before digest');
+    if (editing) assertJournalId(entry.after, IDEMPOTENCY_FINGERPRINT_PATTERN, 'derived copy after digest');
+    else if (entry.after !== undefined)
+      throw storedDataError('mutation journal', 'unexpected derived copy after digest');
+    if (
+      !entry.backup &&
+      [
+        mutation.payload.sessionId,
+        mutation.payload.parentSessionId,
+        editing ? undefined : mutation.payload.childSessionId
+      ].includes(entry.id)
+    ) {
+      throw storedDataError('mutation journal', 'derived cleanup overlaps a primary file');
+    }
+    const file = derivedCopyPath(entry);
+    if (paths.has(file)) throw storedDataError('mutation journal', 'duplicate derived copy');
+    paths.add(file);
+  }
+}
+
 function validateMutationJournal(mutation) {
   if (!mutation || typeof mutation !== 'object' || Array.isArray(mutation)) {
     throw storedDataError('mutation journal', 'document must be an object');
@@ -463,6 +506,7 @@ function validateMutationJournal(mutation) {
     validateCompactedLifecycleMutationPayload(mutation.payload);
   }
 
+  validateDerivedCopies(mutation);
   return mutation;
 }
 
@@ -633,13 +677,8 @@ async function applyPermanentDeleteTrash(mutation) {
   const trashFile = path.join(TRASH_DIR, `${sessionId}.json`);
   await withLock(trashFile, async () => {
     const target = await readSessionIfExists(trashFile, { expectedId: sessionId, trashed: true });
-    if (target?.kind === 'normal') {
-      await forEachTrashedChild(sessionId, async (file, child) => {
-        await unlinkDataFile(file, { missingOk: true });
-        await clearActiveSessionIf(child.id);
-      });
-    }
-    await forEachConflictBackup(sessionId, (file) => unlinkDataFile(file, { missingOk: true }));
+    const copies = mutation.payload.derivedCopies ?? (await planDerivedDeletion(target || { id: sessionId }));
+    await applyDerivedCopies(copies, mutation);
     if (await unlinkDataFile(trashFile, { missingOk: true })) {
       await checkpoint('permanent-delete-trash:after-trash-delete', mutation);
     }
@@ -997,13 +1036,14 @@ async function preparePermanentDeleteMutationPlan(sessionId) {
   const target = await readSessionIfExists(trashFile, { expectedId: sessionId, trashed: true });
   if (!target) throw appError(404, 'Trashed session not found.');
 
+  const derivedCopies = await planDerivedDeletion(target, target.compactedSessionId);
   if (target.kind === 'normal' && !target.compactedSessionId) {
-    return { type: 'permanent-delete-trash', payload: { sessionId } };
+    return { type: 'permanent-delete-trash', payload: { sessionId, derivedCopies } };
   }
 
   if (target.kind === 'normal') {
     const childFound = await findSessionFile(target.compactedSessionId, true);
-    if (!childFound) return { type: 'permanent-delete-trash', payload: { sessionId } };
+    if (!childFound) return { type: 'permanent-delete-trash', payload: { sessionId, derivedCopies } };
     if (!childFound.trashed) {
       throw appError(409, 'Cannot permanently delete a parent while its compacted session is active.');
     }
@@ -1015,6 +1055,7 @@ async function preparePermanentDeleteMutationPlan(sessionId) {
       type: 'compacted-session-lifecycle',
       payload: {
         action: 'delete-pair',
+        derivedCopies,
         parentSessionId: target.id,
         childSessionId: child.id
       }
@@ -1024,6 +1065,7 @@ async function preparePermanentDeleteMutationPlan(sessionId) {
   const parentFound = await findSessionFile(target.parentSessionId, true);
   const payload = {
     action: 'delete-child',
+    derivedCopies,
     parentSessionId: target.parentSessionId,
     childSessionId: target.id
   };
@@ -1087,6 +1129,9 @@ async function applyCompactedSessionLifecycle(mutation) {
       });
       if (!parent) throw storedDataError('mutation journal', 'compacted session parent is missing');
       if (parent.compactedSessionId === childSessionId) {
+        parent.detachedCompactedSessionIds = [
+          ...new Set([...(parent.detachedCompactedSessionIds || []), childSessionId])
+        ];
         parent.compactedSessionId = null;
         parent.updatedAt = mutation.startedAt;
         await writeJson(parentFile, parent);
@@ -1155,15 +1200,40 @@ async function applyCompactedSessionLifecycle(mutation) {
   }
 
   if (action === 'delete-pair') {
-    await applyPermanentDeleteTrash({ ...mutation, payload: { sessionId: childSessionId } });
+    // Check both primary files before replaying any destructive step.
+    const parent = await readSessionIfExists(derivedCopyPath({ id: parentSessionId }), {
+      expectedId: parentSessionId,
+      trashed: true
+    });
+    const child = await readSessionIfExists(derivedCopyPath({ id: childSessionId }), {
+      expectedId: childSessionId,
+      trashed: true
+    });
+    if (
+      (parent && (parent.kind !== 'normal' || parent.compactedSessionId !== childSessionId)) ||
+      (child && (child.kind !== 'compacted' || child.parentSessionId !== parentSessionId))
+    ) {
+      throw recoveryConflict();
+    }
+    const copies =
+      payload.derivedCopies ??
+      (await planDerivedDeletion(
+        parent || { id: parentSessionId, kind: 'normal', compactedSessionId: childSessionId },
+        childSessionId
+      ));
+    await applyDerivedCopies(copies, mutation);
+    await applyPermanentDeleteTrash({ ...mutation, payload: { sessionId: childSessionId, derivedCopies: [] } });
     await checkpoint('compacted-lifecycle:after-child-delete', mutation);
-    await applyPermanentDeleteTrash({ ...mutation, payload: { sessionId: parentSessionId } });
+    await applyPermanentDeleteTrash({ ...mutation, payload: { sessionId: parentSessionId, derivedCopies: [] } });
     await checkpoint('compacted-lifecycle:after-parent-delete', mutation);
     return;
   }
 
   if (action === 'delete-child') {
-    await applyPermanentDeleteTrash({ ...mutation, payload: { sessionId: childSessionId } });
+    await applyPermanentDeleteTrash({
+      ...mutation,
+      payload: { sessionId: childSessionId, derivedCopies: payload.derivedCopies }
+    });
     await checkpoint('compacted-lifecycle:after-child-delete', mutation);
     if (payload.parentLocation) {
       const parentFile = sessionFileForLocation(parentSessionId, payload.parentLocation, payload.parentDateDir);
@@ -1561,10 +1631,12 @@ async function commitArchiveMessageChange(parent, found, messageId, updates) {
       before: recordDigest(parent)
     }
   };
-  if (!changeArchiveMessage(parent, mutation.payload, mutation.startedAt)) {
+  const updated = cloneForJournal(parent);
+  if (!changeArchiveMessage(updated, mutation.payload, mutation.startedAt)) {
     throw appError(404, 'Message not found.');
   }
-  mutation.payload.after = recordDigest(parent);
+  mutation.payload.after = recordDigest(updated);
+  mutation.payload.derivedCopies = await planDerivedPurge(parent, updated, mutation);
   validateMutationJournal(mutation);
   await writeJson(MUTATION_JOURNAL_FILE, mutation);
   await checkpoint('archive-message-change:after-journal-write', mutation);
@@ -1580,12 +1652,15 @@ async function applyArchiveMessageChange(mutation) {
     const parent = await readSessionRecord(parentFile, { expectedId: payload.parentSessionId });
     const digest = recordDigest(parent);
     if (parent.kind !== 'normal' || parent.compactedSessionId) throw recoveryConflict();
-    if (digest === payload.after) return parent.messages.find((item) => item.id === payload.messageId);
+    if (digest === payload.after && digest !== payload.before) {
+      return parent.messages.find((item) => item.id === payload.messageId);
+    }
     if (digest !== payload.before) throw recoveryConflict();
     const updated = cloneForJournal(parent);
     const message = changeArchiveMessage(updated, payload, startedAt);
     if (!message || recordDigest(updated) !== payload.after) throw recoveryConflict();
-    await purgeDerivedCopies(parent, updated, mutation);
+    const copies = payload.derivedCopies ?? (await planDerivedPurge(parent, updated, mutation));
+    await applyDerivedCopies(copies, mutation, (child) => projectDerivedPurge(parent, updated, child, mutation));
     await checkpoint('archive-message-change:after-derived-purge', mutation);
     await writeJson(parentFile, updated);
     await checkpoint('archive-message-change:after-parent-write', mutation);
@@ -1593,56 +1668,126 @@ async function applyArchiveMessageChange(mutation) {
   });
 }
 
-async function forEachTrashedChild(parentId, task) {
-  for (const entry of await readDirectoryEntries(TRASH_DIR)) {
-    const childId = entry.name.slice(0, -5);
-    if (!entry.isFile() || !entry.name.endsWith('.json') || !SESSION_ID_PATTERN.test(childId) || childId === parentId)
-      continue;
-    const file = path.join(TRASH_DIR, entry.name);
-    await withLock(file, async () => {
-      const child = await readSessionIfExists(file, { expectedId: childId, trashed: true });
-      if (child?.kind === 'compacted' && child.parentSessionId === parentId) await task(file, child);
-    });
+function derivedCopyPath({ id, backup }) {
+  return backup
+    ? path.join(DATA_DIR, '.compaction-conflicts', `${id}-${backup}.json`)
+    : path.join(TRASH_DIR, `${id}.json`);
+}
+
+async function readDerivedRecord(file, knownOwner) {
+  try {
+    return await readJson(file);
+  } catch (error) {
+    if (error.code === 'ENOENT' || (!knownOwner && error instanceof SyntaxError)) return undefined;
+    if (error instanceof SyntaxError) throw storedDataError('derived session', 'malformed JSON');
+    throw error;
   }
 }
 
-async function forEachConflictBackup(sessionId, task) {
-  const directory = path.join(DATA_DIR, '.compaction-conflicts');
-  for (const entry of await readDirectoryEntries(directory)) {
-    const match = /^(.+)-[a-f0-9]{64}\.json$/.exec(entry.name);
-    if (!entry.isFile() || !match || !SESSION_ID_PATTERN.test(match[1])) continue;
-    const file = path.join(directory, entry.name);
-    const backup = await readSessionIfExists(file, { expectedId: match[1] });
-    if (backup?.id === sessionId || backup?.parentSessionId === sessionId) await task(file, backup);
+async function discoverDerivedCopies(owner) {
+  const copies = [];
+  const unclaimed = [];
+  const known = new Set([owner.id, owner.compactedSessionId, ...(owner.detachedCompactedSessionIds || [])]);
+  async function inspectCopy(ref, isFile) {
+    const knownOwner = known.has(ref.id);
+    const raw = knownOwner || isFile ? await readDerivedRecord(derivedCopyPath(ref), knownOwner) : undefined;
+    if (raw === undefined || (!knownOwner && raw?.parentSessionId !== owner.id)) return false;
+    const record = validateSessionRecord(raw, ref.id, { trashed: !ref.backup });
+    if (record.kind !== 'compacted' || (record.id !== owner.id && record.parentSessionId !== owner.id)) {
+      throw storedDataError('derived session', 'copy ownership is inconsistent');
+    }
+    known.add(ref.id);
+    copies.push({ ref, record });
+    return true;
   }
+
+  if (owner.kind === 'normal') {
+    for (const entry of await readDirectoryEntries(TRASH_DIR)) {
+      const id = entry.name.slice(0, -5);
+      if (!entry.name.endsWith('.json') || !SESSION_ID_PATTERN.test(id) || id === owner.id) continue;
+      const ref = { id };
+      if (!(await inspectCopy(ref, entry.isFile()))) unclaimed.push(ref);
+    }
+  }
+  for (const entry of await readDirectoryEntries(path.join(DATA_DIR, '.compaction-conflicts'))) {
+    const match = /^(.+)-([a-f0-9]{64})\.json$/.exec(entry.name);
+    if (!match || !SESSION_ID_PATTERN.test(match[1])) continue;
+    const [, id, backup] = match;
+    const ref = { id, backup };
+    if (!(await inspectCopy(ref, entry.isFile()))) unclaimed.push(ref);
+  }
+  // A valid legacy copy can prove ownership of another copy with unreadable metadata.
+  for (const ref of unclaimed) {
+    if (known.has(ref.id)) await inspectCopy(ref, false);
+  }
+  return copies;
 }
 
-async function purgeDerivedCopies(before, after, mutation) {
+function projectDerivedPurge(before, after, child, mutation) {
   const { payload, startedAt } = mutation;
-  const purge = async (file, child) => {
-    const oldDigest = recordDigest(child);
-    const shared = child.detached?.sharedRevision === computeChildRevision(child);
-    const revision = checkpointFromCompaction(child.compaction);
-    const index = before.messages.findIndex((message) => message.id === payload.messageId);
-    const boundary = compactedBoundaryIndex(before, child);
-    if (
-      child.compaction.invalidatedAt ||
-      (revision ? !checkpointMatchesParent(after, revision) : boundary === null || (index >= 0 && index < boundary))
-    ) {
-      child.compaction.invalidatedAt ||= startedAt;
-      child.compaction.invalidatedReason ||= 'parent-changed-while-detached';
-      redactInvalidMemory(child);
+  const oldDigest = recordDigest(child);
+  const shared = child.detached?.sharedRevision === computeChildRevision(child);
+  const revision = checkpointFromCompaction(child.compaction);
+  const index = before.messages.findIndex((message) => message.id === payload.messageId);
+  const boundary = compactedBoundaryIndex(before, child);
+  if (
+    child.compaction.invalidatedAt ||
+    (revision ? !checkpointMatchesParent(after, revision) : boundary === null || (index >= 0 && index < boundary))
+  ) {
+    child.compaction.invalidatedAt ||= startedAt;
+    child.compaction.invalidatedReason ||= 'parent-changed-while-detached';
+    redactInvalidMemory(child);
+  }
+  pruneInvalidCheckpoints(after, child);
+  changeArchiveMessage(child, payload, startedAt);
+  if (shared) child.detached.sharedRevision = computeChildRevision(child);
+  if (recordDigest(child) !== oldDigest) child.updatedAt = startedAt;
+  return child;
+}
+
+async function planDerivedPurge(before, after, mutation) {
+  return (await discoverDerivedCopies(before)).map(({ ref, record }) => ({
+    ...ref,
+    before: recordDigest(record),
+    after: recordDigest(projectDerivedPurge(before, after, record, mutation))
+  }));
+}
+
+async function planDerivedDeletion(owner, primaryChildId) {
+  return (await discoverDerivedCopies(owner))
+    .filter(({ ref }) => ref.backup || ref.id !== primaryChildId)
+    .map(({ ref, record }) => ({ ...ref, before: recordDigest(record) }));
+}
+
+async function applyDerivedCopies(copies, mutation, project) {
+  const files = copies.map(derivedCopyPath);
+  await withOrderedLocks(files, async () => {
+    const pending = [];
+    for (const [index, entry] of copies.entries()) {
+      const file = files[index];
+      const record = await readSessionIfExists(file, { expectedId: entry.id, trashed: !entry.backup });
+      if (!record && !project) {
+        if (!entry.backup) await clearActiveSessionIf(entry.id);
+        continue;
+      }
+      if (!record) throw recoveryConflict();
+      const digest = recordDigest(record);
+      if (project && digest === entry.after) continue;
+      if (digest !== entry.before) throw recoveryConflict();
+      const updated = project?.(record);
+      if (project && recordDigest(updated) !== entry.after) throw recoveryConflict();
+      pending.push({ file, entry, updated });
     }
-    pruneInvalidCheckpoints(after, child);
-    changeArchiveMessage(child, payload, startedAt);
-    if (shared) child.detached.sharedRevision = computeChildRevision(child);
-    if (recordDigest(child) !== oldDigest) {
-      child.updatedAt = startedAt;
-      await writeJson(file, child);
+    for (const { file, entry, updated } of pending) {
+      if (project) {
+        await writeJson(file, updated);
+      } else {
+        await unlinkDataFile(file, { missingOk: true });
+        if (!entry.backup) await clearActiveSessionIf(entry.id);
+      }
+      await checkpoint(mutation.type + ':after-derived-write', mutation);
     }
-  };
-  await forEachTrashedChild(before.id, purge);
-  await forEachConflictBackup(before.id, purge);
+  });
 }
 
 function projectCompaction(parent, child, mutation) {
@@ -1776,7 +1921,9 @@ async function commitPairMutation(type, payload, pair) {
     payload
   };
   const before = pairDigests(pair);
+  const beforeParent = isArchiveChange(type) ? cloneForJournal(pair.parent) : null;
   const desired = projectPair(pair.parent, pair.child, mutation);
+  if (beforeParent) payload.derivedCopies = await planDerivedPurge(beforeParent, desired.parent, mutation);
   mutation.states = { before, after: pairDigests(desired) };
   validateMutationJournal(mutation);
   await writeJson(MUTATION_JOURNAL_FILE, mutation);
@@ -1825,7 +1972,12 @@ async function applyPairMutation(mutation) {
     const desired = projectPair(parent, child, mutation);
     const after = pairDigests(desired);
     if (mutation.states && order.some((key) => after[key] !== mutation.states.after[key])) throw recoveryConflict();
-    if (beforeParent) await purgeDerivedCopies(beforeParent, desired.parent, mutation);
+    if (beforeParent) {
+      const copies = mutation.payload.derivedCopies ?? (await planDerivedPurge(beforeParent, desired.parent, mutation));
+      await applyDerivedCopies(copies, mutation, (record) =>
+        projectDerivedPurge(beforeParent, desired.parent, record, mutation)
+      );
+    }
     if (conflictBackup && current.child !== after.child) {
       if (current.child !== conflictBackup) throw recoveryConflict();
       const backup = path.join(
