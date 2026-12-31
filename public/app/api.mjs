@@ -30,7 +30,8 @@ function createApiClient({ fetchImpl, baseUrl = '', defaultHeaders = {} } = {}) 
 
     if (method === 'GET') {
       const etag = res.headers?.get?.('etag') || '';
-      if (etag) responseCache.set(url, { etag, data: cloneJson(data) });
+      if (etag && !res.headers?.get?.('cache-control')?.includes('no-store'))
+        responseCache.set(url, { etag, data: cloneJson(data) });
       else responseCache.delete(url);
     } else {
       responseCache.clear();

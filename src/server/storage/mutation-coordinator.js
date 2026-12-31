@@ -1,3 +1,4 @@
+const { changeLinkedPin } = require('../services/pinned-memory');
 const fs = require('fs/promises');
 const path = require('path');
 const {
@@ -1618,6 +1619,7 @@ function changeArchiveMessage(session, { messageId, text, sender }, startedAt) {
   const index = session.messages.findIndex((item) => item.id === messageId);
   if (index < 0) return;
   const message = session.messages[index];
+  changeLinkedPin(session, messageId, text === undefined);
   if (text === undefined) {
     if (session.kind === 'normal') rememberDeletedKey(session, messageId);
     session.messages.splice(index, 1);
@@ -1871,6 +1873,7 @@ function projectMessageChange(parent, child, mutation) {
     }
     const index = session.messages.findIndex((item) => item.id === messageId);
     if (index < 0) continue;
+    changeLinkedPin(session, messageId, mutation.type === 'delete-session-message');
     if (mutation.type === 'update-session-message') {
       const item = session.messages[index];
       item.text = text;
@@ -2232,7 +2235,7 @@ function checkpointPreview(pair, revisionId) {
     text: checkpointText(revision)
   };
   const messages = suffixMessagesForCoverage(parent, revision.coveredMessageCount);
-  const { context } = buildChatExport({ ...child, compaction, messages }, { parent });
+  const { context } = buildChatExport({ ...child, compaction, messages }, { parent, includePins: true });
   return {
     compaction,
     preview: {

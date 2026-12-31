@@ -374,6 +374,7 @@ function createRenderer({
           state.currentSession.trashed
             ? ''
             : `
+          <button type="button" class="mini-btn" data-pin-message="${message.id}">Pin / unpin</button>
           <button class="mini-btn" data-edit-message="${message.id}" aria-label="Edit message">Edit</button>
           <button class="mini-btn danger" data-delete-message="${message.id}" aria-label="Delete message">Delete</button>
         `
@@ -441,6 +442,7 @@ function createRenderer({
   }
 
   function renderMessages() {
+    if (el.pinnedMemoryBtn) el.pinnedMemoryBtn.hidden = !state.currentSession || state.currentSession.trashed;
     if (el.checkpointHistoryBtn) {
       el.checkpointHistoryBtn.hidden = state.currentSession?.kind !== 'compacted' || state.currentSession.trashed;
     }

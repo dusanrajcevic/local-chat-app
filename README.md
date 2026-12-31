@@ -120,6 +120,12 @@ The sidebar context meter shows estimated tokens for the observed provider conve
 
 Use **Compact & Continue** to prepare the same local continuation in a fresh tab on the same provider. When the composer says **Ready to review**, review the context, add your question on a new line, and send it yourself. With autosave enabled, Local Chat saves the new question and completed reply without duplicating the restored context. If you edit the context before sending, Local Chat asks which new text to save. If the transfer fails, retry with the committed context or use **Copy context** or **Load past conversations** in an empty chat.
 
+### Pinned memory
+
+Use **Pin / unpin** in a message's actions or open **Pinned memory** to add a standalone note. Expand a pin to read its exact text. Use the panel to edit notes, move pins, remove them, or preview and copy the continuation. The original archive and its compacted view share pins through compaction, memory restores, and rebuilds. Linked pins follow message edits and disappear when their messages are deleted.
+
+The extension previews the full continuation when it includes pins. Load past and Compact & Continue check for changes before inserting the text. Review the continuation and send it yourself. If it exceeds the budget, remove pins or adjust the context window and reply reserve in extension settings. The full archive export contains the original conversation.
+
 ## Security model
 
 The app is local-first and binds to `127.0.0.1` by default. The API rejects untrusted browser origins, requires browser-extension pairing, validates route IDs, writes JSON atomically, and uses per-file write locks for read-modify-write flows. The Electron shell blocks unexpected navigation and child windows, allowlists external URL schemes, serves the UI with restrictive browser security headers, and waits for the local HTTP server to close during shutdown.

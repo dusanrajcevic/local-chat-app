@@ -795,3 +795,55 @@ for (const scenario of ['close', 'navigation', 'switch', 'overlap', 'activation 
     if (['close', 'switch', 'navigation'].includes(scenario)) assert.equal(input.value, '');
   });
 }
+
+test('pinned Load past previews in an isolated dialog and rejects a changed revision before insertion', async () => {
+  const dom = installComposerDom('<form data-chatgpt-composer><textarea id="prompt-textarea"></textarea></form>');
+  const text = 'Pinned context:\n<script>private synthetic note</script>';
+  let dialog;
+  dom.window.HTMLDialogElement.prototype.showModal = function () {
+    dialog = this;
+  };
+  const chromeApi = createChromeMock({
+    LOAD_LOCAL_CHAT_EXPORT: ({ payload }) =>
+      payload.handoff
+        ? { ok: false, error: 'The continuation changed.' }
+        : {
+            ok: true,
+            text,
+            revision: 'preview-revision',
+            expectedSessionId: 'chat_alpha',
+            session: { id: 'chat_beta' },
+            context: { pinnedContextCount: 1 }
+          }
+  });
+  const { controller, activeExports } = createController({ chromeApi });
+  const loading = controller.loadContinuation('chat_beta');
+  const rejected = assert.rejects(loading, /continuation changed/);
+  await waitFor(() => dialog);
+  assert.equal(dialog.querySelector('pre').textContent, text);
+  assert.equal(dialog.querySelector('script'), null);
+  assert.ok(!document.body.textContent.includes('private synthetic note'));
+  dialog.querySelector('button:last-child').click();
+  await rejected;
+  assert.equal(document.querySelector('textarea').value, '');
+  assert.equal(activeExports.length, 0);
+  assert.deepEqual(
+    chromeApi.calls.map((message) => message.type),
+    ['LOAD_LOCAL_CHAT_EXPORT', 'LOAD_LOCAL_CHAT_EXPORT']
+  );
+  dom.window.close();
+});
+
+test('a configured provider reserve blocks pinned continuation overflow before composer writes', async (t) => {
+  const dom = installComposerDom('<form><textarea id="prompt-textarea"></textarea></form>');
+  t.after(() => dom.window.close());
+  const { controller } = createController({ getContinuationBudget: async () => 2 });
+  const text = '🧪🧪🧪';
+  await assert.rejects(
+    controller.replaceComposerWithText(text, { hasPins: true }),
+    /configured provider budget after reply reserve.*Remove pins or adjust Context settings/
+  );
+  assert.equal(document.querySelector('textarea').value, '');
+  await controller.replaceComposerWithText('🧪🧪', { hasPins: true });
+  assert.equal(document.querySelector('textarea').value, '🧪🧪');
+});

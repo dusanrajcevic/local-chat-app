@@ -220,6 +220,24 @@ async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
   await active(originalId);
   assert.equal(await input.inputValue(), (await apiJson(baseUrl, `/api/sessions/${originalId}/export`)).text);
   await input.fill('');
+  const pinnedText = 'Private Load past fixture note.';
+  const pinEndpoint = `/api/sessions/${childId}/pinned-memory`;
+  const originalPins = await post(pinEndpoint, { action: 'create', text: pinnedText, revision: 0 });
+  await opener.click();
+  await select(childId);
+  await page.locator('[data-local-chat-pin-preview]').waitFor({ state: 'attached' });
+  assert.doesNotMatch(await page.locator('body').textContent(), /Private Load past fixture note/);
+  await post(pinEndpoint, {
+    action: 'edit',
+    id: originalPins.pins[0].id,
+    text: pinnedText + ' Edited.',
+    revision: originalPins.revision
+  });
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await error(/continuation changed/i);
+  assert.equal(await input.inputValue(), '');
+  await page.keyboard.press('Escape');
   await post(
     `/api/sessions/${parent.id}/messages/${parent.messages[0].id}`,
     { text: 'Invalidate the covered prefix' },
@@ -621,10 +639,19 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     await exerciseLoadPast(context, baseUrl, cancelledParent.id, parent, childId);
 
     const freshParent = await createSourceSession(baseUrl, 'Fresh compaction source', 'Fresh');
+    const pinnedNote = 'Synthetic pinned note for the next chat.';
+    await apiJson(baseUrl, `/api/sessions/${freshParent.id}/pinned-memory`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'create', text: pinnedNote, revision: 0 })
+    });
     await activateSourceSession(baseUrl, providerPage, freshParent.id);
     await providerPage.evaluate(() => window.__localChatE2E.setMode('valid'));
     const newContinuationPage = context.waitForEvent('page');
     await providerPage.locator('[data-local-sidebar-fresh-chat]').click();
+    await providerPage.locator('[data-local-chat-pin-preview]').waitFor({ state: 'attached' });
+    assert.doesNotMatch(await providerPage.locator('body').textContent(), /Synthetic pinned note/);
+    await providerPage.keyboard.press('Tab');
+    await providerPage.keyboard.press('Enter');
     const committedFreshPage = await newContinuationPage;
     const committedFreshFailures = monitorBrowserFailures(committedFreshPage);
     await waitForFreshReview(committedFreshPage, providerPage, committedFreshFailures);
@@ -634,6 +661,8 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     assert.equal((await apiJson(baseUrl, '/api/active-session')).sessionId, committedParent.compactedSessionId);
     const committedExport = await apiJson(baseUrl, `/api/sessions/${committedParent.compactedSessionId}/export`);
     assert.equal(await committedFreshPage.locator('#prompt-textarea').inputValue(), committedExport.text);
+    assert.ok(committedExport.text.includes(pinnedNote));
+    assert.ok(!(await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest())).includes(pinnedNote));
     assert.equal(await committedFreshPage.locator('[data-message-author-role]').count(), 0);
     assert.equal(providerPage.url(), PROVIDER_URL);
     assert.deepEqual(committedFreshFailures, []);

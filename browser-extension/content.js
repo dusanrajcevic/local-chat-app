@@ -379,6 +379,8 @@ composerController = LocalChatContentComposer.createComposerController({
   providerInfo,
   resetComposerSnapshot: () => autosaveController?.resetComposerSnapshot?.(),
   getSidebarData: () => sidebarController.getData(),
+  getContinuationBudget: () => sidebarController.getContinuationBudget(),
+  trackPinnedInsertion: (result) => freshChatController?.trackInsertion(result, true),
   cancelPendingSidebarLoad: () => sidebarController.cancelPendingSidebarLoad(),
   getActiveLocalSidebarSession: () => sidebarController.getActiveLocalSidebarSession(),
   setActiveSessionFromExport: (...args) => sidebarController.setActiveSessionFromExport(...args),

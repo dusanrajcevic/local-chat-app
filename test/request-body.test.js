@@ -115,7 +115,8 @@ test('only routes that consume bodies install the JSON-object middleware', () =>
     'PATCH /api/sessions/:sessionId/bot-name',
     'POST /api/sessions/:sessionId/messages',
     'PATCH /api/sessions/:sessionId/messages/:messageId',
-    'PATCH /api/sessions/:sessionId/pin'
+    'PATCH /api/sessions/:sessionId/pin',
+    'POST /api/sessions/:sessionId/pinned-memory'
   ]);
 
   for (const route of registrations) {

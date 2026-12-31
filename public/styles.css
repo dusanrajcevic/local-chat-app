@@ -1842,3 +1842,43 @@ body.modal-open {
 #checkpointRevisionList li + li {
   margin-top: 0.4rem;
 }
+
+#pinnedMemoryDialog {
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  width: min(42rem, calc(100% - 2rem));
+  max-height: 85dvh;
+  padding: 1rem;
+  overflow: auto;
+}
+
+#pinnedMemoryDialog::backdrop {
+  background: #0009;
+}
+
+#pinnedMemoryDialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12rem;
+  overflow: auto;
+}
+
+#pinnedMemoryDialog li {
+  margin-block: 1rem;
+}
+
+#pinnedMemoryDialog textarea {
+  display: block;
+  width: 100%;
+  margin-block: 0.5rem;
+  background: var(--panel);
+  color: inherit;
+}
+
+#pinnedMemoryDialog summary:focus-visible,
+#pinnedMemoryDialog textarea:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

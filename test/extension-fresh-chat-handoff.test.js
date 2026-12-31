@@ -313,6 +313,32 @@ for (const [name, url] of [
     assert.deepEqual(controller.captureSubmission(`${context}\n\nMy question`), { skip: true });
     assert.equal(controller.takeFreshSubmission(), null, 'provider has not rendered a user turn');
   });
+
+  test(`${name} revalidates pinned continuations after insertion before enabling submission`, async (t) => {
+    let validations = 0;
+    const { controller, addInput } = contentFixture(t, url, {
+      async send({ type }) {
+        if (type === 'FRESH_CHAT_CLAIM') {
+          return {
+            ok: true,
+            text: 'Private synthetic pin 🧪',
+            session: { id: 'child' },
+            context: { pinnedContextCount: 1 }
+          };
+        }
+        if (type === 'FRESH_CHAT_VALIDATE' && ++validations === 2) {
+          return { ok: false, error: 'The continuation changed.' };
+        }
+        return { ok: true };
+      }
+    });
+    addInput();
+    await controller.receive();
+    assert.equal(validations, 2);
+    const click = new window.Event('click', { cancelable: true });
+    assert.deepEqual(controller.captureSubmission('Private synthetic pin 🧪', click), { skip: true });
+    assert.equal(click.defaultPrevented, true);
+  });
 }
 
 test('destination preserves a draft that appears while the export is pending and offers Load past', async (t) => {
@@ -447,4 +473,27 @@ test('fresh destination rejects existing turns, login forms and ambiguous compos
     calls.map(([type]) => type),
     ['FRESH_CHAT_PROBE', 'FRESH_CHAT_ABORT']
   );
+});
+
+test('pinned fresh-chat preparation binds the preview to the source document and current revision', async () => {
+  const context = { pinnedContextCount: 1 };
+  let current = revision;
+  const { worker } = workerFixture({
+    async getExport(sessionId, expected) {
+      if (expected === 'prepare')
+        return { revision: current, context, text: 'Private note', sourceSessionIds: ['parent', 'child'] };
+      if (expected !== current) throw new Error('The continuation changed.');
+      return { revision: current, context, text: 'Private note', session: { id: sessionId } };
+    }
+  });
+  const payload = { sessionId: 'child', expectedSessionId: 'parent' };
+  assert.equal((await worker.prepare(payload, sourceSender)).text, 'Private note');
+  await assert.rejects(worker.open({ ...payload, revision }, { ...sourceSender, documentId: 'different' }), /expired/);
+  await worker.prepare(payload, sourceSender);
+  const { outcome } = await openTransfer(worker);
+  await worker.receive('FRESH_CHAT_PROBE', destinationSender);
+  assert.equal((await worker.receive('FRESH_CHAT_CLAIM', destinationSender)).text, 'Private note');
+  current = 'f'.repeat(64);
+  assert.equal((await worker.receive('FRESH_CHAT_VALIDATE', destinationSender)).ok, false);
+  assert.match((await outcome).error, /continuation changed/);
 });

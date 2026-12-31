@@ -1,3 +1,4 @@
+const { applyPinChange, resolvePinnedMemory } = require('./pinned-memory');
 const fs = require('fs/promises');
 const { createHash } = require('node:crypto');
 const path = require('path');
@@ -266,18 +267,59 @@ async function getSessionExport(sessionId, options = {}) {
     }
     const result = buildSessionExportResponse(session, found.dateDir, found.trashed, {
       scope,
+      includePins: !found.trashed && !parentFound?.trashed,
       ...(session.kind === 'compacted' ? { parent } : {})
     });
-    if (options.handoff === undefined) return result;
+    if (options.handoff === undefined && !options.prepareTransfer) return result;
     if (found.trashed || parentFound?.trashed || scope !== 'continuation' || !result.text) {
       throw appError(409, 'This conversation is unavailable for continuation.');
     }
     const revision = createHash('sha256')
       .update(JSON.stringify([session, result]))
       .digest('hex');
-    if (options.handoff === 'prepare') return { revision };
+    if (options.prepareTransfer) return { ...result, revision };
+    if (options.handoff === 'prepare')
+      return {
+        revision,
+        ...(result.context.pinnedContextCount
+          ? {
+              text: result.text,
+              context: result.context,
+              sourceSessionIds: [
+                session.id,
+                session.kind === 'compacted' ? parent?.id : session.compactedSessionId
+              ].filter(Boolean)
+            }
+          : {})
+      };
     if (options.handoff !== revision) throw appError(409, 'The continuation changed. Prepare it again.');
     return { ...result, revision };
+  });
+}
+
+async function withPinOwner(sessionId, consume) {
+  return withSessionRead(sessionId, async (session, found) => {
+    if (found.trashed || session.detached) throw appError(409, 'Restore the conversation before managing pins.');
+    if (session.kind === 'normal') return consume(session, found);
+    const { parent, parentFound } = await findCompactionParent(session);
+    if (!parent || parentFound.trashed || parent.compactedSessionId !== session.id) {
+      throw appError(409, 'The compacted chat has no active original archive.');
+    }
+    return consume(parent, parentFound);
+  });
+}
+
+function getPinnedMemory(sessionId) {
+  return withPinOwner(sessionId, (parent) => ({ ...resolvePinnedMemory(parent), aiName: botNameForSession(parent) }));
+}
+
+function mutatePinnedMemory(sessionId, body) {
+  return withPinOwner(sessionId, async (parent, found) => {
+    if (applyPinChange(parent, body)) {
+      parent.updatedAt = new Date().toISOString();
+      await writeJson(found.filePath, parent);
+    }
+    return { ...resolvePinnedMemory(parent), aiName: botNameForSession(parent) };
   });
 }
 
@@ -290,6 +332,7 @@ async function readSession(sessionId) {
     }
     const response = { ...session, aiName: botNameForSession(session), trashed: found.trashed };
     delete response.checkpoints;
+    delete response.pinnedMemory;
     return response;
   });
 }
@@ -394,6 +437,8 @@ module.exports = {
   updateBotName,
   getSessionExport,
   readSession,
+  getPinnedMemory,
+  mutatePinnedMemory,
   addMessage,
   updateMessage,
   deleteMessage,

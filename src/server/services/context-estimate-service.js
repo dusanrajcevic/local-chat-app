@@ -3,7 +3,7 @@ const { validateId } = require('../validation');
 const { withMutationConsistency, resolveCompactionRelationship } = require('../storage/mutation-coordinator');
 const { botNameForSession } = require('./session-format');
 const { assertConsistentCopies, compactionVersion, verifyV2SnapshotAgainstParent } = require('./compaction-state');
-const { buildChatExport } = require('./export-service');
+const { buildChatExport, estimateRetainedPinSection } = require('./export-service');
 const { ESTIMATOR_ID, estimateMessageTokens, planCompaction } = require('./compaction-planner');
 
 const OBSERVED_TAIL_ESTIMATOR_ID = ESTIMATOR_ID;
@@ -27,6 +27,7 @@ function measureWorkingContext(target, parent) {
   try {
     const artifact = buildChatExport(target, {
       ...(target.kind === 'compacted' ? { parent } : {}),
+      includePins: true,
       getBotName: (session) => botNameForSession(session)
     });
     const { context } = artifact;
@@ -40,6 +41,7 @@ function measureWorkingContext(target, parent) {
       compactionVersion: context.compactionVersion,
       coveredMessageCount: context.coveredMessageCount,
       retainedMessageCount: context.retainedMessageCount,
+      ...(context.pinnedContextCount ? { pinnedContextEstimatedTokens: context.pinnedContextEstimatedTokens } : {}),
       partialHistory: context.kind === 'compacted'
     };
   } catch (error) {
@@ -111,9 +113,13 @@ function compactionEstimate(parent, child, workingContext) {
 
   const result = planCompaction(messages, boundary ? { boundary } : {});
   const estimates = result.estimates || {};
+  const plannedContinuationTokens =
+    result.status === 'ready'
+      ? estimates.estimatedContinuationTokens + estimateRetainedPinSection(parent, result.retainedRange)
+      : estimates.estimatedContinuationTokens;
   const afterTokens =
     result.status === 'ready'
-      ? estimates.estimatedContinuationTokens
+      ? plannedContinuationTokens
       : workingContext.available
         ? workingContext.estimatedTokens
         : base.beforeTokens;
@@ -141,9 +147,7 @@ function compactionEstimate(parent, child, workingContext) {
     batchMessages: Number(estimates.batchMessages || 0),
     previousSummaryTokens: Number(estimates.previousSummaryTokens || 0),
     retainedTokens: Number(estimates.retainedTokens || 0),
-    estimatedContinuationTokens: Number.isFinite(estimates.estimatedContinuationTokens)
-      ? estimates.estimatedContinuationTokens
-      : null
+    estimatedContinuationTokens: Number.isFinite(plannedContinuationTokens) ? plannedContinuationTokens : null
   };
 }
 

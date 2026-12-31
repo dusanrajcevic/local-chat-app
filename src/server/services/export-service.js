@@ -1,3 +1,4 @@
+const { resolvePinnedMemory } = require('./pinned-memory');
 const { appError } = require('../errors');
 const { botNameForSession, summarizeSession } = require('./session-format');
 const { assertConsistentCopies, verifyV2SnapshotAgainstParent } = require('./compaction-state');
@@ -143,17 +144,47 @@ function optionalItemSpeaker(item, botName) {
   return String(item.speaker || item.label || '').trim();
 }
 
-function pinnedContextLines(items, botName) {
-  const normalized = normalizeOptionalItems(items);
-  if (!normalized.length) return [];
+function pinnedContextLines(items, botName, retainedPositions) {
+  if (!items.length) return [];
   const lines = ['Pinned context:', ''];
-  normalized.forEach((item, index) => {
+  items.forEach((item, index) => {
     const speaker = optionalItemSpeaker(item, botName);
-    lines.push(`[Pinned ${index + 1}]${speaker ? ` ${speaker}:` : ''}`);
-    lines.push(String(item.text));
+    const label =
+      item.type === 'note'
+        ? ' User note:'
+        : item.type === 'message'
+          ? ` Linked message · ${speaker}:`
+          : speaker
+            ? ` ${speaker}:`
+            : '';
+    const position = item.type === 'message' ? retainedPositions.get(item.messageId) : undefined;
+    lines.push(`[Pinned ${index + 1}]${label}`);
+    lines.push(position === undefined ? item.text : `See message [${position}] in conversation history below.`);
     lines.push('');
   });
   return lines;
+}
+
+function serializePinLines(pinnedItems, botName, retainedMessages, coveredMessageCount) {
+  const positions = new Map();
+  const linked = new Set(pinnedItems.filter((pin) => pin.type === 'message').map((pin) => pin.messageId));
+  if (linked.size) {
+    retainedMessages.forEach((message, index) => {
+      if (linked.has(message.id)) positions.set(message.id, (coveredMessageCount || 0) + index + 1);
+    });
+  }
+  return pinnedContextLines(pinnedItems, botName, positions);
+}
+
+function serializedPinBytes(lines) {
+  return lines.length ? Buffer.byteLength(lines.join('\n')) + 1 : 0;
+}
+
+function estimateRetainedPinSection(parent, retainedRange) {
+  if (!parent.pinnedMemory?.pins.length) return 0;
+  const { pins } = resolvePinnedMemory(parent);
+  const lines = serializePinLines(pins, botNameForSession(parent), retainedRange.messages, retainedRange.startIndex);
+  return Math.ceil(serializedPinBytes(lines) / 4);
 }
 
 function retrievedExcerptLines(items, botName, options) {
@@ -302,26 +333,33 @@ function buildChatExport(session, inputOptions = {}) {
   const safeSession = session || {};
   const botName = resolveBotName(safeSession, options);
   const budgetTokens = normalizeBudgetTokens(options.budgetTokens);
-  const pinnedItems = normalizeOptionalItems(options.pinnedContext);
+  const owner = safeSession.kind === 'compacted' ? options.parent : safeSession;
+  const pinMemory =
+    options.includePins && (safeSession.kind !== 'compacted' || owner?.compactedSessionId === safeSession.id)
+      ? resolvePinnedMemory(owner)
+      : { revision: 0, pins: [] };
+  const pinnedItems = [...pinMemory.pins, ...normalizeOptionalItems(options.pinnedContext)];
   const retrievedItems = normalizeOptionalItems(options.retrievedExcerpts);
   const sections = ['continuation-instruction'];
   const bodyLines = [...exportHeaderLines(safeSession, botName, options)];
 
   if (pinnedItems.length) {
     sections.push('pinned-context');
-    bodyLines.push(...pinnedContextLines(pinnedItems, botName));
   }
 
   let coveredMessageCount = null;
   let retainedMessageCount;
   let compactionVersion = null;
+  let retainedMessages;
+  const pinStart = bodyLines.length;
 
   if (safeSession.kind === 'compacted') {
     const version = safeSession.compaction?.version === 2 ? 2 : 1;
     const coverage = resolveCompactionCoverage(safeSession, options, version);
     compactionVersion = version;
     coveredMessageCount = coverage.coveredCount;
-    retainedMessageCount = coverage.retainedMessages.length;
+    retainedMessages = coverage.retainedMessages;
+    retainedMessageCount = retainedMessages.length;
 
     const coveringLabel = `${coveredMessageCount} source message${coveredMessageCount === 1 ? '' : 's'}`;
     bodyLines.push(`Compacted context (${coveringLabel}):`, coverage.summaryText, '');
@@ -352,6 +390,7 @@ function buildChatExport(session, inputOptions = {}) {
       bodyLines.push(...retrievedExcerptLines(retrievedItems, botName, options));
     }
     const messages = Array.isArray(safeSession.messages) ? safeSession.messages : [];
+    retainedMessages = messages;
     retainedMessageCount = messages.length;
     bodyLines.push('Messages:', '');
     appendMessages(bodyLines, safeSession, messages, botName, options, {
@@ -361,6 +400,9 @@ function buildChatExport(session, inputOptions = {}) {
     sections.push('messages');
   }
 
+  const pinLines = serializePinLines(pinnedItems, botName, retainedMessages, coveredMessageCount);
+  bodyLines.splice(pinStart, 0, ...pinLines);
+  const pinBytes = serializedPinBytes(pinLines);
   const text = wrapChatExportForContinuation(bodyLines.join('\n').trim());
   const measurement = measureSerializedContext(text, { budgetTokens });
   return {
@@ -372,6 +414,14 @@ function buildChatExport(session, inputOptions = {}) {
       coveredMessageCount,
       retainedMessageCount,
       pinnedContextCount: pinnedItems.length,
+      ...(pinMemory.revision ? { pinRevision: pinMemory.revision } : {}),
+      ...(pinMemory.pins.length
+        ? {
+            pinnedContextEstimatedTokens: Math.ceil(pinBytes / 4),
+            pinnedContextByteCount: pinBytes,
+            remainingAfterPinsTokens: Math.max(0, budgetTokens - Math.ceil(pinBytes / 4))
+          }
+        : {}),
       retrievedExcerptCount: retrievedItems.length,
       sections,
       ...measurement
@@ -402,7 +452,14 @@ function buildSessionExportResponse(session, fileDate, trashed = false, options 
   const artifact = buildChatExport(normalizedSession, {
     ...options,
     ...(requestedScope === 'archive'
-      ? { scope: undefined, parent: undefined, parentFileDate: undefined, parentTrashed: undefined }
+      ? {
+          scope: undefined,
+          includePins: false,
+          pinnedContext: undefined,
+          parent: undefined,
+          parentFileDate: undefined,
+          parentTrashed: undefined
+        }
       : {})
   });
   return {
@@ -421,6 +478,7 @@ module.exports = {
   DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS,
   STALE_SUMMARY_MESSAGE,
   buildChatExport,
+  estimateRetainedPinSection,
   measureSerializedContext,
   wrapChatExportForContinuation,
   buildCompactedChatExportText,

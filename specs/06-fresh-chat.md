@@ -27,3 +27,5 @@ The worker binds the continuation revision to the destination tab and document. 
 The destination verifies the export before insertion and checks the revision again before activating the local continuation. The first submitted provider turn is excluded from manual capture. Autosave archives only the confirmed new portion after the provider renders the user turn, then uses the existing completed-assistant response checks. Edited context needs explicit confirmation of the new text to save.
 
 Verification passed with 187 focused extension tests, 496 Node tests, Playwright smoke, Chromium extension compaction E2E, and packaged Electron smoke. The Chromium fixture covers a new compaction, reuse of committed context, and the next saved exchange. Live provider navigation remains unverified.
+
+When the continuation includes persistent pins, show the exact continuation in the source tab before opening a fresh chat. Bind approval to the source document, destination provider, local session and exact export revision.

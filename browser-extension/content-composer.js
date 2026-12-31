@@ -76,6 +76,64 @@
     let currentLoad = null;
     let dismissLoadModal = null;
     let cancelBudget = null;
+    let cancelPreview = null;
+
+    function previewPinnedContinuation(result, action = 'Continue') {
+      if (!result.context?.pinnedContextCount) return Promise.resolve(true);
+      cancelPreview?.();
+      return new Promise((resolve) => {
+        const opener = document.activeElement;
+        const host = document.createElement('div');
+        host.setAttribute('data-local-chat-pin-preview', '');
+        // Keep the preview outside the provider's readable DOM until the user approves insertion.
+        const shadow = host.attachShadow({ mode: 'closed' });
+        const dialog = document.createElement('dialog');
+        dialog.setAttribute('aria-labelledby', 'preview-heading');
+        dialog.style.cssText =
+          'width:min(42rem,90vw);max-height:85vh;padding:1rem;color-scheme:light dark;font:14px system-ui';
+        const title = document.createElement('h2');
+        title.id = 'preview-heading';
+        title.textContent =
+          action === 'Continue' ? `Preview continuation for ${providerInfo().name}` : 'Preview continuation';
+        const hint = document.createElement('p');
+        hint.textContent =
+          action === 'Continue'
+            ? 'Continuing places this text in the provider’s composer. Send it yourself when ready.'
+            : 'Review the exact text before copying.';
+        const content = document.createElement('pre');
+        content.tabIndex = 0;
+        content.setAttribute('aria-label', 'Exact continuation text');
+        content.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:50vh;overflow:auto';
+        content.textContent = result.text;
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.autofocus = true;
+        cancel.textContent = 'Cancel';
+        const approve = document.createElement('button');
+        approve.type = 'button';
+        approve.textContent = action;
+        function finish(accepted) {
+          cancelPreview = null;
+          window.removeEventListener('pagehide', abort);
+          host.remove();
+          if (opener?.isConnected) opener.focus();
+          resolve(accepted);
+        }
+        const abort = () => finish(false);
+        cancelPreview = abort;
+        cancel.addEventListener('click', abort);
+        approve.addEventListener('click', () => finish(true));
+        dialog.addEventListener('cancel', (event) => {
+          event.preventDefault();
+          abort();
+        });
+        window.addEventListener('pagehide', abort, { once: true });
+        dialog.append(title, hint, content, cancel, approve);
+        shadow.append(dialog);
+        document.body.append(host);
+        dialog.showModal();
+      });
+    }
 
     function extensionChrome() {
       if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
@@ -695,11 +753,22 @@
       ) {
         requestedBudget = config.contextBudgetTokens;
       }
+      const providerBudget = options.hasPins ? await deps.getContinuationBudget?.() : null;
+      if (Number.isInteger(providerBudget)) {
+        requestedBudget = providerBudget;
+      }
       let budgetTokens = normalizeBudgetTokens(requestedBudget);
       let measurement = measureSerializedContext(text, { budgetTokens });
       if (measurement.fitsBudget) return measurement;
+      if (Number.isInteger(providerBudget) && measurement.estimatedTokens > providerBudget) {
+        throw new Error(
+          `The continuation needs about ${measurement.estimatedTokens} tokens. The configured provider budget after reply reserve is ${providerBudget}. Remove pins or adjust Context settings.`
+        );
+      }
       if (options.allowBudgetAdjustment === false) {
-        throw new Error('The continuation exceeds the context budget.');
+        throw new Error(
+          'The continuation exceeds the context budget. Remove pins or adjust the continuation budget in Load past.'
+        );
       }
 
       const adjusted = requestContextBudgetAdjustment
@@ -789,6 +858,7 @@
       insertContinuation(input, text, checkEmpty);
       // Controlled editors may truncate, rerender or convert the paste after the input event.
       await sleep(config.continuationSettleMs);
+      if (options.hasPins) await options.validate?.();
       options.checkCurrent?.();
       checkContinuationComposer(input, composer, true);
       const normalizeLineEndings = (value) => value.replace(/\r\n?/g, '\n');
@@ -850,6 +920,8 @@
     async function loadContinuation(sessionId, modal = null) {
       if (currentLoad?.activating) throw new Error('Wait for the current selection to finish.');
       cancelBudget?.();
+      cancelPreview?.();
+      let finishReview;
       const load = {
         modal,
         input: chooseComposerInput(),
@@ -861,6 +933,7 @@
         if (currentLoad === load) {
           currentLoad = null;
           cancelBudget?.();
+          cancelPreview?.();
         }
       };
       const checkCurrent = () => {
@@ -881,7 +954,7 @@
       try {
         const response = await extensionChrome().runtime.sendMessage({
           type: 'LOAD_LOCAL_CHAT_EXPORT',
-          payload: { sessionId, activate: false }
+          payload: { sessionId, activate: false, preview: true }
         });
         checkCurrent();
         if (!response?.ok) throw new Error(response?.error || 'Could not load the selected conversation.');
@@ -895,9 +968,36 @@
           scheduleLocalSidebarRefresh(true);
           throw new Error('The active local session changed. Refresh and try again.');
         }
+        if (response.context?.pinnedContextCount) {
+          if (!response.revision) throw new Error('The pin revision is missing. Update Local Chat and try again.');
+          if (load.input) checkContinuationComposer(load.input, findComposerContainer({ visibleOnly: true }));
+          if (!(await previewPinnedContinuation(response))) return null;
+        }
+        checkCurrent();
+        const validate =
+          response.revision &&
+          (async () => {
+            const current = await extensionChrome().runtime.sendMessage({
+              type: 'LOAD_LOCAL_CHAT_EXPORT',
+              payload: { sessionId, handoff: response.revision }
+            });
+            checkCurrent();
+            if (
+              !current?.ok ||
+              current.revision !== response.revision ||
+              current.expectedSessionId !== expectedSessionId
+            ) {
+              throw new Error(current?.error || 'The continuation changed. Review it again.');
+            }
+          });
         await replaceComposerWithText(response.text, {
           budgetTokens: response.context?.budgetTokens,
           input: load.input,
+          hasPins: Boolean(response.context?.pinnedContextCount),
+          validate,
+          beforeInsert: () => {
+            if (response.context?.pinnedContextCount) finishReview = deps.trackPinnedInsertion?.(response);
+          },
           checkCurrent
         });
         checkCurrent();
@@ -911,8 +1011,10 @@
           throw new Error(activation?.error || 'Could not confirm the selected session.');
         }
         setActiveSessionFromExport(response, sessionId);
+        finishReview?.(true);
         return response;
       } catch (error) {
+        finishReview?.(false);
         if (load.activating) scheduleLocalSidebarRefresh(true);
         if (currentLoad !== load) return null;
         if (load.activating)
@@ -1064,6 +1166,7 @@
 
       const handleKeys = (event) => {
         if (cancelBudget) return;
+        if (cancelPreview) return;
         if (event.key === 'Escape') {
           event.preventDefault();
           closeLoadPastModal();
@@ -1085,6 +1188,7 @@
           }
           currentLoad = null;
           cancelBudget?.();
+          cancelPreview?.();
         }
         document.removeEventListener('keydown', handleKeys, true);
         overlay.remove();
@@ -1429,6 +1533,7 @@
       ensureSerializedContextFits,
       openContextBudgetDialog,
       replaceComposerWithText,
+      previewPinnedContinuation,
       loadContinuation,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,

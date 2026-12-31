@@ -1,4 +1,5 @@
 const path = require('path');
+const { validatePinnedMemory } = require('../services/pinned-memory');
 const {
   SESSION_ID_PATTERN,
   MAX_MESSAGE_LENGTH,
@@ -319,6 +320,8 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
   if (!Array.isArray(session.messages)) throw storedDataError(kind, 'messages must be an array');
   const messageIds = new Set();
   session.messages.forEach((message, index) => validateMessageRecord(message, index, messageIds));
+
+  if (!validatePinnedMemory(session, messageIds)) throw storedDataError(kind, 'invalid pinned memory');
 
   assertTimestamp(session.deletedAt, kind, 'deletedAt', { optional: !trashed });
   if (!trashed && session.deletedAt !== undefined) {

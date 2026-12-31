@@ -51,8 +51,22 @@
         copy.textContent = 'Copy context';
         copy.addEventListener('click', async () => {
           try {
-            const response = await send({ type: 'LOAD_LOCAL_CHAT_EXPORT', payload: { sessionId: copySessionId } });
+            const response = await send({
+              type: 'LOAD_LOCAL_CHAT_EXPORT',
+              payload: { sessionId: copySessionId, preview: true }
+            });
             if (!response?.ok || !response.text) throw new Error('Could not load continuation context.');
+            if (response.context?.pinnedContextCount) {
+              const page = location.href;
+              if (!(await composer.previewPinnedContinuation(response, 'Copy to clipboard'))) return;
+              const current = await send({
+                type: 'LOAD_LOCAL_CHAT_EXPORT',
+                payload: { sessionId: copySessionId, handoff: response.revision }
+              });
+              if (!current?.ok || current.revision !== response.revision || location.href !== page) {
+                throw new Error('The continuation changed. Review it again.');
+              }
+            }
             await navigator.clipboard.writeText(response.text);
             showToast('Continuation context copied.');
           } catch (error) {
@@ -93,7 +107,9 @@
         }
         removeStatus();
         const { sessionId, expectedSessionId } = retry;
-        const { revision } = await request('PREPARE', { sessionId, expectedSessionId });
+        const prepared = await request('PREPARE', { sessionId, expectedSessionId });
+        const { revision } = prepared;
+        if (prepared.context?.pinnedContextCount && !(await composer.previewPinnedContinuation(prepared))) return;
         if (sourcePage !== location.href || expectedSessionId !== deps.activeSessionId()) {
           throw new Error('The source conversation or active local session changed.');
         }
@@ -142,18 +158,14 @@
           input,
           budgetTokens: result.context?.budgetTokens,
           allowBudgetAdjustment: false,
+          hasPins: Boolean(result.context?.pinnedContextCount),
           checkCurrent: () => {
             checkFreshPage();
             if (composer.freshComposerInput() !== input) throw new Error('The fresh composer changed.');
           },
           validate: () => request('VALIDATE'),
           beforeInsert: () => {
-            restored = {
-              context: result.text.replace(/\r\n?/g, '\n'),
-              target: { sessionId: result.session.id, sessionTitle: result.session.title },
-              ready: false,
-              initialPage: page
-            };
+            trackInsertion(result);
           }
         });
         await request('READY');
@@ -171,8 +183,30 @@
       }
     }
 
+    function trackInsertion(result, existingConversation = false) {
+      const previousTurns = new WeakSet(existingConversation ? turns() : []);
+      const insertion = {
+        context: result.text.replace(/\r\n?/g, '\n'),
+        target: { sessionId: result.session.id, sessionTitle: result.session.title },
+        ready: false,
+        initialPage: location.href,
+        previousTurns,
+        existingConversation
+      };
+      restored = insertion;
+      return (ready) => {
+        insertion.ready = ready;
+        insertion.failed = !ready;
+      };
+    }
+
     function observeComposerInput(input) {
-      if (restored?.failed && input === composer.chooseComposerInput() && !composer.rawComposerText(input).trim()) {
+      if (
+        restored &&
+        (restored.failed || (restored.existingConversation && restored.ready && !restored.submitted)) &&
+        input === composer.chooseComposerInput() &&
+        !composer.rawComposerText(input).trim()
+      ) {
         restored = null;
       }
     }
@@ -196,6 +230,12 @@
       if (event?.type === 'pointerdown') return { skip: true };
       if (!raw && restored.failed) {
         restored = null;
+        return { skip: true };
+      }
+      if (restored.existingConversation && restored.ready && deps.activeSessionId() !== restored.target.sessionId) {
+        event?.preventDefault();
+        event?.stopImmediatePropagation();
+        showToast('The local conversation changed. Clear this draft and reload the intended continuation.', true);
         return { skip: true };
       }
       if (!restored.ready) {
@@ -230,14 +270,16 @@
     }
 
     function firstUserTurn() {
-      return turns().find((turn) => inferSender(turn) === 'me');
+      return turns().find((turn) => inferSender(turn) === 'me' && !restored.previousTurns.has(turn));
     }
 
     function takeFreshSubmission() {
       if (!restored?.capture) return null;
       const first = firstUserTurn();
       const text = first && extractUserText(first);
-      if (!text) return null;
+      if (!text || (restored.existingConversation && normalizeText(text) !== normalizeText(restored.submitted))) {
+        return null;
+      }
       restored.firstTurn = first;
       restored.firstText = text;
       const capture = restored.capture;
@@ -260,6 +302,7 @@
     return {
       start,
       receive,
+      trackInsertion,
       observeComposerInput,
       freshComposerText,
       captureSubmission,

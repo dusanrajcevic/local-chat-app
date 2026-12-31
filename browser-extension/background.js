@@ -161,7 +161,8 @@ async function fetchJsonResult(url, options = {}, fetchOptions = {}) {
 
     const metadata = responseMetadata(res);
     if (method === 'GET') {
-      if (metadata.etag) responseCache.set(safeUrl, { data: cloneJson(data), metadata: { ...metadata } });
+      if (metadata.etag && !res.headers?.get?.('cache-control')?.includes('no-store'))
+        responseCache.set(safeUrl, { data: cloneJson(data), metadata: { ...metadata } });
       else responseCache.delete(safeUrl);
     } else {
       responseCache.clear();
@@ -721,7 +722,12 @@ async function loadLocalChatExport(payload = {}) {
 
   // Export retrieval is read-only, including for older callers that requested activation.
   const previous = await fetchJson(`${localAppUrl}/api/active-session`);
-  const exportData = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/export`);
+  const query = payload.handoff
+    ? `?handoff=${encodeURIComponent(payload.handoff)}`
+    : payload.preview
+      ? '?preview=true'
+      : '';
+  const exportData = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/export${query}`);
   if (exportData.session?.id !== sessionId) throw new Error('The selected export changed. Try again.');
   return {
     ok: true,

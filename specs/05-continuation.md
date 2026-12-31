@@ -17,3 +17,5 @@ Make server exports, web/Electron copy and extension Load past agree on the work
 
 - Compare the server and web output for identical fixtures under a fixed locale and timezone. Check actual clipboard and Load past content, including multiline code, repeated text, stale data, no tail, v1 and hostile Markdown.
 - Run `node --test test/compacted-export.test.js test/compacted-context-render.test.js test/content-composer.test.js`, `npm run test:smoke` and `npm run test:compaction-e2e`.
+
+Spec 09 resolves persistent pins from the canonical archive for continuation exports. Linked pins reference retained message numbers when their text already appears in history. Full archive exports contain the original conversation.

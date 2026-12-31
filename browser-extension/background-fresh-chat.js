@@ -15,6 +15,7 @@
     timeout = 30_000
   }) {
     const transfers = new Map();
+    const preparations = new Map();
 
     function finish(tabId, error) {
       registry.discard(tabId);
@@ -47,9 +48,23 @@
     async function prepare(payload, sender) {
       sourceDestination(sender);
       await checkActive(payload.expectedSessionId);
-      const { revision } = await getExport(payload.sessionId, 'prepare');
+      const result = await getExport(payload.sessionId, 'prepare');
       await checkActive(payload.expectedSessionId);
-      return { ok: true, revision };
+      if (result.context?.pinnedContextCount) {
+        if (!result.sourceSessionIds?.includes(payload.expectedSessionId)) {
+          throw new Error('Select the original or compacted conversation before transferring its pins.');
+        }
+        preparations.set(sender.tab.id, {
+          url: sender.url,
+          documentId: sender.documentId,
+          sessionId: payload.sessionId,
+          expectedSessionId: payload.expectedSessionId,
+          revision: result.revision,
+          expires: Date.now() + timeout
+        });
+      }
+      const { revision, text, context } = result;
+      return { ok: true, revision, ...(context ? { text, context } : {}) };
     }
 
     async function open(payload, sender) {
@@ -57,11 +72,34 @@
       const { sessionId, revision, expectedSessionId } = payload;
       if (!/^[a-f0-9]{64}$/.test(revision || '')) throw new Error('Prepare the continuation before opening it.');
       await checkActive(expectedSessionId);
+      const prepared = preparations.get(sender.tab.id);
+      preparations.delete(sender.tab.id);
+      if (
+        prepared &&
+        (prepared.url !== sender.url ||
+          prepared.documentId !== sender.documentId ||
+          prepared.sessionId !== sessionId ||
+          prepared.expectedSessionId !== expectedSessionId ||
+          prepared.revision !== revision ||
+          prepared.expires < Date.now())
+      )
+        throw new Error('The pinned continuation changed or expired. Review it again.');
+      if (prepared) {
+        await getExport(sessionId, revision);
+        await checkActive(expectedSessionId);
+      }
       const { id: tabId } = await tabs.create({ url: 'about:blank', active: true, windowId: sender.tab.windowId });
       registry.bind({ tabId, origin: sender.origin, destination, sessionId, revision });
       const outcome = new Promise((resolve) => {
         const timer = setTimeout(() => finish(tabId, 'The fresh chat did not become ready in time.'), timeout);
-        transfers.set(tabId, { resolve, timer, destination, expectedSessionId, sourceTabId: sender.tab.id });
+        transfers.set(tabId, {
+          resolve,
+          timer,
+          destination,
+          expectedSessionId,
+          sourceTabId: sender.tab.id,
+          reviewedPins: Boolean(prepared)
+        });
       });
       try {
         await tabs.update(tabId, { url: destination });
@@ -100,6 +138,9 @@
           transfer.claim = claim;
           await checkActive(transfer.expectedSessionId);
           const result = await getExport(claim.sessionId, claim.revision);
+          if (result.context?.pinnedContextCount && !transfer.reviewedPins) {
+            throw new Error('Preview the pinned continuation before transferring it.');
+          }
           await checkActive(transfer.expectedSessionId);
           if (transfers.get(tabId) !== transfer) return { ok: false };
           return { ok: true, ...result };
@@ -126,6 +167,7 @@
     }
 
     function close(tabId) {
+      preparations.delete(tabId);
       finish(tabId, 'The fresh chat was closed.');
       for (const [destinationTabId, transfer] of transfers) {
         if (transfer.sourceTabId === tabId) finish(destinationTabId, 'The source chat was closed.');

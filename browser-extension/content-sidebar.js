@@ -1398,6 +1398,7 @@
         ${state.suggestionLevel ? renderContextSuggestion(state.suggestionLevel) : ''}
         <div class="local-chat-context-details" id="${detailsId}"${detailsHidden}>
           <div class="local-chat-context-breakdown">${escapeHtml(workingLine)}</div>
+          ${working?.pinnedContextEstimatedTokens ? `<div class="local-chat-context-breakdown">Pins: ~${fmt(working.pinnedContextEstimatedTokens)} additional est. tokens</div>` : ''}
           <div class="local-chat-context-breakdown">${escapeHtml(partialLine)}</div>
           ${compactionLine ? `<div class="local-chat-context-breakdown">${compactionLine}</div>` : ''}
           <div class="local-chat-context-breakdown">Reply reserve: ${escapeHtml(reserveLine)}</div>
@@ -2990,6 +2991,16 @@
       openContextSettingsDialog,
       loadContextSettings,
       getContextSettings: () => contextSettings,
+      getContinuationBudget: async () => {
+        const settings = await loadContextSettings();
+        const provider = providerInfo();
+        const { window } = LocalChatContextMeter.resolveContextWindow(
+          settings,
+          provider.key,
+          getProviderModel(provider)
+        );
+        return window ? Math.max(1, Math.floor((window * (100 - settings.thresholds.reservePercent)) / 100)) : null;
+      },
       getContextEstimateState: () => ({ ...contextEstimateState }),
       getData,
       setStateForTest,

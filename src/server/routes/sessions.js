@@ -23,6 +23,8 @@ const {
   updateBotName,
   getSessionExport,
   readSession,
+  getPinnedMemory,
+  mutatePinnedMemory,
   addMessage,
   updateMessage,
   deleteMessage,
@@ -170,7 +172,28 @@ function registerSessionRoutes(app) {
   app.get(
     '/api/sessions/:sessionId/export',
     asyncRoute(async (req, res) => {
-      res.json(await getSessionExport(req.params.sessionId, { scope: req.query.scope, handoff: req.query.handoff }));
+      res.set('Cache-Control', 'no-store').json(
+        await getSessionExport(req.params.sessionId, {
+          scope: req.query.scope,
+          handoff: req.query.handoff,
+          prepareTransfer: req.query.preview === 'true'
+        })
+      );
+    })
+  );
+
+  const pinsPath = '/api/sessions/:sessionId/pinned-memory';
+  app.get(
+    pinsPath,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await getPinnedMemory(req.params.sessionId));
+    })
+  );
+  app.post(
+    pinsPath,
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await mutatePinnedMemory(req.params.sessionId, req.body));
     })
   );
 

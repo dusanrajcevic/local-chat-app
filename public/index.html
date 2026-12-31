@@ -73,6 +73,7 @@
           <div class="header-actions">
             <button id="renameBotBtn" class="ghost-btn compact" disabled>Set AI name</button>
             <button id="renameSessionBtn" class="ghost-btn compact" disabled>Rename session</button>
+            <button id="pinnedMemoryBtn" class="ghost-btn compact" hidden>Pinned memory</button>
             <button id="checkpointHistoryBtn" class="ghost-btn compact" hidden>Memory history</button>
             <button id="copyChatBtn" class="ghost-btn compact" disabled>Copy entire chat</button>
             <label class="sr-only" for="pinSelect">Pin current session to folder</label>
@@ -235,5 +236,25 @@
     </dialog>
 
     <script type="module" src="./app/main.mjs"></script>
+    <dialog id="pinnedMemoryDialog" aria-labelledby="pinnedMemoryTitle">
+      <header class="modal-header">
+        <h3 id="pinnedMemoryTitle">Pinned memory</h3>
+        <button type="button" class="ghost-btn compact" data-pin-close autofocus>Close</button>
+      </header>
+      <p data-pin-usage aria-live="polite"></p>
+      <div data-pin-error role="alert"></div>
+      <ol data-pin-list></ol>
+      <details data-pin-continuation>
+        <summary>Preview continuation</summary>
+        <pre tabindex="0" aria-label="Exact continuation text"></pre>
+        <button type="button" class="ghost-btn compact" data-pin-copy disabled>Copy continuation</button>
+      </details>
+      <form data-pin-form>
+        <label for="pinnedMemoryNote">New note</label>
+        <textarea id="pinnedMemoryNote" rows="3" required></textarea>
+        <button class="primary-btn compact">Add note</button>
+        <button type="button" class="ghost-btn compact" data-pin-cancel hidden>Cancel edit</button>
+      </form>
+    </dialog>
   </body>
 </html>

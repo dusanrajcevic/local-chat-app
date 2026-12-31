@@ -143,6 +143,40 @@ test('packaged Electron app launches securely and shuts down cleanly', { timeout
     assert.match(liveServer.csp || '', /frame-ancestors 'none'/);
     assert.match(liveServer.permissionsPolicy || '', /camera=\(\)/);
 
+    await mainWindow.locator('#newChatBtn').click();
+    await mainWindow.locator('#appPromptInput').fill('Packaged pin fixture');
+    await mainWindow.locator('#saveAppPromptBtn').click();
+    await mainWindow.getByRole('heading', { name: 'Packaged pin fixture' }).waitFor();
+    await mainWindow.locator('#pinnedMemoryBtn').click();
+    const pins = mainWindow.getByRole('dialog', { name: 'Pinned memory' });
+    const note = 'Synthetic Electron note 🧪';
+    await pins.getByLabel('New note').fill(note);
+    await pins.getByRole('button', { name: 'Add note' }).click();
+    await pins.getByText('User note', { exact: true }).waitFor();
+    await pins.getByText('Preview continuation', { exact: true }).click();
+    const canonical = await mainWindow.evaluate(async () => {
+      const id = window.LocalChatAppRuntime.state.currentSession.id;
+      return (await (await fetch(`/api/sessions/${id}/export`)).json()).text;
+    });
+    await pins.getByRole('button', { name: 'Copy continuation' }).waitFor();
+    const preview = pins.getByLabel('Exact continuation text');
+    assert.ok(canonical.includes(note));
+    await mainWindow.waitForFunction(
+      (text) => document.querySelector('[data-pin-continuation] pre')?.textContent === text,
+      canonical
+    );
+    assert.equal(await preview.textContent(), canonical);
+    await mainWindow.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        value: async (text) => {
+          window.copiedPinFixture = text;
+        }
+      });
+    });
+    await pins.getByRole('button', { name: 'Copy continuation' }).click();
+    await mainWindow.waitForFunction((text) => window.copiedPinFixture === text, canonical);
+    await mainWindow.keyboard.press('Escape');
+
     assert.deepEqual(browserFailures, [], browserFailures.join('\n'));
 
     await mainWindow.evaluate((url) => {

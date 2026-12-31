@@ -245,6 +245,30 @@ test('web UI smoke flow works against a live local server', { timeout: 60_000 },
       `Message preview kept a blank left column: ${JSON.stringify(expandedPreview)}`
     );
 
+    const pinMessage = topMessageActions.getByRole('button', { name: 'Pin / unpin' });
+    await pinMessage.focus();
+    await page.keyboard.press('Enter');
+    await page.getByRole('status').filter({ hasText: 'Message pinned.' }).waitFor();
+    assert.equal(await pinMessage.evaluate((button) => document.activeElement === button), true);
+    const previousViewport = page.viewportSize();
+    await page.setViewportSize({ width: 360, height: 640 });
+    await page.locator('#pinnedMemoryBtn').focus();
+    await page.keyboard.press('Enter');
+    const pins = page.getByRole('dialog', { name: 'Pinned memory' });
+    await pins.getByText('Linked message · Me').waitFor();
+    const bounds = await pins.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 360);
+    await pins.getByLabel('New note').fill('<script>synthetic note</script>');
+    await pins.getByRole('button', { name: 'Add note' }).click();
+    await pins.getByText('User note', { exact: true }).click();
+    await pins.locator('pre').getByText('<script>synthetic note</script>', { exact: true }).waitFor();
+    assert.equal(await pins.locator('script').count(), 0);
+    await pins.getByRole('button', { name: 'Move up pin 2' }).click();
+    await pins.getByRole('button', { name: 'Edit pin 1' }).waitFor();
+    await page.keyboard.press('Escape');
+    await waitForActiveElement(page, 'pinnedMemoryBtn');
+    await page.setViewportSize(previousViewport);
+
     await page.locator('#searchChatsBtn').click();
     await page.locator('#chatSearchInput').waitFor();
     await waitForActiveElement(page, 'chatSearchInput');

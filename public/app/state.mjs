@@ -31,6 +31,7 @@ function queryElements(doc = document) {
     pinSelect: doc.querySelector('#pinSelect'),
     renameBotBtn: doc.querySelector('#renameBotBtn'),
     renameSessionBtn: doc.querySelector('#renameSessionBtn'),
+    pinnedMemoryBtn: doc.querySelector('#pinnedMemoryBtn'),
     checkpointHistoryBtn: doc.querySelector('#checkpointHistoryBtn'),
     copyChatBtn: doc.querySelector('#copyChatBtn'),
     messages: doc.querySelector('#messages'),
