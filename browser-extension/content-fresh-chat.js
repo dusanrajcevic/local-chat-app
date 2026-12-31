@@ -6,6 +6,31 @@
   'use strict';
 
   const CLEARED_DRAFT_GRACE_MS = 60_000;
+  const CONTINUATION_HEADER =
+    /^===== BEGIN PREVIOUS CONVERSATION CONTEXT =====\nChat title: [^\n]+\nAI name: [^\n]+\nCreated: [^\n]+\nLast updated: [^\n]+$/m;
+  const CONTINUATION_END = '\n===== END PREVIOUS CONVERSATION CONTEXT =====\n';
+  const PIN_SECTION = /^Pinned context:[ \t]*\r?\n[ \t]*\r?\n\[Pinned 1\]/m;
+
+  function normalizeContinuationLayout(text) {
+    return text
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/[ \t]+/g, ' '))
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  function continuationIdentity(text, pinnedByteCount) {
+    const header = normalizeContinuationLayout(text).match(CONTINUATION_HEADER)?.[0];
+    const pinStart = text.search(PIN_SECTION);
+    let pinLength = 0;
+    if (header && pinStart !== -1 && Number.isSafeInteger(pinnedByteCount) && pinnedByteCount > 0) {
+      // The serializer counts exact UTF-8 bytes, including the section separator.
+      const bytes = new TextEncoder().encode(text.slice(pinStart));
+      pinLength = new TextDecoder().decode(bytes.subarray(0, pinnedByteCount)).replace(/\r\n?/g, '\n').length;
+    }
+    const normalizedPinStart = pinLength ? text.slice(0, pinStart).replace(/\r\n?/g, '\n').length : 0;
+    return { header, pinStart: normalizedPinStart, pinLength };
+  }
 
   function createFreshChatController(deps) {
     const {
@@ -195,6 +220,7 @@
         initialPage: location.href,
         previousTurns,
         hasPins: Boolean(result.context?.pinnedContextCount),
+        identity: continuationIdentity(result.text, result.context?.pinnedContextByteCount),
         existingConversation
       };
       clearTimeout(clearedDraftTimer);
@@ -207,10 +233,24 @@
 
     function containsRestoredDraft(raw) {
       const text = normalizeText(raw);
-      return (
-        text.includes(normalizeText(restored.context)) ||
-        Boolean(restored.submitted && text.includes(normalizeText(restored.submitted)))
-      );
+      const context = normalizeText(restored.context);
+      const submitted = restored.submitted && normalizeText(restored.submitted);
+      if (text === context || (submitted && text === submitted)) return true;
+      if (text.startsWith(context) && /\s/.test(text.charAt(context.length))) return true;
+      if (submitted && text.startsWith(submitted) && /\s/.test(text.charAt(submitted.length))) return true;
+
+      const { header, pinStart, pinLength } = restored.identity;
+      if (!header) return false;
+      const layout = `\n${normalizeContinuationLayout(raw)}\n`;
+      const headerIndex = layout.indexOf(`\n${header}\n`);
+      if (headerIndex !== -1 && layout.indexOf(CONTINUATION_END, headerIndex + header.length) !== -1) {
+        return true;
+      }
+      // A complete, labeled pin section identifies the draft even if the envelope
+      // was edited. A bare copy of note text provides no such evidence.
+      if (!pinLength) return false;
+      const pins = normalizeContinuationLayout(restored.context.slice(pinStart, pinStart + pinLength));
+      return layout.includes(`\n${pins}\n`);
     }
 
     function observeComposerInput(input) {
@@ -336,7 +376,7 @@
       return (
         first === restored.firstTurn ||
         Boolean(restored.firstText && restored.firstText === text) ||
-        normalizeText(text).startsWith(normalizeText(restored.context))
+        containsRestoredDraft(text)
       );
     }
 

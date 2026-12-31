@@ -528,11 +528,20 @@ for (const existingConversation of [false, true]) {
     );
     document.addEventListener('input', (event) => controller.observeComposerInput(event.target), true);
     autosave.installOutgoingPromptAutoSave();
-    const text = 'Private pinned continuation';
-    controller.trackInsertion(
-      { text, session: { id: 'child' }, context: { pinnedContextCount: 1 } },
-      existingConversation
-    )(true);
+    const { buildChatExport } = require('../src/server/services/export-service');
+    const note = 'Private pinned note for review 🧪.';
+    const { text, context } = buildChatExport(
+      {
+        id: 'child',
+        title: 'Original conversation',
+        messages: [{ id: 'message', sender: 'me', text: 'Synthetic history entry.' }],
+        pinnedMemory: { revision: 1, pins: [{ id: 'note', type: 'note', text: note }] }
+      },
+      { includePins: true }
+    );
+    assert.equal(context.pinnedContextCount, 1);
+    assert.ok(text.includes(note));
+    controller.trackInsertion({ text, session: { id: 'child' }, context }, existingConversation)(true);
     input.value = text + '\n\nNew question';
     const send = () => button.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
     button.addEventListener('click', (event) => event.preventDefault(), { once: true });
@@ -544,31 +553,43 @@ for (const existingConversation of [false, true]) {
     assert.match(notices.at(-1), /clear.*reload/i);
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.deepEqual(saves, []);
-    input.value = '';
-    input.dispatchEvent(new window.Event('input', { bubbles: true }));
-    input.value = text + '\n\nNew question';
-    input.dispatchEvent(new window.Event('input', { bubbles: true }));
-    assert.equal(send(), false, 'a provider restoring the draft must not release the guard');
-    assert.equal(input.value, text + '\n\nNew question');
+    for (const draft of [
+      text,
+      text.replace('Synthetic history entry.', 'Synthetic history entry!'),
+      text.replace(/^=+.*=+$/gm, '  $&  ').replace('Synthetic history entry.', 'Synthetic   history entry.'),
+      text.replace(note, note.replace('review', 'reviewed')),
+      text.replace('Chat title: Original conversation', 'Chat title: Edited title').replace(/^===== END .*$/m, '')
+    ]) {
+      input.value = '';
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+      input.value = draft + '\n\nNew question';
+      input.dispatchEvent(new window.Event('input', { bubbles: true }));
+      assert.equal(send(), false, 'a provider restoring an edited or formatted draft must not release the guard');
+      assert.equal(input.value, draft + '\n\nNew question');
+    }
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.deepEqual(saves, []);
     input.value = '';
     input.dispatchEvent(new window.Event('input', { bubbles: true }));
-    input.value = 'Ordinary new draft';
+    const ordinaryDraft = `Ordinary new draft quoting a line: ${note}`;
+    input.value = ordinaryDraft;
     input.dispatchEvent(new window.Event('input', { bubbles: true }));
     assert.equal(send(), true);
     await new Promise((resolve) => setTimeout(resolve, 15));
     assert.deepEqual(
       saves.map(({ text, sessionId }) => [text, sessionId]),
-      [['Ordinary new draft', 'unrelated']]
+      [[ordinaryDraft, 'unrelated']]
     );
 
-    controller.trackInsertion(
-      { text, session: { id: 'unrelated' }, context: { pinnedContextCount: 1 } },
-      existingConversation
-    )(true);
-    input.value = text + '\n\nConfirmed question';
+    controller.trackInsertion({ text, session: { id: 'unrelated' }, context }, existingConversation)(true);
+    let prompted = false;
+    window.prompt = () => {
+      prompted = true;
+      return 'Confirmed question';
+    };
+    input.value = text.replace('Synthetic history entry.', 'Synthetic history entry!') + '\n\nConfirmed question';
     assert.equal(send(), true);
+    assert.equal(prompted, true, 'edited content in its intended conversation still requires confirmation');
     const turn = document.createElement('article');
     turn.dataset.author = 'me';
     turn.textContent = input.value;
