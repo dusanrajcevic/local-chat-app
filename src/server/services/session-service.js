@@ -29,6 +29,8 @@ const {
   permanentlyDeleteTrashRecoverably,
   syncSessionMetadataRecoverably,
   upsertCompactedSessionRecoverably,
+  readCheckpointHistory,
+  restoreCheckpointRecoverably,
   addCompactedSessionMessageRecoverably,
   updateSessionMessageRecoverably,
   deleteSessionMessageRecoverably
@@ -125,6 +127,29 @@ async function upsertCompactedSession(sessionId, body) {
     created: result.created,
     replaced: result.replaced
   };
+}
+
+function getCheckpointHistory(sessionId, revisionId) {
+  return readCheckpointHistory(
+    validateId(sessionId, SESSION_ID_PATTERN, 'Session ID'),
+    revisionId === undefined ? undefined : validateId(revisionId, COMPACTION_REQUEST_ID_PATTERN, 'Revision ID')
+  );
+}
+
+async function restoreCheckpoint(sessionId, revisionId, body) {
+  if (body.acceptOverBudget !== undefined && typeof body.acceptOverBudget !== 'boolean') {
+    throw appError(400, 'acceptOverBudget must be a boolean.');
+  }
+  const result = await restoreCheckpointRecoverably(
+    validateId(sessionId, SESSION_ID_PATTERN, 'Session ID'),
+    validateId(revisionId, COMPACTION_REQUEST_ID_PATTERN, 'Revision ID'),
+    {
+      requestId: validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Restore request ID'),
+      expectedRevision: validateId(body.expectedRevision, COMPACTION_REQUEST_ID_PATTERN, 'Current revision ID'),
+      acceptOverBudget: body.acceptOverBudget === true
+    }
+  );
+  return summarizeSession(result.session, result.dateDir);
 }
 
 async function createSession(body) {
@@ -252,11 +277,11 @@ async function getSessionExport(sessionId, options = {}) {
 }
 
 async function readSession(sessionId) {
-  return withSessionRead(sessionId, (session, found) => ({
-    ...session,
-    aiName: botNameForSession(session),
-    trashed: found.trashed
-  }));
+  return withSessionRead(sessionId, (session, found) => {
+    const response = { ...session, aiName: botNameForSession(session), trashed: found.trashed };
+    delete response.checkpoints;
+    return response;
+  });
 }
 
 function normalizeMessageRequest(body, rawIdempotencyKey) {
@@ -350,6 +375,8 @@ module.exports = {
   recentChats,
   createSession,
   upsertCompactedSession,
+  getCheckpointHistory,
+  restoreCheckpoint,
   planSessionCompaction,
   advanceSessionCompaction,
   updateSessionMetadata,

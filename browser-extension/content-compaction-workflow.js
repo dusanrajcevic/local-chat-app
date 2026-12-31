@@ -333,7 +333,8 @@
       let { plan } = await sendCheckedRuntimeMessage('PLAN_LOCAL_CHAT_COMPACTION', {
         sessionId,
         providerKey,
-        requestId
+        requestId,
+        ...(run.rebuild ? { rebuildFromParent: true } : {})
       });
       checkRun(run);
       validatePlan(plan, expected);
@@ -350,12 +351,17 @@
       run.expiresAt = Date.parse(plan.expiresAt);
       checkRun(run);
       const start = plan.nextBatch.startIndex;
+      if (run.rebuild && (start !== 0 || plan.previousMemory !== null)) {
+        throw new Error('The rebuild plan must start at the first archive message with empty memory.');
+      }
       const estimate = Math.ceil((plan.coverageEnd - start) / plan.nextBatch.messages.length);
-      if (estimate > 1 || replanning) {
+      if (run.rebuild || estimate > 1 || replanning || plan.willPruneCheckpoint) {
         const notice = replanning ? 'The archive changed. A new plan is ready. ' : '';
+        const purpose = run.rebuild ? 'Rebuild from original archive. ' : '';
+        const retention = plan.retentionNotice ? ` ${plan.retentionNotice}` : '';
         if (
           !confirmRun(
-            `${notice}Send messages ${start + 1}–${plan.coverageEnd} and cumulative memory to ${providerInfo().name} in about ${estimate} ${estimate === 1 ? 'request' : 'requests'}?`
+            `${notice}${purpose}Send messages ${start + 1}–${plan.coverageEnd} and cumulative memory to ${providerInfo().name} in about ${estimate} ${estimate === 1 ? 'request' : 'requests'}?${retention}`
           )
         )
           throw cancellationError();
@@ -444,12 +450,12 @@
       }
     }
 
-    function startCompaction({ fresh = false } = {}) {
+    function startCompaction({ fresh = false, rebuild = false } = {}) {
       if (activePromise || RUNNING_PHASES.has(state.phase)) {
         return Promise.reject(new Error('A compaction is already in progress.'));
       }
 
-      const run = { cancelled: false, fresh };
+      const run = { cancelled: false, fresh, rebuild };
       activeRun = run;
       activePromise = runCompaction(run)
         .catch((error) => {

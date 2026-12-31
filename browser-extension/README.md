@@ -62,6 +62,12 @@ The sidebar context meter keeps the default view compact: a Context label, estim
 
 Load past conversations inserts the server's continuation export text without sending it. The final serialized text is measured before insertion; when it exceeds the context budget, Local Chat explains the estimated size and offers to raise the budget instead of dropping required context. Resolve drafts and attachments first. Both Load past and sidebar selection verify the complete inserted text before changing the active save target. A cancelled load, stale export, or partial paste leaves the selection unchanged. If activation cannot be confirmed, check the textbox and active chat before sending. Local Chat leaves the textbox intact so you can recover any edits.
 
+### Rebuild from original archive
+
+Select the local chat and choose **Rebuild from original archive** in the sidebar. Confirm the provider, message range and estimated request count even for a single batch. The first request uses no prior memory. Each later batch carries only the validated memory from the preceding batch and the next bounded range. If a conflict requires a fresh plan, approve that plan before any requests are resent. Cancel before saving to keep the last committed memory. Any requests already sent stay in the provider conversation.
+
+The local app's **Memory history** keeps five previous verified revisions. When a successful replacement will prune the oldest revision, the extension shows the retention policy before sending.
+
 ### Compact & Continue
 
 Choose **Compact & Continue** to open a fresh chat with the same provider and local continuation. When older exchanges qualify, the compaction requests run in the source tab and need an idle composer. When no exchanges qualify, confirm reuse of the existing context. The source tab stays open and any existing draft stays where it is.

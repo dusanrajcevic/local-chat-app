@@ -15,6 +15,8 @@ const {
   listSessions,
   createSession,
   upsertCompactedSession,
+  getCheckpointHistory,
+  restoreCheckpoint,
   planSessionCompaction,
   advanceSessionCompaction,
   updateSessionMetadata,
@@ -114,6 +116,29 @@ function registerSessionRoutes(app) {
     requireJsonObjectBody,
     asyncRoute(async (req, res) => {
       res.json(await advanceSessionCompaction(req.params.sessionId, req.body));
+    })
+  );
+
+  const historyPath = '/api/sessions/:sessionId/compaction/history';
+  app.get(
+    historyPath,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await getCheckpointHistory(req.params.sessionId));
+    })
+  );
+  app.get(
+    historyPath + '/:revisionId',
+    asyncRoute(async (req, res) => {
+      res
+        .set('Cache-Control', 'no-store')
+        .json(await getCheckpointHistory(req.params.sessionId, req.params.revisionId));
+    })
+  );
+  app.post(
+    historyPath + '/:revisionId',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.json(await restoreCheckpoint(req.params.sessionId, req.params.revisionId, req.body));
     })
   );
 

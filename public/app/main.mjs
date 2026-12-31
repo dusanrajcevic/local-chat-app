@@ -6,6 +6,7 @@ import { createRenderer } from './render.mjs';
 import { createModalController } from './modals.mjs';
 import { createClipboardController } from './clipboard.mjs';
 import { createControllers } from './controllers.mjs';
+import { wireCheckpointHistory } from './controllers/checkpoint-history.mjs';
 import { wireEvents } from './events.mjs';
 import { createMessageNavigator } from './message-navigator.mjs';
 
@@ -78,6 +79,7 @@ export function createRuntime({
     copyTextToClipboard: clipboard.copyTextToClipboard
   });
 
+  wireCheckpointHistory({ doc, state, api, openSession: controllers.openSession, announceStatus });
   wireEvents({ state, el, view, modal, controllers, clipboard, doc });
   return { state, el, api, view, modal, clipboard, controllers, messageNavigator };
 }

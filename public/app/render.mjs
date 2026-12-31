@@ -441,6 +441,9 @@ function createRenderer({
   }
 
   function renderMessages() {
+    if (el.checkpointHistoryBtn) {
+      el.checkpointHistoryBtn.hidden = state.currentSession?.kind !== 'compacted' || state.currentSession.trashed;
+    }
     syncSenderCheckbox();
 
     if (!state.currentSession) {

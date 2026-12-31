@@ -73,6 +73,7 @@
           <div class="header-actions">
             <button id="renameBotBtn" class="ghost-btn compact" disabled>Set AI name</button>
             <button id="renameSessionBtn" class="ghost-btn compact" disabled>Rename session</button>
+            <button id="checkpointHistoryBtn" class="ghost-btn compact" hidden>Memory history</button>
             <button id="copyChatBtn" class="ghost-btn compact" disabled>Copy entire chat</button>
             <label class="sr-only" for="pinSelect">Pin current session to folder</label>
             <select id="pinSelect" class="pin-select" disabled>
@@ -216,6 +217,22 @@
     </div>
 
     <div id="appStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <dialog id="checkpointHistoryDialog" aria-labelledby="checkpointHistoryTitle">
+      <h2 id="checkpointHistoryTitle">Memory history</h2>
+      <p id="checkpointRetention"></p>
+      <p id="checkpointStatus" role="status"></p>
+      <ul id="checkpointRevisionList"></ul>
+      <section id="checkpointPreview" aria-labelledby="checkpointPreviewTitle" hidden>
+        <h3 id="checkpointPreviewTitle" tabindex="-1">Memory preview</h3>
+        <p id="checkpointCoverage"></p>
+        <pre id="checkpointPreviewText"></pre>
+        <p>Restore this memory as a new revision and keep all later archive messages.</p>
+        <button id="restoreCheckpointBtn" class="ghost-btn" type="button">Confirm restore</button>
+      </section>
+      <p>To regenerate memory, choose <strong>Rebuild from original archive</strong> in the browser extension.</p>
+      <button id="closeCheckpointHistoryBtn" class="ghost-btn" type="button" autofocus>Close</button>
+    </dialog>
 
     <script type="module" src="./app/main.mjs"></script>
   </body>

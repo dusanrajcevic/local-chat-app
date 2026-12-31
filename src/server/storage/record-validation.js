@@ -17,6 +17,7 @@ const {
   validateCompactionMemory,
   validateCompactionSnapshot
 } = require('../services/compaction-contract');
+const { CHECKPOINT_LIMIT } = require('../services/compaction-checkpoints');
 const { readJson } = require('./file-store');
 
 function storedDataError(kind, detail) {
@@ -132,6 +133,9 @@ function validateCompactionRecord(compaction, { parentSessionId } = {}) {
     }
   }
 
+  assertPattern(compaction.coveredDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'compaction.coveredDigest', {
+    optional: true
+  });
   assertRequiredString(compaction.text, kind, 'compaction.text', 2_000_000);
   if (version === COMPACTION_MEMORY_VERSION) {
     let memory;
@@ -174,6 +178,9 @@ function validateCompactionRecord(compaction, { parentSessionId } = {}) {
     }
   }
 
+  assertPattern(compaction.restoredFrom, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.restoredFrom', {
+    optional: true
+  });
   assertPattern(compaction.requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.requestId');
   assertTimestamp(compaction.createdAt, kind, 'compaction.createdAt');
   assertOptionalString(compaction.providerKey, kind, 'compaction.providerKey', 80);
@@ -245,6 +252,43 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
     optional: true
   });
   validateSessionRelationship(session);
+  if (session.checkpoints !== undefined) {
+    if (
+      session.kind !== 'compacted' ||
+      !Array.isArray(session.checkpoints) ||
+      session.checkpoints.length > CHECKPOINT_LIMIT
+    ) {
+      throw storedDataError(kind, 'invalid checkpoints');
+    }
+    const revisions = new Set([session.compaction.requestId]);
+    for (const revision of session.checkpoints) {
+      assertPlainObject(revision, kind, 'checkpoint');
+      assertPattern(revision.id, COMPACTION_REQUEST_ID_PATTERN, kind, 'checkpoint.id');
+      if (revisions.has(revision.id)) throw storedDataError(kind, 'duplicate checkpoint');
+      revisions.add(revision.id);
+      assertTimestamp(revision.createdAt, kind, 'checkpoint.createdAt');
+      assertOptionalString(revision.providerKey, kind, 'checkpoint.providerKey', 80);
+      assertPattern(revision.coveredDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'checkpoint.coveredDigest');
+      assertPattern(revision.lastCoveredMessageId, MESSAGE_ID_PATTERN, kind, 'checkpoint.lastCoveredMessageId');
+      if (!Number.isSafeInteger(revision.coveredMessageCount) || revision.coveredMessageCount < 1) {
+        throw storedDataError(kind, 'invalid checkpoint coverage');
+      }
+      if (revision.memory === undefined) {
+        assertRequiredString(revision.text, kind, 'checkpoint.text', 2_000_000);
+      } else {
+        try {
+          if (
+            revision.text !== undefined ||
+            JSON.stringify(validateCompactionMemory(revision.memory)) !== JSON.stringify(revision.memory)
+          ) {
+            throw new Error('checkpoint memory is not canonical');
+          }
+        } catch {
+          throw storedDataError(kind, 'invalid checkpoint memory');
+        }
+      }
+    }
+  }
   if (session.compactionRequestIds !== undefined) {
     if (session.kind !== 'normal' || !Array.isArray(session.compactionRequestIds))
       throw storedDataError(kind, 'invalid compactionRequestIds');

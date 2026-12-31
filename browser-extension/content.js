@@ -345,7 +345,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   loadContinuation: (...args) => requireComposerController().loadContinuation(...args),
   updateLoadPastControls,
   showToast,
-  startCompaction: () => compactionWorkflow?.startCompaction?.(),
+  startCompaction: (options) => compactionWorkflow?.startCompaction?.(options),
   startFreshChat: () => freshChatController?.start(),
   supportsFreshChat: () => Boolean(globalThis.LocalChatContentProviders?.freshChatDestination(location)),
   isFreshChatRunning: () => freshChatController?.isRunning() || false,

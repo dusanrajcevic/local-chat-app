@@ -7,6 +7,7 @@ const {
   assertConsistentCopies,
   verifyV2SnapshotAgainstParent
 } = require('./compaction-state');
+const { CHECKPOINT_LIMIT, RETENTION_NOTICE } = require('./compaction-checkpoints');
 const { createCompactionPlan } = require('./compaction-plan-store');
 const { planCompaction } = require('./compaction-planner');
 const { assertActiveSession } = require('../storage/state-store');
@@ -120,7 +121,11 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       invalidated: Boolean(child?.compaction?.invalidatedAt)
     });
 
-    return readyBatch(plan, result);
+    return {
+      ...readyBatch(plan, result),
+      retentionNotice: RETENTION_NOTICE,
+      willPruneCheckpoint: (child?.checkpoints?.length ?? 0) >= CHECKPOINT_LIMIT
+    };
   });
 }
 

@@ -523,6 +523,30 @@ test('browser extension compaction workflow works end to end', { timeout: 90_000
     assert.equal(child.compaction.sourceMessageCount, 6);
     assert.deepEqual(child.messages, parent.messages.slice(6));
 
+    const historyButton = localPage.getByRole('button', { name: 'Memory history' });
+    await historyButton.click();
+    const historyDialog = localPage.getByRole('dialog', { name: 'Memory history' });
+    await historyDialog.getByRole('button', { name: /Preview .*4 messages/ }).click();
+    await historyDialog.getByRole('heading', { name: 'Memory preview' }).waitFor();
+    assert.match(await historyDialog.locator('#checkpointPreviewText').textContent(), /testing Local Chat App/i);
+    assert.ok(await historyDialog.getByRole('button', { name: 'Confirm restore' }).isEnabled());
+    await localPage.keyboard.press('Escape');
+    await historyDialog.waitFor({ state: 'hidden' });
+    assert.ok(await historyButton.evaluate((button) => document.activeElement === button));
+
+    await providerPage.bringToFront();
+    let rebuildNotice;
+    providerPage.once('dialog', async (dialog) => {
+      rebuildNotice = dialog.message();
+      await dialog.dismiss();
+    });
+    await providerPage.getByRole('button', { name: 'Rebuild from original archive' }).click();
+    await waitForCompactionPhase(providerPage, 'cancelled');
+    assert.match(rebuildNotice, /Rebuild from original archive.*messages 1–6.*ChatGPT.*1 request/i);
+    assert.equal(await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()), second);
+    assert.deepEqual(await apiJson(baseUrl, `/api/sessions/${childId}`), child);
+    await providerPage.locator('[data-local-sidebar-dismiss-compaction]').click();
+
     // Escaped data forces two batches even with the production planner budget.
     for (const text of ['Batch one ' + '<'.repeat(45000), 'Batch two ' + '>'.repeat(45000), 'Keep this tail']) {
       await apiJson(baseUrl, `/api/sessions/${childId}/messages`, {

@@ -796,3 +796,51 @@ test('a different tab switching sessions during batch confirmation stops the fir
   await assert.rejects(h.workflow.startCompaction(), /session changed/i);
   assert.equal(h.sent, false);
 });
+
+test('archive rebuild confirms provider work even for one batch and sends no previous memory', async () => {
+  let notice;
+  const h = createHarness({
+    confirmRun: (text) => {
+      notice = text;
+      return false;
+    }
+  });
+  assert.equal((await h.workflow.startCompaction({ rebuild: true })).cancelled, true);
+  assert.equal(h.runtimeMessages[0].payload.rebuildFromParent, true);
+  assert.match(notice, /Rebuild from original archive.*1 request/);
+  assert.equal(h.prompts.length, 0);
+});
+
+test('cancelling a multi-batch archive rebuild while staging prevents later sends and persistence', async () => {
+  const plan = planFor('compact:req:workflow-001', { coverageEnd: 3 });
+  const next = {
+    ...plan,
+    requestId: 'handoff:req:rebuild-second',
+    previousMemory: memory(),
+    nextBatch: { startIndex: 2, endNumber: 3, messages: [{ sender: 'me', text: 'Third message' }] }
+  };
+  let releaseStage;
+  let stageStarted;
+  const started = new Promise((resolve) => {
+    stageStarted = resolve;
+  });
+  const stage = new Promise((resolve) => {
+    releaseStage = resolve;
+  });
+  const h = createHarness({
+    plan,
+    confirmRun: () => true,
+    runtime: ({ type }) => {
+      if (type !== 'NEXT_LOCAL_CHAT_COMPACTION') return;
+      stageStarted();
+      return stage;
+    }
+  });
+  const pending = h.workflow.startCompaction({ rebuild: true });
+  await started;
+  assert.equal(h.workflow.cancelCompaction(), true);
+  releaseStage({ ok: true, plan: next });
+  assert.equal((await pending).cancelled, true);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(!h.runtimeMessages.some(({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION'));
+});

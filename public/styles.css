@@ -1819,3 +1819,26 @@ body.modal-open {
     display: none;
   }
 }
+
+#checkpointHistoryDialog {
+  width: min(42rem, calc(100% - 2rem));
+  max-height: 85vh;
+  overflow: auto;
+  background: var(--panel);
+  color: var(--text);
+  border-radius: 0.75rem;
+  padding: 1.25rem;
+}
+
+#checkpointHistoryDialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+#checkpointPreviewText {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#checkpointRevisionList li + li {
+  margin-top: 0.4rem;
+}

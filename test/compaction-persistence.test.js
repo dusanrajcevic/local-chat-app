@@ -682,6 +682,16 @@ test('conflicting legacy copies require an explicit rebuild-from-parent resoluti
     repairedChild.messages.map((message) => message.id),
     parentAfter.messages.slice(coveredAfter).map((message) => message.id)
   );
+
+  await service.updateMessage(parent.id, parentAfter.messages[0].id, { text: 'Redacted archive prefix' });
+  const backupPath = path.join(backups, backup);
+  const scrubbed = await readSessionRecord(backupPath, { expectedId: childId });
+  assert.ok(scrubbed.compaction.invalidatedAt);
+  assert.notEqual(scrubbed.compaction.text, preserved.compaction.text);
+  assert.equal(scrubbed.messages[0].text, 'Child-only legacy message');
+  await service.moveSessionToTrash(parent.id);
+  await service.permanentlyDeleteTrashedSession(parent.id);
+  await assert.rejects(fs.access(backupPath), { code: 'ENOENT' });
 });
 
 test('interrupted v2 compaction recovers exact boundaries, links, metadata, search index, and lifecycle', async () => {
@@ -1162,4 +1172,291 @@ test('conditional activation distinguishes an empty selection from an unconditio
   assert.equal((await select(first.id)).res.status, 200);
   assert.equal((await select(second.id)).res.status, 409);
   assert.equal((await json('/api/active-session')).data.sessionId, first.id);
+});
+
+test('checkpoint restoration preserves the complete current suffix and excludes history from normal reads', async () => {
+  const { parent } = await createLongParent('Checkpoint archive', 16);
+  let childId;
+  for (let index = 0; index < 3; index += 1) {
+    const requestId = 'handoff:req:checkpoint-' + index;
+    const { data: planned } = await plan(parent.id, { requestId, rebuildFromParent: true });
+    assert.equal(planned.nextBatch.endNumber, planned.coverageEnd);
+    const result = await commit(planned, requestId, memoryFor('Checkpoint objective ' + index), {
+      sessionId: parent.id
+    });
+    assert.ok(result.res.ok, JSON.stringify(result.data));
+    childId ??= result.data.id;
+    assert.equal(result.data.id, childId);
+    const retry = await commit(planned, requestId, memoryFor('Checkpoint objective ' + index), {
+      sessionId: parent.id
+    });
+    assert.equal(retry.res.status, 200);
+    if (index < 2) {
+      await addApiMessage(childId, 'Additional question ' + 'context details '.repeat(230));
+      await addApiMessage(childId, 'Additional answer ' + 'context details '.repeat(230), { sender: 'bot' });
+    }
+  }
+
+  const endpoint = '/api/sessions/' + childId + '/compaction/history';
+  const history = await json(endpoint);
+  assert.equal(history.res.status, 200);
+  assert.equal(history.data.revisions.length, 2);
+  const first = history.data.revisions.at(-1);
+  assert.ok(first.coveredMessageCount < history.data.revisions[0].coveredMessageCount);
+  const preview = await json(endpoint + '/' + first.id);
+  assert.equal(preview.res.status, 200);
+  assert.match(preview.data.text, /Checkpoint objective 0/);
+  await addApiMessage(childId, 'Newer question');
+  await addApiMessage(parent.id, 'Newer answer', { sender: 'bot' });
+
+  const restore = await json(endpoint + '/' + first.id, {
+    method: 'POST',
+    body: JSON.stringify({
+      requestId: 'handoff:req:checkpoint-restore',
+      expectedRevision: preview.data.currentRevision
+    })
+  });
+  assert.equal(restore.res.status, 200, JSON.stringify(restore.data));
+  const { session: restored } = await readActiveSession(childId);
+  const { session: archive } = await readActiveSession(parent.id);
+  assert.deepEqual(restored.messages, archive.messages.slice(first.coveredMessageCount));
+  assert.equal(restored.compaction.memory.objective, 'Checkpoint objective 0');
+  const normalRead = await json('/api/sessions/' + childId);
+  assert.equal(normalRead.data.checkpoints, undefined);
+  const exported = await json('/api/sessions/' + childId + '/export');
+  assert.doesNotMatch(exported.data.text, /Checkpoint objective [12]/);
+  const search = await json('/api/search-chats?q=' + encodeURIComponent('Checkpoint objective 1'));
+  assert.deepEqual(search.data.items ?? search.data.results, []);
+  assert.equal((await service.listSessions()).filter((session) => session.parentSessionId === parent.id).length, 1);
+});
+
+test('detached history is purged recoverably before redacted content can be restored', async () => {
+  const { parent, child, messages } = await createPair('Detached checkpoint redaction');
+  const requestId = 'handoff:req:detached-checkpoint';
+  const { data: planned } = await plan(parent.id, { requestId, rebuildFromParent: true });
+  const result = await commit(planned, requestId, memoryFor('Sensitive derived marker'), { sessionId: parent.id });
+  assert.ok(result.res.ok);
+  await service.moveSessionToTrash(child.id);
+  assert.equal((await readActiveSession(child.id)).session.checkpoints.length, 1);
+  await interrupt('archive-message-change:after-derived-purge', () =>
+    service.updateMessage(parent.id, messages[0].id, { text: 'Redacted' })
+  );
+  await coordinator.recoverPendingMutation();
+  const detached = (await readActiveSession(child.id)).session;
+  assert.deepEqual(detached.checkpoints, []);
+  assert.doesNotMatch(JSON.stringify(detached), /Sensitive derived marker/);
+  assert.equal((await service.readSession(parent.id)).messages[0].text, 'Redacted');
+  await service.restoreSessionFromTrash(child.id);
+  assert.deepEqual((await readActiveSession(child.id)).session.checkpoints, []);
+});
+
+async function saveLegacyCheckpoint(parent, index) {
+  return service.upsertCompactedSession(parent.id, {
+    requestId: 'handoff:req:checkpoint-legacy-' + index,
+    compactedMessage: 'Legacy memory ' + index
+  });
+}
+
+function historyEndpoint(childId) {
+  return '/api/sessions/' + childId + '/compaction/history';
+}
+
+function restoreBody(requestId, expectedRevision) {
+  return { method: 'POST', body: JSON.stringify({ requestId, expectedRevision }) };
+}
+
+for (const failure of ['after-journal-write', 'after-child-write', 'after-parent-write']) {
+  test('restoration and checkpoint insertion replay once at ' + failure, async () => {
+    const parent = await createParent('Restore recovery');
+    await addApiMessage(parent.id, 'Initial archive');
+    const { session: child } = await saveLegacyCheckpoint(parent, 0);
+    await addApiMessage(parent.id, 'Later archive');
+    await saveLegacyCheckpoint(parent, 1);
+
+    const history = historyEndpoint(child.id);
+    const revisionId = (await json(history)).data.revisions[0].id;
+    const url = history + '/' + revisionId;
+    const { data: preview } = await json(url);
+    const requestId = 'handoff:req:restore-' + failure;
+    const args = { requestId, expectedRevision: preview.currentRevision };
+    await interrupt('upsert-compaction:' + failure, () => service.restoreCheckpoint(child.id, revisionId, args));
+    const [retry] = await Promise.all([
+      json(url, restoreBody(requestId, preview.currentRevision)),
+      addApiMessage(child.id, 'Concurrent append')
+    ]);
+    assert.equal(retry.res.status, 200);
+    const stored = (await readActiveSession(child.id)).session;
+    const archive = await service.readSession(parent.id);
+    assert.equal(stored.compaction.requestId, requestId);
+    assert.deepEqual(stored.messages, archive.messages.slice(1));
+    assert.deepEqual(
+      stored.checkpoints.map((item) => item.text),
+      ['Legacy memory 1', 'Legacy memory 0']
+    );
+  });
+}
+
+test('retention, trash and permanent deletion share the child lifecycle', async () => {
+  const parent = await createParent('Retention lifecycle');
+  await addApiMessage(parent.id, 'Source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  for (let index = 1; index <= 5; index++) await saveLegacyCheckpoint(parent, index);
+  const history = historyEndpoint(child.id);
+  const full = (await json(history)).data;
+  assert.equal(full.limit, 5);
+  assert.match(full.retentionNotice, /oldest/);
+  assert.equal(full.revisions.length, 5);
+  const oldest = full.revisions.at(-1);
+  await saveLegacyCheckpoint(parent, 6);
+  assert.equal((await json(history + '/' + oldest.id)).data.action, 'rebuild_from_parent');
+  const retained = (await json(history)).data.revisions;
+  assert.equal(retained.length, 5);
+  assert.equal(retained.at(-1).id, full.revisions.at(-2).id);
+  await service.moveSessionToTrash(parent.id);
+  assert.equal((await json(history)).res.status, 409);
+  await service.restoreSessionFromTrash(parent.id);
+  assert.deepEqual((await json(history)).data.revisions, retained);
+  await service.moveSessionToTrash(child.id);
+  await service.moveSessionToTrash(parent.id);
+  await service.permanentlyDeleteTrashedSession(parent.id);
+  assert.equal(await findSessionFile(child.id, true), null);
+  assert.equal(await findSessionFile(parent.id, true), null);
+});
+
+test('redaction purges a newer cumulative checkpoint while preserving shorter verified history', async () => {
+  const parent = await createParent('Cumulative dependencies');
+  await addApiMessage(parent.id, 'Public source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  const sensitive = await addApiMessage(parent.id, 'Sensitive source');
+  await saveLegacyCheckpoint(parent, 1);
+  const history = historyEndpoint(child.id);
+  const first = (await json(history)).data.revisions[0];
+  const firstUrl = history + '/' + first.id;
+  const { data: preview } = await json(firstUrl);
+  assert.ok((await json(firstUrl, restoreBody('handoff:req:shorter', preview.currentRevision))).res.ok);
+  const [longer] = (await json(history)).data.revisions;
+  await service.updateMessage(parent.id, sensitive.id, { text: 'Redacted' });
+  const { session } = await readActiveSession(child.id);
+  assert.deepEqual(
+    session.checkpoints.map((revision) => revision.id),
+    [first.id]
+  );
+  assert.equal((await json(history + '/' + longer.id)).res.status, 409);
+  await service.deleteMessage(parent.id, (await service.readSession(parent.id)).messages[0].id);
+  const { session: invalidated } = await readActiveSession(child.id);
+  assert.deepEqual(invalidated.checkpoints, []);
+  assert.doesNotMatch(JSON.stringify(invalidated), /Legacy memory|Sensitive source/);
+});
+
+test('rebuild stages bounded batches from message one and discards stale uncommitted work', async () => {
+  const { parent } = await createLongParent('Bounded rebuild conflict', 12);
+  const initial = (await plan(parent.id)).data;
+  const saved = await commit(initial, initial.requestId, memoryFor('Last good memory'), { sessionId: parent.id });
+  assert.equal(saved.res.status, 201);
+  const childId = saved.data.id;
+  for (const name of ['first', 'second', 'third']) {
+    await addApiMessage(childId, name + 'x'.repeat(260000));
+  }
+
+  const begin = async () => {
+    const first = (await plan(childId, { rebuildFromParent: true, providerKey: 'chatgpt' })).data;
+    assert.equal(first.nextBatch.startIndex, 0);
+    assert.equal(first.previousMemory, null);
+    assert.ok(first.nextBatch.endNumber < first.coverageEnd);
+    const next = await json('/api/sessions/' + childId + '/compaction/next', {
+      method: 'POST',
+      body: JSON.stringify({
+        planId: first.planId,
+        requestId: first.requestId,
+        providerKey: 'chatgpt',
+        memory: memoryFor('Uncommitted intermediate')
+      })
+    });
+    assert.equal(next.res.status, 200);
+    assert.equal(next.data.nextBatch.startIndex, first.nextBatch.endNumber);
+    assert.ok(first.estimates.totalRequestTokens <= 128000);
+    assert.ok(next.data.estimates.totalRequestTokens <= 128000);
+    return next.data;
+  };
+  const final = await begin();
+  const previousRecord = (await readActiveSession(childId)).session;
+  assert.equal(previousRecord.compaction.memory.objective, 'Last good memory');
+  assert.equal((await commit(final, final.requestId, {}, { sessionId: childId })).res.status, 400);
+  assert.deepEqual((await readActiveSession(childId)).session, previousRecord);
+
+  await service.updateMessage(childId, previousRecord.messages[0].id, { text: 'Changed planned message' });
+  const conflict = await commit(final, final.requestId, memoryFor('Stale rebuild'), { sessionId: childId });
+  assert.equal(conflict.res.status, 409);
+  assert.equal(conflict.data.action, 'replan');
+  assert.equal((await service.readSession(childId)).compaction.memory.objective, 'Last good memory');
+  const replanned = await begin();
+  assert.equal(replanned.nextBatch.endNumber, replanned.coverageEnd);
+  const [result] = await Promise.all([
+    commit(replanned, replanned.requestId, memoryFor('Completed rebuild'), { sessionId: childId }),
+    addApiMessage(childId, 'Concurrent arrival'),
+    addApiMessage(parent.id, 'Another concurrent arrival', { sender: 'bot' })
+  ]);
+  assert.equal(result.res.status, 200);
+  const child = (await readActiveSession(childId)).session;
+  const archive = await service.readSession(parent.id);
+  assert.deepEqual(child.messages, archive.messages.slice(replanned.coverageEnd));
+  assert.equal(child.checkpoints.length, 1);
+  assert.equal(child.checkpoints[0].memory.objective, 'Last good memory');
+});
+
+test('restore rechecks the export budget if messages arrive after preview', async () => {
+  const parent = await createParent('Restore budget');
+  await addApiMessage(parent.id, 'Source');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  const history = historyEndpoint(child.id);
+  const original = (await json(history)).data.revisions[0];
+  const url = history + '/' + original.id;
+  const { data: preview } = await json(url);
+  assert.equal(preview.overBudget, false);
+  await addApiMessage(parent.id, 'x'.repeat(520000));
+  const requestId = 'handoff:req:restore-budget';
+  assert.equal((await json(url, restoreBody(requestId, preview.currentRevision))).res.status, 409);
+  assert.equal((await service.readSession(child.id)).compaction.requestId, preview.currentRevision);
+  const refreshed = (await json(url)).data;
+  assert.equal(refreshed.overBudget, true);
+  const accepted = await json(url, {
+    method: 'POST',
+    body: JSON.stringify({ requestId, expectedRevision: refreshed.currentRevision, acceptOverBudget: true })
+  });
+  assert.equal(accepted.res.status, 200);
+  assert.equal((await service.readSession(child.id)).messages[0].text.length, 520000);
+});
+
+test('paired deletion recovery cannot resurrect historical memory after the archive write', async () => {
+  const parent = await createParent('Paired redaction recovery');
+  const source = await addApiMessage(parent.id, 'Synthetic deletion marker');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  const history = historyEndpoint(child.id);
+  const historical = (await json(history)).data.revisions[0];
+  await interrupt('delete-session-message:after-parent-write', () => service.deleteMessage(parent.id, source.id));
+  const blocked = await json(history + '/' + historical.id);
+  assert.equal(blocked.res.status, 409);
+  assert.equal(blocked.data.action, 'rebuild_from_parent');
+  const { session } = await readActiveSession(child.id);
+  assert.deepEqual(session.checkpoints, []);
+  assert.doesNotMatch(JSON.stringify(session), /Legacy memory|Synthetic deletion marker/);
+  assert.deepEqual((await service.readSession(parent.id)).messages, []);
+});
+
+test('trash restoration purges checkpoints whose archive prefix changed in storage', async () => {
+  const parent = await createParent('Stale trash coverage');
+  await addApiMessage(parent.id, 'Original archived text');
+  const { session: child } = await saveLegacyCheckpoint(parent, 0);
+  await saveLegacyCheckpoint(parent, 1);
+  await service.moveSessionToTrash(parent.id);
+  await rewriteSessionFile(parent.id, (record) => {
+    record.messages[0].text = 'Redacted archive';
+  });
+  await service.restoreSessionFromTrash(parent.id);
+  const { session } = await readActiveSession(child.id);
+  assert.deepEqual(session.checkpoints, []);
+  assert.ok(session.compaction.invalidatedAt);
+  assert.doesNotMatch(JSON.stringify(session), /Legacy memory/);
 });

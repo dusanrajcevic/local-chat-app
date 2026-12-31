@@ -31,6 +31,10 @@ Current hardening includes:
 - a process-wide mutation coordinator plus a persistent recovery journal for multi-file trash, restore, folder-delete, permanent-delete, compaction commit, paired message mirroring, and paired message edit/delete workflows;
 - payload-bound idempotency keys for extension auto-save messages.
 
+Memory checkpoints live inside the compacted child as a bounded array of up to five prior revisions. Each contains one summary and the digest and boundary of its cumulative parent prefix. The child write atomically replaces memory, suffix and checkpoint history. The paired mutation journal guards the parent and child before and after states, so replay can finish an interrupted write without duplicating a revision or overwriting an independent change. Trashing moves the checkpoint array with its child and permanent deletion removes it with the record.
+
+Archive edits and deletes verify retained checkpoint digests against the updated prefix and erase invalid current memory. The mutation coordinator also cleans derived copies in detached trash and conflict backups before publishing the parent change. An archive edit with no attached child still uses a recovery journal. Replaying a pending purge precedes normal reads and subsequent mutations. Rebuild uses the expiring plan store and commits the exact verified boundary once after all bounded batches validate. Newer append-only messages stay in the canonical archive and the reconstructed child suffix.
+
 ### Web UI
 
 `public/` is a vanilla JavaScript single-page UI served by Express. It is intentionally dependency-light and uses the same API as the extension. The old monolithic `public/app.js` has been replaced by native ES modules under `public/app/` and a single browser entrypoint:
@@ -47,6 +51,7 @@ Current hardening includes:
 - `controllers.mjs`: small controller composition root;
 - `controllers/sessions.mjs`: session open/create/rename/pin/trash/restore workflows;
 - `controllers/folders.mjs`: folder create/rename/delete/select and trash-section toggle behavior;
+- `controllers/checkpoint-history.mjs`: local revision listing, text preview, and confirmed restoration;
 - `controllers/messages.mjs`: message create/edit/delete and edit-modal coordination;
 - `controllers/active-session.mjs`: local/extension active-session persistence and external sync;
 - `controllers/search.mjs`: recent-chat loading, debounced indexed search, highlighted snippets, and result opening;

@@ -494,7 +494,7 @@ async function setActiveLocalChatSession(payload = {}) {
 }
 
 async function planLocalChatCompaction(payload = {}, advance = false) {
-  const { sessionId, providerKey, requestId, planId, memory } = payload;
+  const { sessionId, providerKey, requestId, planId, memory, rebuildFromParent } = payload;
   if (!sessionId || !providerKey || !requestId) throw new Error('Missing compaction plan inputs.');
   if (advance && (!planId || !memory)) throw new Error('A plan ID and structured memory are required.');
   const { localAppUrl } = await getSettings();
@@ -502,7 +502,13 @@ async function planLocalChatCompaction(payload = {}, advance = false) {
   try {
     const plan = await fetchJson(`${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/compaction/${path}`, {
       method: 'POST',
-      body: JSON.stringify({ requestId, providerKey, ...(advance ? { planId, memory } : { requireActive: true }) })
+      body: JSON.stringify({
+        requestId,
+        providerKey,
+        ...(advance
+          ? { planId, memory }
+          : { requireActive: true, ...(rebuildFromParent === true ? { rebuildFromParent } : {}) })
+      })
     });
     return { ok: true, plan };
   } catch (error) {

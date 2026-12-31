@@ -1821,6 +1821,12 @@
         return ['[data-local-sidebar-cancel-compaction]', '[data-local-sidebar-refresh]'];
       if (element.matches('[data-local-sidebar-dismiss-compaction]'))
         return ['[data-local-sidebar-dismiss-compaction]', '[data-local-sidebar-compact]:enabled'];
+      if (element.matches('[data-local-sidebar-rebuild]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-rebuild]:enabled',
+          '[data-local-sidebar-refresh]'
+        ];
       if (element.matches('[data-local-sidebar-compact]'))
         return [
           '[data-local-sidebar-cancel-compaction]',
@@ -1976,6 +1982,7 @@
               : `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
           ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-fresh-chat${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Compact &amp; Continue</button>` : ''}`
           }
+          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-rebuild${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Rebuild from original archive</button>
           <button type="button" class="local-chat-sidebar-new" data-local-sidebar-new title="Create a new local chat session">New chat</button>
         </div>
       </div>
@@ -2790,13 +2797,15 @@
         return;
       }
 
-      const compactButton = event.target?.closest?.('[data-local-sidebar-compact]');
+      const compactButton = event.target?.closest?.('[data-local-sidebar-compact], [data-local-sidebar-rebuild]');
       if (compactButton) {
         event.preventDefault();
         event.stopPropagation();
         if (compactButton.disabled || isCompactionRunning() || isFreshChatRunning()) return;
         compactButton.disabled = true;
-        Promise.resolve(startCompaction())
+        Promise.resolve(
+          startCompaction(compactButton.hasAttribute('data-local-sidebar-rebuild') ? { rebuild: true } : undefined)
+        )
           .catch(() => {})
           .finally(() => scheduleLocalSidebarRefresh(true));
         return;

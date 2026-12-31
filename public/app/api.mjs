@@ -26,7 +26,7 @@ function createApiClient({ fetchImpl, baseUrl = '', defaultHeaders = {} } = {}) 
     }
 
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Request failed.');
+    if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed.'), { status: res.status });
 
     if (method === 'GET') {
       const etag = res.headers?.get?.('etag') || '';

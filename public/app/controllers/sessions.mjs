@@ -153,9 +153,9 @@ function createSessionController({
   }
 
   async function deleteTrashSession(sessionId) {
-    if (!confirmUser('Permanently delete this conversation from trash?')) return;
+    if (!confirmUser('Permanently delete this conversation and its derived memory from trash?')) return;
     await api(`/api/trash/${sessionId}`, { method: 'DELETE' });
-    if (state.currentSession?.id === sessionId) {
+    if (state.currentSession?.id === sessionId || state.currentSession?.parentSessionId === sessionId) {
       state.currentSession = null;
       state.nextSenderOverride = null;
       active.rememberOpenSession(null);
