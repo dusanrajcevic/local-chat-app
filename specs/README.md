@@ -19,7 +19,7 @@ Give an agent this prompt to execute one step.
 - [x] [07 — Show estimates and suggest compaction](07-meter.md)
 - [x] [08 — Keep checkpoints and rebuild from the archive](08-checkpoints.md)
 - [x] [09 — Add persistent pinned memory](09-pins.md)
-- [ ] [10 — Add compaction presets and custom guidance](10-preferences.md)
+- [x] [10 — Add compaction presets and custom guidance](10-preferences.md)
 - [ ] [11 — Offer opt-in automatic compaction](11-automation.md)
 - [ ] [12 — Retrieve relevant history on demand](12-retrieval.md)
 - [ ] [13 — Verify the complete upgrade](13-verification.md)

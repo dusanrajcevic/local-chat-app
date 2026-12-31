@@ -1,6 +1,6 @@
 const { resolvePinnedMemory } = require('./pinned-memory');
 const { appError } = require('../errors');
-const { botNameForSession, summarizeSession } = require('./session-format');
+const { botNameForSession, compactedTitleFor, summarizeSession } = require('./session-format');
 const { assertConsistentCopies, verifyV2SnapshotAgainstParent } = require('./compaction-state');
 const { renderCompactionMemoryMarkdown, validateCompactionMemory } = require('./compaction-contract');
 
@@ -180,11 +180,38 @@ function serializedPinBytes(lines) {
   return lines.length ? Buffer.byteLength(lines.join('\n')) + 1 : 0;
 }
 
-function estimateRetainedPinSection(parent, retainedRange) {
-  if (!parent.pinnedMemory?.pins.length) return 0;
+function coveredLabel(count) {
+  return `${count} source message${count === 1 ? '' : 's'}`;
+}
+
+function retainedHistoryHeading(coveredCount, retainedCount) {
+  return `Retained history (${coveredLabel(coveredCount)} covered by compacted context; ${retainedCount} retained):`;
+}
+
+function estimatePlannedContinuation(parent, retainedRange, summaryTargetTokens) {
+  const { startIndex: coveredCount, messages } = retainedRange;
+  const options = normalizeBuildOptions();
+  const botName = botNameForSession(parent);
   const { pins } = resolvePinnedMemory(parent);
-  const lines = serializePinLines(pins, botNameForSession(parent), retainedRange.messages, retainedRange.startIndex);
-  return Math.ceil(serializedPinBytes(lines) / 4);
+  const pinLines = serializePinLines(pins, botName, messages, coveredCount);
+  const lines = [
+    ...exportHeaderLines({ ...parent, title: compactedTitleFor(parent.title) }, botName, options),
+    ...pinLines,
+    `Compacted context (${coveredLabel(coveredCount)}):`,
+    '',
+    '',
+    retainedHistoryHeading(coveredCount, messages.length),
+    ''
+  ];
+  appendMessages(lines, parent, messages, botName, options, {
+    emptyLabel: '[No retained messages]',
+    startNumber: coveredCount + 1
+  });
+  const framing = wrapChatExportForContinuation(lines.join('\n').trim());
+  return {
+    afterTokens: measureSerializedContext(framing).estimatedTokens + summaryTargetTokens,
+    pinTokens: Math.ceil(serializedPinBytes(pinLines) / 4)
+  };
 }
 
 function retrievedExcerptLines(items, botName, options) {
@@ -361,7 +388,7 @@ function buildChatExport(session, inputOptions = {}) {
     retainedMessages = coverage.retainedMessages;
     retainedMessageCount = retainedMessages.length;
 
-    const coveringLabel = `${coveredMessageCount} source message${coveredMessageCount === 1 ? '' : 's'}`;
+    const coveringLabel = coveredLabel(coveredMessageCount);
     bodyLines.push(`Compacted context (${coveringLabel}):`, coverage.summaryText, '');
     sections.push('validated-summary');
 
@@ -371,10 +398,7 @@ function buildChatExport(session, inputOptions = {}) {
     }
 
     if (version === 2) {
-      bodyLines.push(
-        `Retained history (${coveringLabel} covered by compacted context; ${retainedMessageCount} retained):`,
-        ''
-      );
+      bodyLines.push(retainedHistoryHeading(coveredMessageCount, retainedMessageCount), '');
     } else {
       bodyLines.push('Messages after compaction:', '');
     }
@@ -478,7 +502,7 @@ module.exports = {
   DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS,
   STALE_SUMMARY_MESSAGE,
   buildChatExport,
-  estimateRetainedPinSection,
+  estimatePlannedContinuation,
   measureSerializedContext,
   wrapChatExportForContinuation,
   buildCompactedChatExportText,

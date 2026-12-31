@@ -111,15 +111,20 @@
       document.body.append(status);
     }
 
-    async function start() {
+    async function start(options = {}) {
       if (running) return;
       running = true;
       const sourcePage = location.href;
       try {
         if (!destinationFor(location)) throw new Error('This provider page does not support opening a fresh chat.');
-        if (!retry || retry.page !== sourcePage || retry.expectedSessionId !== deps.activeSessionId()) {
+        if (
+          options.preferences ||
+          !retry ||
+          retry.page !== sourcePage ||
+          retry.expectedSessionId !== deps.activeSessionId()
+        ) {
           retry = null;
-          const result = await workflow.startCompaction({ fresh: true });
+          const result = await workflow.startCompaction({ ...options, fresh: true });
           if (!result.ok) return;
           retry = { page: sourcePage, sessionId: result.sessionId, expectedSessionId: result.sourceSessionId };
           if (

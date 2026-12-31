@@ -1,12 +1,15 @@
 let localApiConfig;
 let contextMeter;
+let compactionPreferences;
 if (typeof module !== 'undefined' && module.exports) {
   localApiConfig = require('./local-api');
   contextMeter = require('./content-context-meter');
+  compactionPreferences = require('./compaction-preferences');
 } else {
   globalThis.importScripts(
     'local-api.js',
     'content-context-meter.js',
+    'compaction-preferences.js',
     'providers/chatgpt.js',
     'providers/claude.js',
     'providers/deepseek.js',
@@ -17,10 +20,12 @@ if (typeof module !== 'undefined' && module.exports) {
   );
   localApiConfig = globalThis.LocalChatApiConfig;
   contextMeter = globalThis.LocalChatContextMeter;
+  compactionPreferences = globalThis.LocalChatCompactionPreferences;
 }
 
 const { DEFAULT_LOCAL_APP_URL, DEFAULT_FETCH_TIMEOUT_MS, normalizeBaseUrl, normalizeApiUrl } = localApiConfig;
 const PREFERENCE_KEYS = ['localAppUrl', 'localChatAutoSendEnabled', 'localChatSidebarSelectedFolderId'];
+const COMPACTION_PREFERENCES_KEY = 'localChatCompactionPreferences';
 const CONTEXT_SETTINGS_STORAGE_KEY = 'localChatContextSettings';
 const CONTEXT_OBSERVED_STORAGE_PREFIX = 'localChatContextObserved';
 const contextSettingsSubscriberTabs = new Set();
@@ -495,7 +500,17 @@ async function setActiveLocalChatSession(payload = {}) {
 }
 
 async function planLocalChatCompaction(payload = {}, advance = false) {
-  const { sessionId, providerKey, requestId, planId, memory, rebuildFromParent } = payload;
+  const {
+    sessionId,
+    providerKey,
+    requestId,
+    planId,
+    memory,
+    rebuildFromParent,
+    preferences,
+    providerBudget,
+    previewOnly
+  } = payload;
   if (!sessionId || !providerKey || !requestId) throw new Error('Missing compaction plan inputs.');
   if (advance && (!planId || !memory)) throw new Error('A plan ID and structured memory are required.');
   const { localAppUrl } = await getSettings();
@@ -508,7 +523,13 @@ async function planLocalChatCompaction(payload = {}, advance = false) {
         providerKey,
         ...(advance
           ? { planId, memory }
-          : { requireActive: true, ...(rebuildFromParent === true ? { rebuildFromParent } : {}) })
+          : {
+              requireActive: true,
+              preferences,
+              providerBudget,
+              previewOnly,
+              ...(rebuildFromParent === true ? { rebuildFromParent } : {})
+            })
       })
     });
     return { ok: true, plan };
@@ -589,7 +610,7 @@ function registerContextSettingsTab(sender) {
   return tabId;
 }
 
-async function broadcastContextSettings(settings, senderTabId) {
+async function broadcastContextSettings(settings, senderTabId, type = 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED') {
   const targetTabs = new Set(contextSettingsSubscriberTabs);
   if (senderTabId !== null) targetTabs.add(senderTabId);
   if (!chrome?.tabs?.sendMessage || !targetTabs.size) return;
@@ -597,7 +618,7 @@ async function broadcastContextSettings(settings, senderTabId) {
     [...targetTabs].map(async (tabId) => {
       try {
         await chrome.tabs.sendMessage(tabId, {
-          type: 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED',
+          type,
           payload: { settings }
         });
       } catch {
@@ -621,6 +642,25 @@ async function setLocalChatContextSettings(payload = {}, sender = {}) {
   await chrome.storage.local.set({ [CONTEXT_SETTINGS_STORAGE_KEY]: settings });
   await broadcastContextSettings(settings, senderTabId);
   return { ok: true, settings };
+}
+
+async function getCompactionPreferences(sender = {}) {
+  await initializeStorageSecurity();
+  registerContextSettingsTab(sender);
+  const data = await chrome.storage.local.get({ [COMPACTION_PREFERENCES_KEY]: null });
+  return { ok: true, preferences: compactionPreferences.parseStoredPreferences(data[COMPACTION_PREFERENCES_KEY]) };
+}
+
+async function setCompactionPreferences(payload, sender) {
+  await initializeStorageSecurity();
+  const preferences = compactionPreferences.normalizePreferences(payload.preferences);
+  await chrome.storage.local.set({ [COMPACTION_PREFERENCES_KEY]: { version: 1, ...preferences } });
+  await broadcastContextSettings(
+    preferences,
+    registerContextSettingsTab(sender),
+    'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED'
+  );
+  return { ok: true, preferences };
 }
 
 function validateObservedStatePart(value, label, pattern) {
@@ -706,10 +746,15 @@ async function getLocalChatContextEstimate(payload = {}) {
 
   const { localAppUrl } = await getSettings();
   await fetchJson(`${localAppUrl}/api/health`);
-  const query = anchorMessageId ? `?anchorMessageId=${encodeURIComponent(anchorMessageId)}` : '';
-  const estimate = await fetchJson(
-    `${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/context-estimate${query}`
-  );
+  const query = new URLSearchParams();
+  if (anchorMessageId) query.set('anchorMessageId', anchorMessageId);
+  if (payload.useCompactionPreferences) {
+    const { preferences } = await getCompactionPreferences();
+    for (const [key, value] of Object.entries(preferences)) query.set(key, value);
+    if (payload.providerBudget != null) query.set('providerBudget', payload.providerBudget);
+  }
+  const url = `${localAppUrl}/api/sessions/${encodeURIComponent(sessionId)}/context-estimate`;
+  const estimate = await fetchJson(query.size ? `${url}?${query}` : url);
   return { ok: true, estimate };
 }
 
@@ -899,6 +944,18 @@ function handleRuntimeMessage(message, sender, sendResponse) {
     return true;
   }
 
+  if (
+    message.type === 'GET_LOCAL_CHAT_COMPACTION_PREFERENCES' ||
+    message.type === 'SET_LOCAL_CHAT_COMPACTION_PREFERENCES'
+  ) {
+    const operation =
+      message.type === 'GET_LOCAL_CHAT_COMPACTION_PREFERENCES'
+        ? getCompactionPreferences(sender)
+        : setCompactionPreferences(message.payload || {}, sender);
+    operation.then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
   if (message.type === 'GET_LOCAL_CHAT_CONTEXT_SETTINGS') {
     getLocalChatContextSettings(message.payload || {}, sender)
       .then((result) => sendResponse(result))
@@ -995,6 +1052,8 @@ if (typeof module !== 'undefined' && module.exports) {
     setLocalChatContextObservedState,
     migrateLocalChatContextObservedState,
     getLocalChatContextEstimate,
+    getCompactionPreferences,
+    setCompactionPreferences,
     loadLocalChatExport,
     handleRuntimeMessage
   };

@@ -3,7 +3,11 @@ const { validateId } = require('../validation');
 const { withMutationConsistency, resolveCompactionRelationship } = require('../storage/mutation-coordinator');
 const { botNameForSession } = require('./session-format');
 const { assertConsistentCopies, compactionVersion, verifyV2SnapshotAgainstParent } = require('./compaction-state');
-const { buildChatExport, estimateRetainedPinSection } = require('./export-service');
+const {
+  buildChatExport,
+  estimatePlannedContinuation,
+  DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS
+} = require('./export-service');
 const { ESTIMATOR_ID, estimateMessageTokens, planCompaction } = require('./compaction-planner');
 
 const OBSERVED_TAIL_ESTIMATOR_ID = ESTIMATOR_ID;
@@ -61,7 +65,7 @@ function measureWorkingContext(target, parent) {
   }
 }
 
-function compactionEstimate(parent, child, workingContext) {
+function compactionEstimate(parent, child, workingContext, options) {
   const messages = Array.isArray(parent?.messages) ? parent.messages : [];
   const base = {
     available: true,
@@ -111,11 +115,11 @@ function compactionEstimate(parent, child, workingContext) {
     };
   }
 
-  const result = planCompaction(messages, boundary ? { boundary } : {});
+  const result = planCompaction(messages, { ...options, boundary });
   const estimates = result.estimates || {};
   const plannedContinuationTokens =
     result.status === 'ready'
-      ? estimates.estimatedContinuationTokens + estimateRetainedPinSection(parent, result.retainedRange)
+      ? estimatePlannedContinuation(parent, result.retainedRange, estimates.outputTargetTokens).afterTokens
       : estimates.estimatedContinuationTokens;
   const afterTokens =
     result.status === 'ready'
@@ -124,6 +128,7 @@ function compactionEstimate(parent, child, workingContext) {
         ? workingContext.estimatedTokens
         : base.beforeTokens;
   const beforeTokens = base.beforeTokens;
+  const continuationBudget = options?.providerBudget ?? DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS;
   const reductionTokens =
     Number.isFinite(beforeTokens) && Number.isFinite(afterTokens) ? Math.max(0, beforeTokens - afterTokens) : 0;
 
@@ -139,6 +144,9 @@ function compactionEstimate(parent, child, workingContext) {
         }
       : null,
     rebuildRequired: base.rebuildRequired,
+    ...(options?.settings
+      ? { preset: options.settings.preset, continuationBudget, overflow: afterTokens > continuationBudget }
+      : {}),
     beforeTokens,
     afterTokens,
     reductionTokens,
@@ -197,7 +205,7 @@ async function estimateSessionContext(sessionId, options = {}) {
     const targetMessages = Array.isArray(target.messages) ? target.messages : [];
     const archivedTokens = sumMessageTokens(parentMessages);
     const workingContext = measureWorkingContext(target, parent);
-    const compaction = compactionEstimate(parent, child, workingContext);
+    const compaction = compactionEstimate(parent, child, workingContext, options.planning);
 
     return {
       sessionId: target.id,
@@ -224,6 +232,7 @@ async function estimateSessionContext(sessionId, options = {}) {
 module.exports = {
   OBSERVED_TAIL_ESTIMATOR_ID,
   estimateSessionContext,
+  measureWorkingContext,
   observedTailEstimate,
   sumMessageTokens
 };

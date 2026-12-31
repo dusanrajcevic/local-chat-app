@@ -470,7 +470,8 @@
           '[data-local-chat-sidebar]',
           '#local-chat-load-past-modal',
           '#local-chat-context-budget-modal',
-          '#local-chat-context-settings-modal'
+          '#local-chat-context-settings-modal',
+          '#local-chat-compaction-preferences-modal'
         ].join(',')
       )
       .forEach((node) => node.remove());
@@ -754,7 +755,7 @@
     ).filter(
       (element) =>
         !element.closest?.(
-          `[${EXT_MARKER}], [${NEW_SESSION_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #local-chat-context-settings-modal`
+          `[${EXT_MARKER}], [${NEW_SESSION_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #local-chat-context-settings-modal, #local-chat-compaction-preferences-modal`
         )
     );
 

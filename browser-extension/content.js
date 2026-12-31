@@ -346,7 +346,7 @@ sidebarController = LocalChatContentSidebar.createSidebarController({
   updateLoadPastControls,
   showToast,
   startCompaction: (options) => compactionWorkflow?.startCompaction?.(options),
-  startFreshChat: () => freshChatController?.start(),
+  startFreshChat: (options) => freshChatController?.start(options),
   supportsFreshChat: () => Boolean(globalThis.LocalChatContentProviders?.freshChatDestination(location)),
   isFreshChatRunning: () => freshChatController?.isRunning() || false,
   cancelCompaction: () => compactionWorkflow?.cancelCompaction?.() || false,
@@ -467,9 +467,15 @@ runtimeController = LocalChatContentRuntime.createRuntimeController({
 
 compactionWorkflow = LocalChatContentCompactionWorkflow.createCompactionWorkflow({
   protocol: LocalChatContentCompaction,
+  loadPreferences: async () => {
+    const response = await sendExtensionRuntimeMessage({ type: 'GET_LOCAL_CHAT_COMPACTION_PREFERENCES' });
+    if (!response?.ok) throw new Error(response?.error || 'Could not read compaction preferences.');
+    return response.preferences;
+  },
+  getProviderBudget: () => sidebarController.getContinuationBudget(),
   providerInfo,
   currentLocalChatTarget,
-  currentPageIdentity: () => `${location.origin}${location.pathname}${location.search}`,
+  currentPageIdentity: () => location.href,
   checkComposer: (expected) => requireComposerController().checkCompactionComposer(expected),
   insertPrompt: (prompt) => requireComposerController().insertCompactionPrompt(prompt),
   findComposerContainer: findVisibleComposerContainer,

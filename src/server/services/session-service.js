@@ -110,11 +110,20 @@ async function planSessionCompaction(sessionId, body = {}) {
     throw appError(400, 'requireActive must be a boolean.');
   }
   if (body.requireActive === true) options.activeSessionId = safeSessionId;
+  if (body.previewOnly !== undefined && typeof body.previewOnly !== 'boolean') {
+    throw appError(400, 'previewOnly must be a boolean.');
+  }
+  options.previewOnly = body.previewOnly;
+  options.preferences = body.preferences;
+  options.providerBudget = body.providerBudget;
   return createCompactionPlanForSession(safeSessionId, options);
 }
 
 async function advanceSessionCompaction(sessionId, body) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  if (['preferences', 'providerBudget', 'previewOnly'].some((key) => Object.hasOwn(body, key))) {
+    throw appError(400, 'Compaction settings are fixed for this plan. Start a new plan to change them.');
+  }
   const request = normalizeCompactionRequest(body);
   if (request.version !== 2 || !request.planId) throw appError(400, 'A plan ID and structured memory are required.');
   return nextCompactionBatch(safeSessionId, request);

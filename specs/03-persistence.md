@@ -14,6 +14,8 @@ Implement the planner and v2 commit path behind the existing paired API. Leave l
 4. Check committed request identity before plan expiry checks. Identical retries must never reset newer state. Reject changed payloads or superseded requests. Handle parent-only appends and edits/deletes from either view consistently. Synchronize shared suffix edits and deletions, invalidate affected summaries on prefix changes and block stale continuation until rebuilt. Detect conflicting legacy copies and surface a resolution path before overwriting.
 5. Keep existing v1 exports readable. On first upgrade, recompute from parent when historical coverage cannot be verified. No eager rewrites. Offer a full replan for invalidated memory.
 
+[Spec 10](10-preferences.md) adds optional preferences, a provider budget after reply reserve and metadata-only previews. A ready configured plan freezes the effective settings and reserves its selected output target throughout the run.
+
 ## Acceptance
 
 - Pause between plan and PUT, append a message, and prove it survives in both sessions outside coverage. Repeat with a prefix edit, deletion and competing commit and assert no stale write. Check missing and expired plans.

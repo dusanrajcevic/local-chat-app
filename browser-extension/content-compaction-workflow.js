@@ -5,6 +5,11 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function createLocalChatContentCompactionWorkflow() {
   'use strict';
 
+  const preferences =
+    typeof module !== 'undefined' && module.exports
+      ? require('./compaction-preferences')
+      : globalThis.LocalChatCompactionPreferences;
+
   const RUNNING_PHASES = new Set([
     'loading-source',
     'sending-request',
@@ -42,6 +47,8 @@
     const currentLocalChatTarget = deps.currentLocalChatTarget || (() => null);
     const currentPageIdentity = deps.currentPageIdentity || (() => String(globalThis.location?.href || ''));
     const currentDocument = deps.currentDocument || (() => globalThis.document);
+    const loadPreferences = deps.loadPreferences;
+    const getProviderBudget = deps.getProviderBudget || (() => null);
     const confirmRun = deps.confirmRun || ((message) => globalThis.confirm(message));
     const insertPrompt = deps.insertPrompt || createNoopDependency('insertPrompt');
     const checkComposer = deps.checkComposer || createNoopDependency('checkComposer');
@@ -249,7 +256,8 @@
         requestId: expected.requestId,
         previousMemory: plan.previousMemory,
         messages: plan.nextBatch.messages,
-        summaryTargetTokens: plan.summaryTargetTokens
+        summaryTargetTokens: plan.summaryTargetTokens,
+        settings: run.settings
       });
       checkRun(run);
       if (hasGeneratingAssistant())
@@ -291,7 +299,7 @@
       return response;
     }
 
-    function validatePlan(plan, expected, previous) {
+    function validatePlan(plan, expected, run, previous) {
       if (
         plan?.protocolVersion !== 2 ||
         !plan.planId ||
@@ -299,6 +307,16 @@
         (!previous && plan.requestId !== expected.requestId)
       ) {
         throw new Error('Update Local Chat App and reload the extension to use rolling compaction.');
+      }
+      if (
+        run.settings &&
+        (!plan.settings ||
+          Object.entries(run.settings).some(([key, value]) => plan.settings[key] !== value) ||
+          plan.providerBudget !== run.providerBudget ||
+          (!previous && !plan.preview) ||
+          (plan.status === 'ready' && plan.summaryTargetTokens !== run.settings.summaryTargetTokens))
+      ) {
+        throw new Error('Compaction settings did not match the plan. Update Local Chat App or retry planning.');
       }
       if (!previous && plan.status === 'noop') return;
       const batch = plan.nextBatch;
@@ -334,10 +352,11 @@
         sessionId,
         providerKey,
         requestId,
+        ...(run.settings ? { preferences: run.settings, providerBudget: run.providerBudget } : {}),
         ...(run.rebuild ? { rebuildFromParent: true } : {})
       });
       checkRun(run);
-      validatePlan(plan, expected);
+      validatePlan(plan, expected, run);
       if (plan.status === 'noop') {
         if (plan.warning) throw new Error(plan.warning.message);
         const detail = 'No older exchanges are eligible. Nothing was sent.';
@@ -355,13 +374,21 @@
         throw new Error('The rebuild plan must start at the first archive message with empty memory.');
       }
       const estimate = Math.ceil((plan.coverageEnd - start) / plan.nextBatch.messages.length);
-      if (run.rebuild || estimate > 1 || replanning || plan.willPruneCheckpoint) {
+      const preview = run.settings ? preferences.describePreview(plan, providerInfo().name, run.sessionTitle) : '';
+      if (
+        run.rebuild ||
+        estimate > 1 ||
+        replanning ||
+        plan.willPruneCheckpoint ||
+        plan.preview?.overflow ||
+        (run.settings && (run.review || run.settings.preset !== 'balanced' || run.settings.focus))
+      ) {
         const notice = replanning ? 'The archive changed. A new plan is ready. ' : '';
         const purpose = run.rebuild ? 'Rebuild from original archive. ' : '';
         const retention = plan.retentionNotice ? ` ${plan.retentionNotice}` : '';
         if (
           !confirmRun(
-            `${notice}${purpose}Send messages ${start + 1}–${plan.coverageEnd} and cumulative memory to ${providerInfo().name} in about ${estimate} ${estimate === 1 ? 'request' : 'requests'}?${retention}`
+            `${notice}${purpose}Send messages ${start + 1}–${plan.coverageEnd} and cumulative memory to ${providerInfo().name} in about ${estimate} ${estimate === 1 ? 'request' : 'requests'}?${retention}${preview ? `\n\n${preview}` : ''}`
           )
         )
           throw cancellationError();
@@ -372,13 +399,15 @@
           throw new Error('The active Local Chat session changed during confirmation.');
       }
 
+      const quickPreview =
+        run.settings?.preset === 'balanced' && !run.settings.focus ? preview.replaceAll('\n\n', ' · ') : '';
       let batchNumber = 0;
       let payload;
       while (true) {
         checkRun(run);
         expected.requestId = plan.requestId;
         expected.progress = `Batch ${++batchNumber} · Messages ${plan.nextBatch.startIndex + 1}–${plan.nextBatch.endNumber} of ${plan.coverageEnd}`;
-        setState('sending-request', expected);
+        setState('sending-request', { ...expected, detail: batchNumber === 1 ? quickPreview : '' });
         await sendCompactionRequest(expected, run, plan);
         checkRun(run);
         setState('waiting-response', expected);
@@ -395,7 +424,7 @@
         if (plan.nextBatch.endNumber === plan.coverageEnd) break;
         const next = await sendCheckedRuntimeMessage('NEXT_LOCAL_CHAT_COMPACTION', payload);
         checkRun(run);
-        validatePlan(next.plan, expected, plan);
+        validatePlan(next.plan, expected, run, plan);
         plan = next.plan;
       }
       setState('persisting', expected);
@@ -440,6 +469,14 @@
         pageIdentity: currentPageIdentity(),
         document: currentDocument()
       };
+      run.sessionTitle = target.sessionTitle || 'Selected local chat';
+      if (loadPreferences || run.override !== undefined) {
+        setState('loading-source', run.expected);
+        const choice = run.override ?? (await loadPreferences());
+        run.settings = preferences.resolvePreferences(choice);
+        run.providerBudget = preferences.normalizeProviderBudget(await getProviderBudget());
+        checkRun(run);
+      }
       try {
         return await executePlan(run, false);
       } catch (error) {
@@ -450,12 +487,12 @@
       }
     }
 
-    function startCompaction({ fresh = false, rebuild = false } = {}) {
+    function startCompaction({ fresh = false, rebuild = false, preferences: override, review = false } = {}) {
       if (activePromise || RUNNING_PHASES.has(state.phase)) {
         return Promise.reject(new Error('A compaction is already in progress.'));
       }
 
-      const run = { cancelled: false, fresh, rebuild };
+      const run = { cancelled: false, fresh, rebuild, override, review };
       activeRun = run;
       activePromise = runCompaction(run)
         .catch((error) => {

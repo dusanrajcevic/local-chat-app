@@ -116,6 +116,8 @@ function createHarness(options = {}) {
       currentPageIdentity: () => pageIdentity,
       checkComposer: options.checkComposer || (() => {}),
       confirmRun: options.confirmRun,
+      loadPreferences: options.loadPreferences,
+      getProviderBudget: options.getProviderBudget,
       currentDocument: options.currentDocument,
       insertPrompt: async (text) => {
         composerText = text;
@@ -843,4 +845,72 @@ test('cancelling a multi-batch archive rebuild while staging prevents later send
   assert.equal((await pending).cancelled, true);
   assert.equal(h.prompts.length, 1);
   assert.ok(!h.runtimeMessages.some(({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION'));
+});
+
+test('guided Compact & Continue reuses the frozen configuration after a conflict and reconfirms', async () => {
+  const { resolvePreferences } = require('../browser-extension/compaction-preferences');
+  const override = { preset: 'research', focus: 'Preserve exact URLs.\nΔ' };
+  const expected = resolvePreferences(override);
+  const preview = { start: 1, end: 2, requestCount: 1, beforeTokens: 9000, afterTokens: 4000 };
+  const estimates = { promptTokens: 550, outputTargetTokens: 3000, inputTokenLimit: 10000, retainedMessages: 1 };
+  let budgetReads = 0;
+  let planCount = 0;
+  let putCount = 0;
+  const notices = [];
+  const harness = createHarness({
+    loadPreferences: () => assert.fail('The explicit override takes precedence over saved defaults'),
+    getProviderBudget: () => (++budgetReads === 1 ? 10000 : 5000),
+    confirmRun: (message) => {
+      notices.push(message);
+      return true;
+    },
+    runtime: ({ type, payload }) => {
+      if (type === 'PLAN_LOCAL_CHAT_COMPACTION') {
+        planCount++;
+        assert.deepEqual(payload.preferences, expected);
+        assert.equal(payload.providerBudget, 10000);
+        return {
+          ok: true,
+          plan: planFor(payload.requestId, {
+            settings: expected,
+            providerBudget: 10000,
+            summaryTargetTokens: 3000,
+            preview,
+            estimates
+          })
+        };
+      }
+      if (type === 'UPSERT_LOCAL_CHAT_COMPACTION' && ++putCount === 1) {
+        override.focus = 'Wrong conversation';
+        override.preset = 'aggressive';
+        return { ok: false, action: 'replan', error: 'Compaction base changed.' };
+      }
+      return null;
+    }
+  });
+
+  const result = await harness.workflow.startCompaction({ fresh: true, preferences: override });
+  assert.equal(result.ok, true);
+  assert.equal(budgetReads, 1);
+  assert.equal(planCount, 2);
+  assert.equal(notices.length, 2);
+  assert.match(notices[1], /archive changed[\s\S]*Preserve exact URLs/i);
+  assert.equal(harness.prompts.length, 2);
+  for (const prompt of harness.prompts) {
+    assert.match(prompt, /Preserve exact URLs/);
+    assert.doesNotMatch(prompt, /Wrong conversation/);
+  }
+  assert.equal(
+    harness.runtimeMessages.some(({ type }) => type === 'SET_ACTIVE_LOCAL_CHAT_SESSION'),
+    false
+  );
+});
+
+test('a modified or outdated configured plan cannot reach the provider', async () => {
+  const harness = createHarness({
+    loadPreferences: () => ({ preset: 'detailed' }),
+    plan: planFor('compact:req:workflow-001')
+  });
+  await assert.rejects(harness.workflow.startCompaction(), /settings did not match/);
+  assert.equal(harness.sent, false);
 });

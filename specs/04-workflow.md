@@ -14,6 +14,8 @@ Wire Compact to v2 using `browser-extension/background.js`, `content-compaction-
 4. For multiple batches stage intermediate validated summaries without replacing the live child. Extend the plan service with a next-batch operation tracking cumulative coverage and validating each response. Keep the initial cutoff fixed. Reject stalled progress, expired plans and size overruns. Commit once at the end.
 5. Show loading, batch progress, validation, saving and completion. Cancel safely before commit, abandon staged work on navigation or session change, and avoid stealing activation during persistence. Retry uncertain PUTs with the same ID. Replan stale inputs. Never resend after uncertain provider delivery without user action.
 
+[Spec 10](10-preferences.md) adds an optional escaped focus block to the same shared V2 prompt. A conflict replan uses the original effective settings and requires confirmation before resending.
+
 ## Acceptance
 
 - Assert the second compaction excludes previously covered text and the retained tail. No-op sends nothing. Failed batch two leaves old memory and messages intact. Test cancellation, busy composer, duplicate clicks, reload, stale replies and concurrent tabs.

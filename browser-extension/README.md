@@ -66,6 +66,25 @@ When a continuation contains pins, Load past and Compact & Continue show the exa
 
 If a provider tab navigates while a restored draft is still in the composer, Local Chat blocks submission and keeps the draft available. Clear the textbox and use **Load past conversations** again for the intended conversation. An empty input event keeps the unconfirmed draft recognizable in that tab for up to 60 seconds if the provider restores it. Local Chat recognizes edited continuations from the original export header and boundaries, or from the intact labeled pin section. A genuinely new draft can still be submitted after clearing. Before inserting pinned context, Local Chat checks the current provider or model window and reply reserve again after validating the export. The context meter picks up pin edits from other windows on its next sidebar refresh, including in the compacted view.
 
+### Compaction settings
+
+Open **Compaction settings** from the gear in the Local Chat sidebar header. Choose a preset and optionally enter a one-run focus, such as “Preserve all database schema decisions” or “Keep sources and areas of uncertainty.” **Preview** calculates coverage, provider requests, approximate before/after working context, retained messages and budget warnings locally. **Review & run** replans for the current archive and shows the destination, range and guidance before a provider request. Choose Compact, Compact & Continue or Rebuild from original archive in the same dialog. Quick Balanced compaction remains available in the sidebar.
+
+| Preset      | Summary target | Recent-history target | Priorities                                                                   |
+| ----------- | -------------: | --------------------: | ---------------------------------------------------------------------------- |
+| Balanced    |          3,000 |                 8,000 | General-purpose objectives, decisions, corrections and unresolved work       |
+| Programming |          3,000 |                 8,000 | Exact paths, identifiers, dependencies, attempted fixes and verified results |
+| Research    |          3,000 |                 8,000 | Sources, citations, conflicting claims, findings and uncertainty             |
+| Detailed    |          4,000 |                16,000 | More retained exchanges and room for nuance                                  |
+| Aggressive  |          2,000 |                 2,000 | Essential objectives, constraints, decisions, corrections and open work      |
+| Custom      |    2,000–4,000 |              0–16,000 | User-selected targets and optional one-run focus                             |
+
+Targets are estimated tokens. The newest complete exchange stays local even above the recent-history target. Summary capacity is reserved inside the request limit, which is at most 128,000 estimated tokens and is lowered by a smaller configured provider/model window after reply reserve. If a complete exchange and the selected output target cannot fit, choose a smaller target, shorten the focus, or review the window in Context settings. The result preview includes retained messages, continuation framing and resolved pins. Actual continuation size depends on the returned memory and any new messages.
+
+**Save defaults** writes the selected preset and numeric Custom targets to protected storage in this browser profile. They apply to future runs across tabs, providers and chats. **Restore defaults** selects Balanced in the dialog, and **Save defaults** applies it. Closing or pressing Escape discards unsaved changes. Focus is limited to 2,000 UTF-16 code units, supports multiline Unicode, and is scoped to the selected local and provider conversation in this tab. It is sent to the named provider only as part of a confirmed compaction request. Each run keeps its initial settings across batches and asks again before a conflict retry. Editing preferences makes no provider request.
+
+Changing the preset or focus cannot recover information omitted from prior summaries. Use **Rebuild from original archive** to reconsider older messages with the new priorities.
+
 ### Rebuild from original archive
 
 Select the local chat and choose **Rebuild from original archive** in the sidebar. Confirm the provider, message range and estimated request count even for a single batch. The first request uses no prior memory. Each later batch carries only the validated memory from the preceding batch and the next bounded range. If a conflict requires a fresh plan, approve that plan before any requests are resent. Cancel before saving to keep the last committed memory. Any requests already sent stay in the provider conversation.

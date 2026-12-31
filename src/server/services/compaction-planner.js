@@ -21,6 +21,13 @@
  */
 
 const {
+  MAX_REQUEST_TOKENS,
+  PRESETS,
+  MIN_SUMMARY_TOKENS,
+  MAX_SUMMARY_TOKENS
+} = require('../../../browser-extension/compaction-preferences');
+
+const {
   buildCompactionPromptV2,
   normalizeRequestId,
   serializeCompactionMessageBatchForPromptV2,
@@ -41,11 +48,11 @@ const DEFAULT_COMPACTION_INSTRUCTIONS = [
 ].join('\n');
 
 const DEFAULT_PLANNER_CONFIG = Object.freeze({
-  inputTokenLimit: 128_000,
-  retainTokens: 8_000,
-  summaryTargetTokens: 3_000,
-  summaryTargetMinTokens: 2_000,
-  summaryTargetMaxTokens: 4_000,
+  inputTokenLimit: MAX_REQUEST_TOKENS,
+  retainTokens: PRESETS.balanced.retainTokens,
+  summaryTargetTokens: PRESETS.balanced.summaryTargetTokens,
+  summaryTargetMinTokens: MIN_SUMMARY_TOKENS,
+  summaryTargetMaxTokens: MAX_SUMMARY_TOKENS,
   instructions: DEFAULT_COMPACTION_INSTRUCTIONS
 });
 
@@ -304,6 +311,7 @@ function planCompaction(messages, options = {}) {
     if (!promptBaseBytesByTarget.has(key)) {
       const sentinelPrompt = buildCompactionPromptV2({
         requestId,
+        settings: options.settings,
         previousMemory,
         messages: [PROMPT_BASE_SENTINEL],
         ...(key > 0 ? { summaryTargetTokens: key } : {})
@@ -329,6 +337,9 @@ function planCompaction(messages, options = {}) {
       return { target: null, failure: 'required_exchange_too_large', requiredPromptTokens: zeroPromptTokens };
     }
     if (desiredSummaryTarget <= 0) {
+      return { target: null, failure: 'insufficient_output_budget', requiredPromptTokens: zeroPromptTokens };
+    }
+    if (options.settings) {
       return { target: null, failure: 'insufficient_output_budget', requiredPromptTokens: zeroPromptTokens };
     }
     let target = Math.min(desiredSummaryTarget, config.inputTokenLimit - zeroPromptTokens);
@@ -455,9 +466,9 @@ function planCompaction(messages, options = {}) {
         : {
             code: 'insufficient_output_budget',
             message:
-              `The next required exchange (${exchangeDescription}) leaves no positive summary output space within ` +
+              `The next required exchange (${exchangeDescription}) leaves insufficient summary output space within ` +
               `the compaction input budget of ${config.inputTokenLimit} tokens. Increase the input budget, shorten ` +
-              'the previous summary, or reduce the exchange size so the summary can be generated.',
+              'the previous summary, reduce the exchange size, or choose a smaller summary target or shorter focus.',
             suggestion: 'Increase the input token budget or shorten the previous summary to reserve output space.',
             exchangeMessageIds,
             requiredPromptTokens,

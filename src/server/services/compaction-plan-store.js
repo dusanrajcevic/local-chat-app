@@ -11,6 +11,7 @@ function configuredTtlMs() {
 function pruneStale(now) {
   for (const [planId, plan] of plans) {
     if (plan.expiresAtMs + 60 * 60 * 1000 <= now) plans.delete(planId);
+    else if (plan.expiresAtMs <= now) plan.planning = undefined;
   }
 }
 
@@ -23,6 +24,7 @@ function createCompactionPlan({
   childDateDir,
   snapshot,
   plannedDigest,
+  planning,
   coverageEnd,
   summaryTargetTokens,
   activeSessionId,
@@ -45,6 +47,7 @@ function createCompactionPlan({
     snapshot: snapshot ? JSON.parse(JSON.stringify(snapshot)) : null,
     plannedDigest: plannedDigest || null,
     status: snapshot ? 'ready' : 'noop',
+    planning,
     coverageEnd,
     summaryTargetTokens,
     activeSessionId,

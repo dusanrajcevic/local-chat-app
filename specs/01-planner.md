@@ -13,6 +13,8 @@ Add a pure planner under `src/server/services/` and synthetic fixtures in `test/
 3. Skip the verified prefix. Split older eligible exchanges into chronological batches within the configured input budget including the previous summary. Target 2,000–4,000 summary tokens, capped by available space. Recalculate after each provider result. Never truncate a turn silently.
 4. Return a no-op if nothing is eligible, and an actionable size warning if even one required exchange cannot fit. Never advance coverage on either outcome.
 
+[Spec 10](10-preferences.md) adds explicit preset targets. Configured plans require the selected summary reservation to fit every batch and explain insufficient capacity. Callers that omit preferences keep adaptive legacy planning.
+
 ## Acceptance
 
 - With a fixture budget retaining 20 messages in 200 paired messages, cover 1–180. After 100 appends, feed the previous summary plus 181–280 and retain 281–300. Repeating immediately does no work.

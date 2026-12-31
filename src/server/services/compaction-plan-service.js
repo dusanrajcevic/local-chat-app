@@ -1,3 +1,10 @@
+const {
+  MAX_REQUEST_TOKENS,
+  resolvePreferences,
+  normalizeProviderBudget
+} = require('../../../browser-extension/compaction-preferences');
+const { estimatePlannedContinuation, DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS } = require('./export-service');
+const { measureWorkingContext } = require('./context-estimate-service');
 const { randomUUID } = require('node:crypto');
 const { appError } = require('../errors');
 const { computeCoveredMessagesDigest, createCompactionSnapshot } = require('./compaction-contract');
@@ -16,6 +23,24 @@ const {
   withMutationConsistency,
   resolveCompactionRelationship
 } = require('../storage/mutation-coordinator');
+
+function compactionPlanningOptions(preferences, budget) {
+  try {
+    const settings = preferences === undefined ? undefined : resolvePreferences(preferences);
+    const providerBudget = normalizeProviderBudget(budget);
+    return {
+      settings,
+      providerBudget,
+      config: {
+        summaryTargetTokens: settings?.summaryTargetTokens,
+        retainTokens: settings?.retainTokens,
+        inputTokenLimit: Math.min(MAX_REQUEST_TOKENS, providerBudget ?? MAX_REQUEST_TOKENS)
+      }
+    };
+  } catch (error) {
+    throw appError(400, error.message);
+  }
+}
 
 function cloneMessages(messages) {
   return messages.map((message) => ({ ...message }));
@@ -57,11 +82,45 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       rebuildRequired = true;
     }
 
+    const planning = compactionPlanningOptions(options.preferences, options.providerBudget);
     const requestId = options.requestId ?? `handoff:req:${randomUUID()}`;
     const result = planCompaction(messages, {
       requestId,
-      ...(boundary ? { boundary } : {})
+      ...planning,
+      boundary
     });
+
+    const workingContext = measureWorkingContext(child?.id === sessionId ? child : parent, parent);
+    const beforeTokens = workingContext.estimatedTokens;
+    const { afterTokens, pinTokens } =
+      result.status === 'ready'
+        ? estimatePlannedContinuation(parent, result.retainedRange, result.estimates.outputTargetTokens)
+        : { afterTokens: beforeTokens, pinTokens: 0 };
+    const continuationBudget = planning.providerBudget ?? DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS;
+    const overflow = afterTokens > continuationBudget;
+    const preview = {
+      beforeTokens,
+      afterTokens,
+      pinTokens,
+      overflow,
+      continuationBudget,
+      start: result.batch?.startIndex + 1 || null,
+      end: result.status === 'ready' ? result.retainedRange.startIndex : null,
+      requestCount: result.batch ? Math.ceil(result.estimates.eligibleMessages / result.batch.messages.length) : 0
+    };
+    if (options.previewOnly) {
+      return {
+        protocolVersion: 2,
+        settings: planning.settings,
+        providerBudget: planning.providerBudget,
+        status: result.status,
+        reason: result.reason,
+        warning: result.warning,
+        rebuildRequired,
+        estimates: result.estimates,
+        preview
+      };
+    }
 
     if (result.status !== 'ready') {
       const noopPlan = createCompactionPlan({
@@ -84,6 +143,9 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
         expiresAt: noopPlan.expiresAt,
         parentSessionId: parent.id,
         status: result.status,
+        settings: planning.settings,
+        providerBudget: planning.providerBudget,
+        preview,
         reason: result.reason,
         warning: result.warning,
         estimates: result.estimates,
@@ -114,6 +176,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       snapshot,
       plannedDigest,
       coverageEnd: result.retainedRange.startIndex,
+      planning,
       summaryTargetTokens: result.estimates.outputTargetTokens,
       activeSessionId: options.activeSessionId,
       allowLegacyConflict: Boolean(options.rebuildFromParent),
@@ -123,6 +186,7 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
 
     return {
       ...readyBatch(plan, result),
+      preview,
       retentionNotice: RETENTION_NOTICE,
       willPruneCheckpoint: (child?.checkpoints?.length ?? 0) >= CHECKPOINT_LIMIT
     };
@@ -144,6 +208,8 @@ function readyBatch(plan, result) {
     nextBatch: { ...result.batch, messages: cloneMessages(result.batch.messages) },
     coverageEnd: plan.coverageEnd,
     summaryTargetTokens: plan.summaryTargetTokens,
+    settings: plan.planning?.settings,
+    providerBudget: plan.planning?.providerBudget,
     rebuildRequired: plan.rebuildRequired
   };
 }
@@ -161,6 +227,7 @@ async function nextCompactionBatch(sessionId, request) {
     const requestId = `handoff:req:${randomUUID()}`;
     const result = planCompaction(messages, {
       requestId,
+      ...plan.planning,
       boundary: {
         throughMessageId: snapshot.lastCoveredMessageId,
         sourceMessageCount: covered,
@@ -188,4 +255,4 @@ async function nextCompactionBatch(sessionId, request) {
   });
 }
 
-module.exports = { createCompactionPlanForSession, nextCompactionBatch };
+module.exports = { compactionPlanningOptions, createCompactionPlanForSession, nextCompactionBatch };

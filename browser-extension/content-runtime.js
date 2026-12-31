@@ -819,6 +819,7 @@
             `#${LOAD_PAST_MODAL_ID}`,
             '#local-chat-context-budget-modal',
             '#local-chat-context-settings-modal',
+            '#local-chat-compaction-preferences-modal',
             '#local-chat-save-toast'
           ].join(',')
         )

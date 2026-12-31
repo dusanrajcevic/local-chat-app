@@ -228,3 +228,64 @@ test('observed tail estimates count only messages after the anchor in the archiv
   assert.equal(missing.observedTail.anchorFound, false);
   assert.equal(missing.observedTail.appendedMessageCount, 0);
 });
+
+test('local preview and meter account for pins and subsequent batches keep the exact run configuration', async () => {
+  const { advanceSessionCompaction, mutatePinnedMemory } = require('../src/server/services/session-service');
+  const { compactionPlanningOptions } = require('../src/server/services/compaction-plan-service');
+  const { estimateTokens } = require('../src/server/services/compaction-planner');
+  const { buildCompactionPromptV2 } = require('../browser-extension/compaction-prompt-v2');
+  const parent = await createConversation('Frozen settings', 8, () => 'a'.repeat(6200));
+  await mutatePinnedMemory(parent.id, { action: 'create', revision: 0, text: 'Pinned context. '.repeat(1000) });
+  const preferences = {
+    preset: 'custom',
+    summaryTargetTokens: 2400,
+    retainTokens: 5000,
+    focus: 'Record exact URLs.\nΔ'
+  };
+  const options = {
+    preferences,
+    providerBudget: 8500,
+    providerKey: 'chatgpt',
+    requestId: nextRequestId('preferences')
+  };
+  const preview = await planSessionCompaction(parent.id, { ...options, previewOnly: true });
+  assert.equal(preview.planId, undefined);
+  assert.equal(preview.nextBatch, undefined);
+  const estimate = await estimateSessionContext(parent.id, {
+    planning: compactionPlanningOptions({ ...preferences, focus: '' }, options.providerBudget)
+  });
+  assert.equal(estimate.compaction.afterTokens, preview.preview.afterTokens);
+  assert.equal(estimate.compaction.retainedMessages, preview.estimates.retainedMessages);
+  assert.equal(estimate.compaction.overflow, preview.preview.overflow);
+  assert.ok(preview.preview.pinTokens > 0);
+  assert.ok(preview.preview.overflow);
+  const plan = await planSessionCompaction(parent.id, options);
+  assert.ok(plan.coverageEnd > plan.nextBatch.endNumber);
+  const request = {
+    providerKey: options.providerKey,
+    planId: plan.planId,
+    requestId: plan.requestId,
+    memory: memoryFixture('Frozen run')
+  };
+  await assert.rejects(advanceSessionCompaction(parent.id, { ...request, preferences: { preset: 'aggressive' } }), {
+    status: 400
+  });
+  preferences.focus = 'A different run';
+  preferences.summaryTargetTokens = 2000;
+  const next = await advanceSessionCompaction(parent.id, request);
+  assert.deepEqual(next.settings, plan.settings);
+  assert.equal(next.summaryTargetTokens, 2400);
+  assert.equal(next.providerBudget, plan.providerBudget);
+  assert.equal(next.coverageEnd, plan.coverageEnd);
+  const prompt = buildCompactionPromptV2({
+    messages: next.nextBatch.messages,
+    requestId: next.requestId,
+    summaryTargetTokens: next.summaryTargetTokens,
+    previousMemory: next.previousMemory,
+    settings: next.settings
+  });
+  assert.equal(next.estimates.promptTokens, estimateTokens(prompt));
+  assert.doesNotMatch(prompt, /A different run|Pinned context/);
+  assert.equal((await planSessionCompaction(parent.id, { providerKey: 'chatgpt' })).settings, undefined);
+  await assert.rejects(planSessionCompaction(parent.id, { preferences: { preset: 'custom' } }), { status: 400 });
+});

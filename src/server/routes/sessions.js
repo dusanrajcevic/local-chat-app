@@ -1,6 +1,7 @@
 const { requireJsonObjectBody } = require('../middleware/request-body');
 const { asyncRoute } = require('./helpers');
 const { searchResponse } = require('../services/search-service');
+const { compactionPlanningOptions } = require('../services/compaction-plan-service');
 const { estimateSessionContext } = require('../services/context-estimate-service');
 const { collectionRevision } = require('../storage/session-store');
 const {
@@ -109,7 +110,7 @@ function registerSessionRoutes(app) {
     '/api/sessions/:sessionId/compaction/plan',
     requireJsonObjectBody,
     asyncRoute(async (req, res) => {
-      res.json(await planSessionCompaction(req.params.sessionId, req.body));
+      res.set('Cache-Control', 'no-store').json(await planSessionCompaction(req.params.sessionId, req.body));
     })
   );
 
@@ -117,7 +118,7 @@ function registerSessionRoutes(app) {
     '/api/sessions/:sessionId/compaction/next',
     requireJsonObjectBody,
     asyncRoute(async (req, res) => {
-      res.json(await advanceSessionCompaction(req.params.sessionId, req.body));
+      res.set('Cache-Control', 'no-store').json(await advanceSessionCompaction(req.params.sessionId, req.body));
     })
   );
 
@@ -200,9 +201,19 @@ function registerSessionRoutes(app) {
   app.get(
     '/api/sessions/:sessionId/context-estimate',
     asyncRoute(async (req, res) => {
+      const { anchorMessageId, preset, summaryTargetTokens, retainTokens, providerBudget } = req.query;
+      const tokenCount = (value) => (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN);
+      const preferences =
+        preset === undefined
+          ? undefined
+          : { preset, summaryTargetTokens: tokenCount(summaryTargetTokens), retainTokens: tokenCount(retainTokens) };
       res.json(
         await estimateSessionContext(req.params.sessionId, {
-          anchorMessageId: req.query.anchorMessageId
+          anchorMessageId,
+          planning: compactionPlanningOptions(
+            preferences,
+            providerBudget === undefined ? undefined : tokenCount(providerBudget)
+          )
         })
       );
     })

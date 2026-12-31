@@ -11,6 +11,11 @@
     throw new Error('LocalChatContextMeter must be loaded before content-sidebar.js');
   })();
 
+  const compactionPreferencesDialog =
+    typeof require === 'function'
+      ? require('./content-compaction-preferences')
+      : globalThis.LocalChatCompactionPreferencesDialog;
+
   const DEFAULTS = Object.freeze({
     localPinSelectInteractionMs: 2500,
     localSidebarRefreshMs: 5000,
@@ -95,6 +100,7 @@
     let pendingLoadTimer = null;
     let localPinSelectInteractionUntil = 0;
     let contextSettings = LocalChatContextMeter.normalizeContextSettings();
+    let preferencesDialog;
     let contextSettingsLoaded = false;
     let contextSettingsLoadPromise = null;
     let contextEstimateState = {
@@ -287,7 +293,7 @@
       if (element === document.body || element === document.documentElement) return false;
       if (
         element.closest?.(
-          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}`
+          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
         )
       )
         return false;
@@ -373,7 +379,7 @@
         if (!element || !isVisibleElement(element)) return false;
         if (
           element.closest?.(
-            `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}`
+            `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
           )
         )
           return false;
@@ -487,7 +493,7 @@
       if (element === root || element.hasAttribute?.(LOCAL_SIDEBAR_MARKER)) return -1;
       if (
         element.closest?.(
-          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}`
+          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
         )
       )
         return -1;
@@ -765,7 +771,7 @@
           tone: 'progress',
           buttonLabel: 'Sending…',
           title: 'Sending compaction request',
-          detail: `${state.progress} · Sending to ${providerName}.`
+          detail: state.detail || `${state.progress} · Sending to ${providerName}.`
         };
       }
       if (phase === 'waiting-response') {
@@ -947,6 +953,8 @@
       contextSettingsLoaded = true;
       contextSettingsLoadPromise = null;
       contextEstimateCacheKey = '';
+      contextEstimateSeq++;
+      scheduleContextEstimateRefresh();
       applyContextEvaluation();
       refreshContextUi();
       return true;
@@ -1361,7 +1369,7 @@
             compactionInfo.beforeTokens > 0
               ? Math.round((compactionInfo.reductionTokens / compactionInfo.beforeTokens) * 100)
               : 0;
-          compactionLine = `Compaction estimate: ~${fmt(compactionInfo.beforeTokens)} → ~${fmt(compactionInfo.afterTokens)} est. tokens (saves ~${fmt(compactionInfo.reductionTokens)} est., ${reductionPercent}% reduction) · retains ${retained} messages.${compactionInfo.rebuildRequired ? ' Rebuild required.' : ''}`;
+          compactionLine = `Compaction estimate: ~${fmt(compactionInfo.beforeTokens)} → ~${fmt(compactionInfo.afterTokens)} est. tokens (saves ~${fmt(compactionInfo.reductionTokens)} est., ${reductionPercent}% reduction) · retains ${retained} messages.${compactionInfo.rebuildRequired ? ' Rebuild required.' : ''}${compactionInfo.overflow ? ' Continuation may exceed the context budget.' : ''}`;
         } else if (compactionInfo.reason === 'no_eligible_messages') {
           compactionLine = `Compaction estimate: no older exchanges eligible · retains ${retained} messages.`;
         } else if (compactionInfo.warning) {
@@ -1437,7 +1445,58 @@
       return contextMetadataKeyFor(sessionId, providerKey, conversationFacet) === expectedMetadataKey;
     }
 
+    async function getContinuationBudget() {
+      await loadContextSettings();
+      const provider = providerInfo();
+      const { window } = LocalChatContextMeter.resolveContextWindow(
+        contextSettings,
+        provider.key,
+        getProviderModel(provider)
+      );
+      return window
+        ? Math.max(1, Math.floor((window * (100 - contextSettings.thresholds.reservePercent)) / 100))
+        : null;
+    }
+
+    function compactionScopeKey() {
+      const provider = providerInfo();
+      return JSON.stringify([
+        provider.key,
+        currentProviderConversation().facet,
+        location.href,
+        currentLocalChatTarget()?.sessionId,
+        getProviderModel(provider),
+        contextSettings.providers[provider.key]?.activeModel
+      ]);
+    }
+
+    async function openCompactionPreferences() {
+      const target = currentLocalChatTarget();
+      const page = location.href;
+      await loadContextSettings();
+      if (page !== location.href || target?.sessionId !== currentLocalChatTarget()?.sessionId) return;
+      const provider = providerInfo();
+      preferencesDialog =
+        compactionPreferencesDialog.open({
+          send: contextBackgroundMessage,
+          scope: { ...target, key: compactionScopeKey(), providerKey: provider.key, providerName: provider.name },
+          getScopeKey: compactionScopeKey,
+          getBudget: getContinuationBudget,
+          supportsFresh: supportsFreshChat(),
+          start: (options) => {
+            if (isCompactionRunning() || isFreshChatRunning()) {
+              showToast('A compaction is already in progress.', true);
+              return;
+            }
+            Promise.resolve(options.fresh ? startFreshChat(options) : startCompaction(options)).catch(() => {});
+          },
+          onSave: () => refreshContextEstimate({ force: true }).catch(() => {}),
+          focusFallback: () => document.querySelector('[data-local-sidebar-compaction-preferences]')
+        }) || preferencesDialog;
+    }
+
     async function refreshContextEstimate({ force = false } = {}) {
+      preferencesDialog?.checkScope();
       const seq = ++contextEstimateSeq;
       if (!activeContextSessionId()) {
         contextEstimateState = {
@@ -1533,9 +1592,17 @@
 
       try {
         if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
+        const providerBudget = await getContinuationBudget();
+        if (seq !== contextEstimateSeq || !isCurrentContextConversation(providerKey, sessionId, identity))
+          return contextEstimateState;
         const response = await chromeApi.runtime.sendMessage({
           type: 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE',
-          payload: { sessionId, ...(anchorMessageId ? { anchorMessageId } : {}) }
+          payload: {
+            sessionId,
+            ...(anchorMessageId ? { anchorMessageId } : {}),
+            useCompactionPreferences: true,
+            providerBudget
+          }
         });
         if (seq !== contextEstimateSeq) return contextEstimateState;
         if (!isCurrentContextConversation(providerKey, sessionId, identity)) {
@@ -1860,6 +1927,8 @@
         ];
       if (element.matches('[data-local-sidebar-context-details]')) return ['[data-local-sidebar-context-details]'];
       if (element.matches('[data-local-sidebar-context-settings]')) return ['[data-local-sidebar-context-settings]'];
+      if (element.matches('[data-local-sidebar-compaction-preferences]'))
+        return ['[data-local-sidebar-compaction-preferences]'];
       if (element.matches('[data-local-sidebar-refresh]')) return ['[data-local-sidebar-refresh]'];
       if (element.matches('[data-local-sidebar-pin-select]')) {
         const sessionId = element.getAttribute('data-local-sidebar-session-id') || '';
@@ -1963,7 +2032,10 @@
         <div class="local-chat-sidebar-eyebrow">Local Chat</div>
         <div class="local-chat-sidebar-heading">Folders & chats</div>
       </div>
-      <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-refresh title="Refresh local folders and chats">↻</button>
+      <div class="local-chat-sidebar-section-actions">
+        <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-compaction-preferences aria-label="Compaction settings" title="Compaction settings">⚙</button>
+        <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-refresh title="Refresh local folders and chats">↻</button>
+      </div>
     </div>
     ${localSidebarError ? `<div class="local-chat-sidebar-error">${escapeHtml(localSidebarError)}</div>` : ''}
     ${renderContextMeter()}
@@ -2751,6 +2823,13 @@
         return;
       }
 
+      if (event.target?.closest?.('[data-local-sidebar-compaction-preferences]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        openCompactionPreferences();
+        return;
+      }
+
       const contextSettingsButton = event.target?.closest?.('[data-local-sidebar-context-settings]');
       if (contextSettingsButton) {
         event.preventDefault();
@@ -2894,6 +2973,8 @@
     }
 
     function resetForTest() {
+      preferencesDialog?.close();
+      preferencesDialog = null;
       localSidebarSelectedFolderId = null;
       localSidebarLastFetchAt = 0;
       localSidebarRefreshPromise = null;
@@ -2933,6 +3014,9 @@
     const contextSettingsMessageListener = (message) => {
       if (message?.type === 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED') {
         applyContextSettingsUpdate(message.payload?.settings);
+      }
+      if (message?.type === 'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED') {
+        refreshContextEstimate({ force: true }).catch(() => {});
       }
       return false;
     };
@@ -2992,17 +3076,8 @@
       openContextSettingsDialog,
       loadContextSettings,
       getContextSettings: () => contextSettings,
-      getContinuationBudget: async () => {
-        await loadContextSettings();
-        const settings = contextSettings;
-        const provider = providerInfo();
-        const { window } = LocalChatContextMeter.resolveContextWindow(
-          settings,
-          provider.key,
-          getProviderModel(provider)
-        );
-        return window ? Math.max(1, Math.floor((window * (100 - settings.thresholds.reservePercent)) / 100)) : null;
-      },
+      openCompactionPreferences,
+      getContinuationBudget,
       getContextEstimateState: () => ({ ...contextEstimateState }),
       getData,
       setStateForTest,

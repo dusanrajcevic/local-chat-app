@@ -258,3 +258,30 @@ test('runtime routing exposes the metadata estimate bridge without touching prov
     false
   );
 });
+
+test('compaction defaults are explicit and private to extension-local storage', async () => {
+  const { local, sync } = installChromeStorage();
+  const key = 'localChatCompactionPreferences';
+  global.fetch = () => assert.fail('Editing settings must not fetch provider or local app endpoints');
+  assert.deepEqual((await background.getCompactionPreferences({ tab: { id: 1 } })).preferences, { preset: 'balanced' });
+  assert.equal(local.data[key], undefined);
+  await background.setCompactionPreferences(
+    {
+      preferences: { preset: 'custom', summaryTargetTokens: 2500, retainTokens: 1234, focus: 'do not store' }
+    },
+    { tab: { id: 1 } }
+  );
+  assert.deepEqual(local.data[key], { version: 1, preset: 'custom', summaryTargetTokens: 2500, retainTokens: 1234 });
+  assert.deepEqual((await background.getCompactionPreferences({ tab: { id: 2 } })).preferences, {
+    preset: 'custom',
+    summaryTargetTokens: 2500,
+    retainTokens: 1234
+  });
+  assert.equal(sync.data[key], undefined);
+  await assert.rejects(
+    background.setCompactionPreferences({ preferences: { preset: 'custom' } }, {}),
+    /Summary target/
+  );
+  await background.setCompactionPreferences({ preferences: { preset: 'balanced' } }, {});
+  assert.deepEqual(local.data[key], { version: 1, preset: 'balanced' });
+});
