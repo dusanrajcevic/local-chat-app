@@ -11,8 +11,13 @@ function words(text) {
 }
 
 function literalPattern(value, path) {
+  const literal = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  if (!path) return new RegExp(`(?<!${BOUNDARY})${literal}(?!${BOUNDARY})`, 'iu');
+
+  const pathCharacter = String.raw`[\p{L}\p{N}\p{M}_/\\+~-]`;
+  // A trailing period can be prose punctuation. A dotted extension is part of the filename.
   return new RegExp(
-    `(?<!${BOUNDARY})${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')}(?!${BOUNDARY})${path ? '(?![.\\/][\\p{L}\\p{N}_])' : ''}`,
+    String.raw`(?<!\.|\b[a-z]:|${pathCharacter})${literal}(?!${pathCharacter}|\.+${pathCharacter})`,
     'iu'
   );
 }

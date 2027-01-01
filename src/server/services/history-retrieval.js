@@ -11,13 +11,13 @@ const {
 } = require('./export-service');
 const { resolvePinnedMemory } = require('./pinned-memory');
 const { buildExcerpt, compareHistoryMatches, MAX_QUERY_LENGTH, rankHistory } = require('./history-ranking');
+const { isHistoricalProtocolTurn } = require('./history-protocol');
 
 const SELECTION_TTL_MS = 5 * 60_000;
 const MAX_SELECTIONS = 12;
 const MAX_REFERENCES = 1200;
 const HISTORICAL_HEADING = 'Quoted historical evidence (may have been corrected or superseded):';
 const PROVIDERS = new Set(['chatgpt', 'claude', 'gemini', 'deepseek']);
-const PROTOCOL_TURN = /^\s*<<<LOCAL_CHAT_(?:HANDOFF_(?:REQUEST|RESPONSE)_V[12]|COMPACTION_(?:REQUEST|RESPONSE)_V1)>>>/u;
 const references = new Map();
 
 function revision(value) {
@@ -115,7 +115,7 @@ async function retrieveHistory(sessionId, body, client) {
       !message.deletedAt &&
       !message.invalidatedAt &&
       (!request.provider || !message.providerKey || message.providerKey === request.provider) &&
-      !PROTOCOL_TURN.test(message.text) &&
+      !isHistoricalProtocolTurn(message.text) &&
       !(
         message.text.startsWith('Below is the context from a previous conversation.') &&
         message.text.includes(HISTORICAL_HEADING)

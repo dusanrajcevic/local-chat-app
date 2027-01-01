@@ -38,6 +38,77 @@ for (const [query, expected] of [
   });
 }
 
+for (const [query, nearMatches] of [
+  [
+    'src/api.js',
+    [
+      'other/src/api.js',
+      './src/api.js',
+      '../src/api.js',
+      'other\\src/api.js',
+      'src/api.js-old',
+      'src/api.js.bak',
+      'src/api.js..bak',
+      'src/api.js~',
+      'src/api.js+old',
+      'src/api.jsx',
+      'src/api.js/child',
+      'src/api.js_backup',
+      'src/api.js\\child'
+    ]
+  ],
+  ['./src/api.js', ['other/./src/api.js', './../src/api.js', './src/api.js.bak', './src/api.js-old']],
+  [
+    String.raw`src\api.js`,
+    [
+      String.raw`other\src\api.js`,
+      String.raw`C:src\api.js`,
+      String.raw`C:\src\api.js`,
+      String.raw`src\api.js-old`,
+      String.raw`src\api.js.bak`
+    ]
+  ],
+  ['src/équipe.js', ['autre/src/équipe.js', 'src/équipe.js-old', 'src/équipe.js.bak']]
+]) {
+  test(`path rank distinguishes exact and partial matches for ${query}`, () => {
+    const exact = [
+      `Use \`${query}\`.`,
+      `Open [the file](${query}), then continue.`,
+      `See **${query.toUpperCase()}**.`,
+      `Open (${query}).`,
+      `Stack trace: ${query}:42:3.`
+    ];
+    const candidates = [...exact, ...nearMatches].map((text, position) => ({ id: position, text }));
+    const ranked = rankHistory(candidates, query);
+    assert.deepEqual(
+      ranked.slice(0, 5).map(({ message }) => message.id),
+      [4, 3, 2, 1, 0]
+    );
+    assert.deepEqual(
+      ranked.filter(({ match }) => match.reason === 'Exact path').map(({ message }) => message.id),
+      [4, 3, 2, 1, 0]
+    );
+    assert.ok(ranked.some(({ message, match }) => message.id >= 5 && match.tier < ranked[0].match.tier));
+    assert.deepEqual(
+      rankHistory(candidates, `"${query}"`).map(({ message }) => message.id),
+      [4, 3, 2, 1, 0]
+    );
+  });
+}
+
+test('newer partial paths cannot evict the exact file from the bounded results', () => {
+  const candidates = [
+    { id: 'exact', text: 'Open src/api.js.' },
+    ...Array.from({ length: 16 }, (_, index) => ({ id: `near-${index}`, text: `folder-${index}/src/api.js-old` }))
+  ];
+  const ranked = rankHistory(candidates, 'src/api.js');
+  assert.equal(ranked.length, 12);
+  assert.deepEqual(
+    ranked.slice(0, 3).map(({ message }) => message.id),
+    ['exact', 'near-15', 'near-14']
+  );
+});
+
 test('excerpts preserve original whitespace and are Unicode-safe, bounded and anchored', () => {
   const text = '🔎'.repeat(1200) + '\n    npm run verify\n' + '語'.repeat(1200);
   const [{ match }] = rankHistory([{ id: 'a', text }], 'npm run verify');
@@ -124,6 +195,81 @@ function retrieval(id, options = {}) {
   const scope = { scopeId: randomUUID(), transfer: 'local-copy', ...options };
   return (action, args = {}, client = 'test') => retrieveHistory(id, { ...scope, action, ...args }, client);
 }
+
+test('retrieval excludes protocol envelopes from search and assembly while keeping literal discussions', async (t) => {
+  const protocol = require('../browser-extension/content-compaction');
+  const probe = 'protocol_fixture_probe';
+  const id = 'handoff:req:retrieval-envelope';
+  const responseV2 = [
+    protocol.RESPONSE_START_V2,
+    JSON.stringify({
+      protocol: protocol.COMPACTION_PROTOCOL,
+      version: 2,
+      requestId: id,
+      memory: memory(`${probe} "{quoted}" ${protocol.RESPONSE_START_V2} and ${protocol.RESPONSE_END_V2}`)
+    }),
+    protocol.RESPONSE_END_V2
+  ].join('\r\n');
+  const responseV1 = [
+    protocol.RESPONSE_START,
+    JSON.stringify({ protocol: protocol.COMPACTION_PROTOCOL, version: 1, requestId: id, handoffMessage: probe }),
+    protocol.RESPONSE_END
+  ].join('\n');
+  const legacyResponse = [
+    protocol.LEGACY_RESPONSE_START,
+    JSON.stringify({ protocol: 'local-chat-compaction', version: 1, requestId: id, compactedMessage: probe }),
+    protocol.LEGACY_RESPONSE_END
+  ].join('\n');
+  const internal = [
+    `  \`\`\`json\r\n${responseV2}\r\n\`\`\`  `,
+    `  Here is the response.\n\n${responseV1}\n\nDone.  `,
+    `Compact response: ${responseV1.replaceAll('\n', '')} followed by commentary.`,
+    `A second legacy response:\n${legacyResponse}`,
+    `Legacy handoff follows:\n~~~text\n${legacyResponse}\n~~~`,
+    `Request follows:\n\`\`\`text\n${protocol.buildCompactionPromptV2({
+      requestId: id,
+      messages: [{ sender: 'me', text: probe }]
+    })}\n\`\`\``,
+    `  Handoff request follows:\n${protocol.buildCompactionPrompt({ requestId: id, sourceConversation: probe })}`,
+    `Original request follows:\n${protocol.LEGACY_REQUEST_START}\nCreate a compact continuation context for the conversation up to this point.\n${probe}\n${protocol.LEGACY_REQUEST_END}`
+  ];
+  const ordinary = [
+    `What does \`${protocol.RESPONSE_START_V2}\` mean? ${probe}`,
+    `Example placeholders:\n\`\`\`text\n${protocol.RESPONSE_START_V2}\n<payload>\n${protocol.RESPONSE_END_V2}\n\`\`\`\n${probe}`,
+    `${protocol.RESPONSE_START_V2} is a literal delimiter in the documentation. ${probe}`,
+    `An isolated marker example:\n\`\`\`text\n${protocol.RESPONSE_START_V2}\n\`\`\`\n${probe}`,
+    `Example marker with no payload: ${protocol.LEGACY_REQUEST_START} ${probe}`,
+    `This example uses unrelated JSON:\n${protocol.RESPONSE_START_V2}\n{"example":"${probe}"}\n${protocol.RESPONSE_END_V2}`
+  ];
+  const parent = await sessions.createSession({ title: 'Protocol retrieval fixture' });
+  const messageIds = [];
+  for (const [index, text] of [...internal, ...ordinary, 'Newest turn '.repeat(600), 'Newest reply'].entries()) {
+    const { message } = await sessions.addMessage(parent.id, { sender: index % 2 ? 'bot' : 'me', text });
+    messageIds.push(message.id);
+  }
+  const child = await compact(parent.id, {
+    preferences: { preset: 'custom', summaryTargetTokens: 2000, retainTokens: 0 }
+  });
+  const storedChild = await sessions.readSession(child.id);
+  assert.equal(storedChild.compaction.snapshot.coveredMessageCount, internal.length + ordinary.length);
+  const request = retrieval(child.id);
+  const { results } = await request('search', { query: probe });
+  const expected = messageIds.slice(internal.length, internal.length + ordinary.length).reverse();
+  await t.test('search returns ordinary marker discussions only', () => {
+    assert.deepEqual(
+      results.map(({ id }) => id),
+      expected
+    );
+  });
+  await t.test('continuation preview and validation carry only ordinary excerpts', async () => {
+    const selections = results.map(({ token }) => token);
+    const preview = await request('preview', { selections });
+    assert.deepEqual(preview.context.retrieval.included, expected);
+    for (const id of messageIds.slice(0, internal.length)) assert.ok(!preview.text.includes(id));
+    const validated = await request('validate', { selections, handoff: preview.revision });
+    assert.equal(validated.text, preview.text);
+  });
+});
 
 test('scopes results by archive, verified prefix, provider, and canonical pin identity', async () => {
   const { parent, child, sources } = await archive();
