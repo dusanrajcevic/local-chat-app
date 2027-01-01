@@ -62,8 +62,18 @@ async function fixture(t) {
   );
   controller.installOutgoingPromptAutoSave();
   const inputEvent = () => input.dispatchEvent(new window.Event('input', { bubbles: true }));
-  const click = (type) => button.dispatchEvent(new window.MouseEvent(type, { bubbles: true, cancelable: true }));
-  const formSubmit = () => form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  function click(type, providerAction) {
+    if (providerAction) button.addEventListener(type, providerAction, { once: true });
+    button.dispatchEvent(new window.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1 }));
+  }
+  const formSubmit = (useSendButton = false) =>
+    form.dispatchEvent(
+      new window.SubmitEvent('submit', {
+        bubbles: true,
+        cancelable: true,
+        submitter: useSendButton ? button : null
+      })
+    );
   function turn(sender, text) {
     const node = document.createElement('article');
     node.dataset.sender = sender;
@@ -71,9 +81,12 @@ async function fixture(t) {
     transcript.append(node);
     return node;
   }
-  function submit(text, { duplicateEvents = false } = {}) {
+  function editDraft(text) {
     input.value = text;
     inputEvent();
+  }
+  function submit(text, { duplicateEvents = false, edit = true } = {}) {
+    if (edit) editDraft(text);
     if (duplicateEvents)
       input.dispatchEvent(
         new window.KeyboardEvent('keydown', {
@@ -105,6 +118,8 @@ async function fixture(t) {
     writes,
     settle,
     submit,
+    editDraft,
+    pointer: click,
     turn,
     formSubmit,
     target(id) {
@@ -320,5 +335,145 @@ test('generic pre-existing markup cannot hide the first structured reply', async
   assert.deepEqual(
     (await sessions.readSession(f.parent.id)).messages.map(({ text }) => text),
     ['First recognized prompt', 'First structured reply']
+  );
+});
+
+for (const { name, cancel, switchArchive, reenter } of [
+  {
+    name: 'cancelled press leaves an unchanged draft for the newly selected archive',
+    cancel: true,
+    switchArchive: true
+  },
+  {
+    name: 'cancelled press cannot claim a re-entered draft in another archive',
+    cancel: true,
+    switchArchive: true,
+    reenter: true
+  },
+  { name: 'cancelled press cannot duplicate a re-entered draft in the same archive', cancel: true, reenter: true },
+  { name: 'abandoned press cannot claim the next independent send', switchArchive: true }
+]) {
+  test(name, async (t) => {
+    const f = await fixture(t);
+    const destination = switchArchive ? await sessions.createSession({ title: 'New autosave target' }) : f.parent;
+    f.editDraft('Continue');
+    f.pointer('pointerdown');
+    if (cancel) f.pointer('pointercancel');
+    f.target(destination.id);
+    if (reenter) {
+      f.editDraft('');
+      f.editDraft('Continue');
+    }
+
+    f.submit('Continue', { edit: false });
+    await f.settle();
+
+    const { messages } = await sessions.readSession(destination.id);
+    assert.deepEqual(
+      messages.map(({ sender, text, source }) => [sender, text, source]),
+      [['me', 'Continue', 'auto-submit']]
+    );
+    assert.equal(f.writes.length, 1);
+    if (switchArchive) assert.deepEqual((await sessions.readSession(f.parent.id)).messages, []);
+  });
+}
+
+test('a confirmed click retains an early draft when the provider clears the composer before activation', async (t) => {
+  const f = await fixture(t);
+  const other = await sessions.createSession({ title: 'Selected after send' });
+  f.editDraft('Continue');
+  f.pointer('pointerdown');
+  f.editDraft('');
+  f.turn('me', 'Continue');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  assert.deepEqual(f.writes, []);
+
+  f.pointer('pointerup');
+  f.pointer('click');
+  f.target(other.id);
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  assert.deepEqual(
+    f.writes.map(({ payload }) => [payload.text, payload.sessionId]),
+    [['Continue', f.parent.id]]
+  );
+  assert.deepEqual((await sessions.readSession(other.id)).messages, []);
+});
+
+test('cancelled press cannot claim a rendered prompt or reply without activation', async (t) => {
+  const f = await fixture(t);
+  f.editDraft('Continue');
+  f.pointer('pointerdown');
+  f.pointer('pointercancel');
+  f.turn('me', 'Continue');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  const answer = f.turn('bot', 'An unrelated response');
+  const button = document.createElement('button');
+  document.body.append(button);
+  f.controller.scheduleAssistantAutoSave(answer, button, null, {
+    assumeNewest: true,
+    providerCompletionSignal: true
+  });
+  await f.settle();
+  assert.deepEqual((await sessions.readSession(f.parent.id)).messages, []);
+});
+
+test('a form submit and its subsequent click share the captured exchange after a provider render', async (t) => {
+  const f = await fixture(t);
+  f.editDraft('Continue');
+  f.pointer('pointerdown', () => {
+    f.editDraft('');
+    f.formSubmit(true);
+  });
+  f.turn('me', 'Continue');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  f.pointer('pointerup');
+  f.pointer('click');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  assert.deepEqual(
+    f.writes.map(({ payload }) => [payload.text, payload.sessionId]),
+    [['Continue', f.parent.id]]
+  );
+});
+
+test('cancelling a cleared draft leaves genuine DOM fallback free to capture a new prompt', async (t) => {
+  const f = await fixture(t);
+  const other = await sessions.createSession({ title: 'New fallback target' });
+  f.editDraft('Abandoned draft');
+  f.pointer('pointerdown');
+  f.editDraft('');
+  f.pointer('pointercancel');
+
+  f.target(other.id);
+  f.formSubmit();
+  f.turn('me', 'Prompt only available in the transcript');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  assert.deepEqual((await sessions.readSession(f.parent.id)).messages, []);
+  assert.deepEqual(
+    f.writes.map(({ payload }) => [payload.text, payload.sessionId, payload.source]),
+    [['Prompt only available in the transcript', other.id, 'auto-submit-dom-fallback']]
+  );
+});
+
+test('a later form submission cannot borrow a cleared draft from an abandoned press', async (t) => {
+  const f = await fixture(t);
+  const other = await sessions.createSession({ title: 'New form target' });
+  f.editDraft('Abandoned draft');
+  f.pointer('pointerdown');
+  f.editDraft('');
+
+  f.target(other.id);
+  f.formSubmit(true);
+  f.turn('me', 'New rendered message');
+  f.controller.scheduleOutgoingDomSaveIfNeeded();
+  await f.settle();
+  assert.deepEqual((await sessions.readSession(f.parent.id)).messages, []);
+  assert.deepEqual(
+    f.writes.map(({ payload }) => [payload.text, payload.sessionId, payload.source]),
+    [['New rendered message', other.id, 'auto-submit-dom-fallback']]
   );
 });

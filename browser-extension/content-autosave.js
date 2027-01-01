@@ -59,6 +59,7 @@
     const assistantCompletionStates = new WeakMap();
     const domExchanges = [];
     let outgoingExchange = null;
+    let pointerCapture = null;
     let restoredExchange = null;
     let archiveWriteTail = Promise.resolve();
     let savesInProgress = 0;
@@ -517,7 +518,10 @@
       composerInputRevision++;
       const draft = normalizeText(text);
       // A clear after send belongs to the same gesture. Re-entering text after that clear starts a draft.
-      if (draft && draft !== lastEditedDraft) draftRevision++;
+      if (draft && draft !== lastEditedDraft) {
+        draftRevision++;
+        pointerCapture = null;
+      }
       lastEditedDraft = draft;
     }
 
@@ -636,7 +640,7 @@
       return Boolean(deps.noteProviderSubmission?.({ trigger, ...(confirmation ? { confirmation } : {}) }));
     }
 
-    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null) {
+    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null, capture = null) {
       const restored = deps.captureFreshSubmission?.(rawText, event);
       if (restored?.skip || event?.defaultPrevented) {
         resetComposerSnapshot();
@@ -651,17 +655,19 @@
         return Boolean(draft) && !isCompactionProtocolText(draft);
       }
 
-      const pointer = event?.type === 'pointerdown';
+      const capturedDraft = draft || capture?.text;
+      const confirmedPointerExchange = capture?.exchange === previous && Boolean(previous);
       const hasNewGesture =
         previous?.activated &&
         previous.domMatched &&
-        (pointer || trigger === 'enter' || (event?.type === 'click' && !previous.pointerPending));
+        !confirmedPointerExchange &&
+        (trigger === 'enter' || event?.type === 'click');
       const sameDraft =
         !hasNewGesture &&
         exchangeIsActive(previous, config.outgoingDomSaveArmWindowMs) &&
         previous.draftRevision === draftRevision &&
-        (!draft || draft === previous.text);
-      const text = draft || (sameDraft ? previous.text : recentComposerSnapshotText());
+        (!capturedDraft || capturedDraft === previous.text);
+      const text = capturedDraft || (sameDraft ? previous.text : recentComposerSnapshotText());
       if (text) removeEmptyChatOnlyButtons();
       if (text && isCompactionProtocolText(text)) {
         resetComposerSnapshot();
@@ -669,8 +675,11 @@
       }
       if (!isAutoSendEnabled()) return Boolean(text);
 
-      const exchange = sameDraft ? previous : armAssistantAutoSave(text);
+      const exchange = sameDraft ? previous : capture?.exchange || createExchange(null);
       if (!sameDraft) {
+        const target = currentLocalChatTarget();
+        exchange.target = target ? { ...target } : null;
+        outgoingExchange = exchange;
         exchange.text = text;
         const last = domExchanges.at(-1);
         if (last?.activated && exchangeIsActive(last, config.outgoingDomSaveArmWindowMs) && !last.domMatched) {
@@ -680,18 +689,19 @@
         if (domExchanges.length > 64) domExchanges.shift();
       }
 
-      if (pointer) exchange.pointerPending = true;
-      else {
-        if (event?.type === 'click') exchange.pointerPending = false;
-        exchange.activated = true;
-        queueUserTextSave(exchange, text, 'auto-submit', trigger);
-        resetComposerSnapshot();
+      if (capture) {
+        capture.exchange = exchange;
+        capture.confirmed = true;
       }
+      exchange.activated = true;
+      queueUserTextSave(exchange, text, 'auto-submit', trigger);
+      resetComposerSnapshot();
       return Boolean(text);
     }
 
     function handleOutgoingEnter(event) {
       if (shouldIgnoreEnter(event)) return;
+      discardPointerCapture();
 
       const input = findComposerInputFromTarget(event.target);
       if (!input) return;
@@ -708,25 +718,87 @@
       }
     }
 
-    function handleOutgoingSubmitButton(event) {
-      if (event.type === 'pointerdown' && event.button !== undefined && event.button !== 0) return;
+    function discardPointerCapture() {
+      if (!pointerCapture) return;
+      pointerCapture = null;
+      resetComposerSnapshot();
+    }
 
+    function sendButtonFromEvent(event) {
       const target = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : event.target?.parentElement;
-      const button = target?.closest?.('button, [role="button"]');
-      if (!isSendButton(button) || isDisabledControl(button)) return;
+      return target?.closest?.('button, [role="button"]');
+    }
 
-      const composer = findComposerContainerNear(button);
-      if (!composer) return;
+    function handlePointerEnd(event) {
+      if (!pointerCapture || pointerCapture.pointerId !== event.pointerId) return;
+      if (event.type === 'pointercancel' || sendButtonFromEvent(event) !== pointerCapture.button) {
+        discardPointerCapture();
+      } else {
+        pointerCapture.pointerEvent = event;
+      }
+    }
 
-      const text = deps.freshComposerText?.() ?? textFromComposer(composer);
-      // A pointer press captures the draft, even if the provider clears it before click.
-      if (event.type === 'pointerdown') {
-        queueOutgoingPromptSave(text, 'send-button', event);
+    function matchingPointerCapture(button, composer, draft, event) {
+      const capture = pointerCapture;
+      if (!capture) return null;
+      const text = normalizeText(draft);
+      // A form can submit inside a provider's pointer handler, before the click.
+      // A later submit on the same button cannot establish that relationship.
+      const duringPointerDispatch = capture.pointerEvent.eventPhase !== 0;
+      if (
+        capture.button !== button ||
+        capture.composer !== composer ||
+        capture.draftRevision !== draftRevision ||
+        (event.type === 'click' && capture.pointerId !== event.pointerId && !duringPointerDispatch) ||
+        (event.type === 'submit' && !capture.confirmed && !duringPointerDispatch) ||
+        (text && text !== capture.text) ||
+        (capture.exchange && !exchangeIsActive(capture.exchange, config.outgoingDomSaveArmWindowMs))
+      )
+        return null;
+      return capture;
+    }
+
+    function handleOutgoingSubmitButton(event) {
+      const pointer = event.type === 'pointerdown';
+      if (pointer) discardPointerCapture();
+      const button = sendButtonFromEvent(event);
+      const isSend = isSendButton(button) && !isDisabledControl(button);
+      const composer = isSend ? findComposerContainerNear(button) : null;
+      const text = composer ? (deps.freshComposerText?.() ?? textFromComposer(composer)) : '';
+
+      if (pointer) {
+        if (!composer || (event.button ?? 0) !== 0 || event.defaultPrevented) return;
+        if (deps.captureFreshSubmission?.(text, event)?.skip) {
+          resetComposerSnapshot();
+          return;
+        }
+        const draft = normalizeText(text) || recentComposerSnapshotText();
+        if (!draft || isCompactionProtocolText(draft)) return;
+        // Keep the draft and its transcript position separate until a send claims them.
+        const exchange = isAutoSendEnabled() ? createExchange(null) : null;
+        if (exchange) exchange.text = draft;
+        pointerCapture = {
+          button,
+          composer,
+          pointerId: event.pointerId,
+          pointerEvent: event,
+          text: draft,
+          draftRevision,
+          exchange
+        };
         return;
       }
+
+      const capture = matchingPointerCapture(button, composer, text, event);
+      discardPointerCapture();
+      if (!composer) return;
       const input = findComposerInputFromTarget(button);
-      if (queueOutgoingPromptSave(text, 'send-button', event)) {
-        noteProviderSendActivation('send-button', event, { text: text || outgoingExchange?.text, composer, input });
+      if (queueOutgoingPromptSave(text, 'send-button', event, capture)) {
+        noteProviderSendActivation('send-button', event, {
+          text: text || capture?.text || outgoingExchange?.text,
+          composer,
+          input
+        });
       }
     }
 
@@ -736,9 +808,12 @@
 
       const input = findComposerInputFromTarget(document.activeElement);
       const text = deps.freshComposerText?.() ?? textFromComposer(form, input);
-      if (queueOutgoingPromptSave(text, 'form-submit', event)) {
+      const composer = findComposerContainerNear(form) || form;
+      const capture = matchingPointerCapture(event.submitter, composer, text, event);
+      if (!capture) discardPointerCapture();
+      if (queueOutgoingPromptSave(text, 'form-submit', event, capture)) {
         noteProviderSendActivation('form-submit', event, {
-          text: text || outgoingExchange?.text,
+          text: text || capture?.text || outgoingExchange?.text,
           composer: form,
           input
         });
@@ -753,6 +828,9 @@
       document.addEventListener('keyup', handleComposerSnapshotEvent, true);
       document.addEventListener('keydown', handleOutgoingEnter, true);
       document.addEventListener('pointerdown', handleOutgoingSubmitButton, true);
+      document.addEventListener('pointerup', handlePointerEnd, true);
+      document.addEventListener('pointercancel', handlePointerEnd, true);
+      document.defaultView?.addEventListener('blur', discardPointerCapture);
       document.addEventListener('click', handleOutgoingSubmitButton, true);
       document.addEventListener('submit', handleOutgoingFormSubmit, true);
     }
@@ -763,6 +841,7 @@
       domExchanges.length = 0;
       outgoingExchange = null;
       restoredExchange = null;
+      discardPointerCapture();
       resetComposerSnapshot();
     }
 
