@@ -100,19 +100,41 @@ The extension communicates with the local API only through its background worker
 
 ## Compacted conversations
 
-See the [rolling compaction implementation plan](specs/README.md) for proposed improvements and their acceptance tests.
+See the [rolling compaction implementation plan](specs/README.md) for the upgrade steps and their acceptance tests.
 
 Long conversations can be compacted from the Local Chat sidebar on a supported AI provider.
 
-Click **Compact** on the active local chat. The extension first reads the complete Local Chat archive for that conversation, sends the handoff instructions together with that full source transcript through the provider composer, and waits for the provider to finish generating the response. Only after the response is complete and valid does Local Chat persist it through the compaction API and open the compacted child session. If a compacted child already exists it is reused; otherwise the API creates it.
+Open the active local chat with an empty, idle provider composer and click **Compact**. The extension sends the previous structured memory and newly eligible older exchanges to the current AI provider. It keeps recent exchanges out of the prompt. If there is nothing eligible, nothing is sent. A legacy or invalidated summary requires rebuilding memory from the beginning of the parent archive.
 
-The original conversation remains unchanged as the complete archive. The compacted session contains the condensed historical context plus messages written after compaction.
+For multiple requests, review the provider, message range and estimated request count before confirming. You can cancel before saving. A failed or cancelled batch leaves the existing compacted session unchanged. Requests already sent remain in provider history.
 
-In the local web and Electron app, compacted sessions show an expandable **Compacted context** section above the continuation messages.
+After all batches pass validation, Local Chat creates or updates one compacted child and opens it locally. The parent keeps the complete transcript. The child contains the expandable **Compacted context** with covered and retained message counts and expandable memory sections, followed by the recent exchanges and later arrivals. Export and Load past conversations use the same deterministic context: continuation instructions, the validated summary, and retained parent messages from the verified cutoff without dropping repeated text. Stale coverage is rejected explicitly. Copy entire chat and Load past never insert oversize context silently: Load past explains the measured size, offers a context-budget adjustment, and keeps a non-empty draft unchanged.
 
-When a compacted conversation is exported or loaded back into an AI provider, Local Chat sends the compacted context followed only by messages written after compaction. This avoids repeatedly sending the full original transcript.
+Open **Memory history** on a compacted chat in the local app to preview and restore earlier memory. Local Chat keeps up to five previous verified revisions. When history is full, the next replacement drops the oldest. Restoring adds a new revision and retains every archive message after the selected boundary. The preview warns when the estimated continuation exceeds the default budget. Editing or deleting a covered message removes affected derived memory from local storage.
 
-Internal compaction request and response messages are hidden from the provider conversation and are not saved as normal chat messages. Re-compacting an existing compacted child reads from its normal parent archive so the provider still receives the complete canonical conversation rather than only the previous compacted context.
+Use **Rebuild from original archive** in the extension when you want to regenerate memory or a checkpoint is unavailable. Review the provider, message range, and estimated request count before sending. A rebuild starts with empty memory, keeps recent exchanges in the local suffix, and replaces the current memory only after the final batch validates.
+
+The sidebar context meter shows estimated tokens for the observed provider conversation, the working context, and the complete archive. Configure a context window per provider and optional model in its settings dialog. Defaults suggest compaction at 70%, warn at 85%, and reserve 15% for replies. Unknown windows show token counts without percentages. All counts are local estimates. **Compact** changes local working context only and does not reset observed provider usage; observed usage resets after a verified fresh-chat transition or a confirmed new provider conversation. Suggestions are dismissible per conversation and never compact automatically.
+
+**Compact** keeps the current provider conversation open. The extension hides internal turns and excludes them from normal saves. Hiding them does not free provider context.
+
+**Automatic Compact** is off by default. Enable it for a specific provider conversation in **Compaction settings**. It requires a verified, auto-saved threshold crossing, shows a cancellable ten-second countdown and uses Compact only. [Automatic Compact setup and recovery](browser-extension/README.md#automatic-compact)
+
+Use **Compaction settings** in the sidebar to choose a preset, adjust Custom token targets or give the current run a focus. Preview the planned coverage and estimated sizes before sending. Saved defaults stay in this browser profile. To reconsider details omitted by earlier summaries, choose **Rebuild from original archive**. [Compaction preset and budget details](browser-extension/README.md#compaction-settings)
+
+Use **Compact & Continue** to prepare the same local continuation in a fresh tab on the same provider. When the composer says **Ready to review**, review the context, add your question on a new line, and send it yourself. With autosave enabled, Local Chat saves the new question and completed reply without duplicating the restored context. If you edit the context before sending, Local Chat asks which new text to save. If the transfer fails, retry with the committed context or use **Copy context** or **Load past conversations** in an empty chat.
+
+### Historical evidence
+
+Use **Find historical evidence** on a compacted chat or its original archive in the web app or Electron. Search for a command, file path, error or phrase, then select excerpts, preview the exact continuation and copy it. **Open original message** takes you to the source in the local archive. Quoted evidence can be older than the decisions in the current memory. The extension also offers this review in Load past and Compact & Continue. [Extension retrieval workflow](browser-extension/README.md#find-historical-evidence)
+
+### Pinned memory
+
+Use **Pin / unpin** in a message's actions or open **Pinned memory** to add a standalone note. Expand a pin to read its exact text. Use the panel to edit notes, move pins, remove them, or preview and copy the continuation. The original archive and its compacted view share pins through compaction, memory restores, and rebuilds. Linked pins follow message edits and disappear when their messages are deleted.
+
+The extension previews the full continuation when it includes pins. Load past and Compact & Continue check for changes before inserting the text. Review the continuation and send it yourself. If it exceeds the budget, remove pins or adjust the context window and reply reserve in extension settings. The full archive export contains the original conversation.
+
+Trashing the original archive moves its attached compacted view with it. Restore from Trash to recover the pair. Permanent deletion removes the pair, checkpoints, pins, and related local conflict copies. Removing a linked message drops its pin and invalidates memory that covered it. Standalone notes are independently authored and can be edited or removed in Pinned memory. Content previously sent to a provider remains subject to that provider’s history and retention controls.
 
 ## Security model
 
@@ -151,6 +173,8 @@ npm run benchmark:index -- 1000
 ```
 
 `npm run test:smoke` and `npm run test:compaction-e2e` require Playwright Chromium and fail when the browser is unavailable, so `npm run verify` cannot silently pass without browser coverage. The compaction E2E test loads the real Manifest V3 extension into an isolated Chromium profile, pairs it with an isolated Local Chat server, and exercises compact, protocol suppression, continuation mirroring, compacted export/rendering, lifecycle restore, malformed-response handling, and cancellation. In CI, Chromium is installed with `npx playwright install --with-deps chromium` and the full verification command runs under `xvfb-run` so the packaged Linux Electron window has a display. Locally, the web smoke test can also use a system Chromium via `PLAYWRIGHT_CHROMIUM_EXECUTABLE`; the extension E2E uses Playwright Chromium so the unpacked extension can be loaded consistently. Use `npm run test:smoke:optional` only for lightweight local checks where a missing Playwright browser is allowed to skip the smoke test. The required web smoke flow also checks accessible control names, ARIA references/state, dialog focus containment/restoration, chat-search focus/close behavior, message-action hover transitions, and dynamic UI accessibility after session/trash operations. `npm run test:electron-smoke` builds an unpacked production package, launches its real executable through Playwright Electron automation, verifies `app.isPackaged`, ASAR loading, BrowserWindow hardening, local-server/security headers, blocked navigation/window creation, and graceful port release on quit.
+
+For the rolling compaction regression and its short, long and multi-batch synthetic measurements, run `npm run test:compaction-e2e`. The command prints serialized request bytes, estimated input tokens, reserved output, and archive and continuation estimates. Use `TMPDIR=/private/tmp npm run verify` for the complete verification on macOS. The fixture suite uses disposable local storage and synthetic provider responses. The measurements describe local context sizes. See the [acceptance scenario and manual quality rubric](specs/13-verification.md) for coverage and future authorized live checks.
 
 ## Build desktop packages
 

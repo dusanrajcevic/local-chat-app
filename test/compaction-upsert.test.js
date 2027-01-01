@@ -7,6 +7,7 @@ const path = require('node:path');
 const tempDataDir = path.join(os.tmpdir(), `local-chat-compaction-upsert-${process.pid}-${Date.now()}`);
 process.env.LOCAL_CHAT_DATA_DIR = tempDataDir;
 
+const { readInterruptedSession, collectSessionSummaries } = require('../test-support/interrupted-storage');
 const { MUTATION_JOURNAL_FILE } = require('../src/server/config');
 const { ensureBaseFiles } = require('../src/server/storage/file-store');
 const {
@@ -174,8 +175,8 @@ test('interrupted first compaction recovers the child-to-parent relationship fro
   );
 
   await fs.access(MUTATION_JOURNAL_FILE);
-  assert.equal((await readSession(parent.id)).compactedSessionId, null);
-  const orphanedChild = (await listSessions()).find((session) => session.parentSessionId === parent.id);
+  assert.equal((await readInterruptedSession(parent.id)).compactedSessionId, null);
+  const orphanedChild = (await collectSessionSummaries()).find((session) => session.parentSessionId === parent.id);
   assert.ok(orphanedChild);
 
   setMutationFailureInjectorForTests(null);

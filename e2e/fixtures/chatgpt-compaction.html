@@ -129,17 +129,23 @@
         const conversation = document.querySelector('#conversation');
         const input = document.querySelector('#prompt-textarea');
         const sendButton = document.querySelector('#send-button');
+        const fresh = location.pathname === '/';
+        if (fresh) {
+          conversation.replaceChildren();
+          // Model providers which render the composer after their initial page load.
+          input.hidden = true;
+          setTimeout(() => {
+            input.hidden = false;
+          }, 600);
+        }
         let turn = 2;
         let mode = 'valid';
-        let lastHandoffRequest = '';
+        const handoffRequests = [];
         let generatingHandoff = false;
 
-        const REQUEST_START = '<<<LOCAL_CHAT_HANDOFF_REQUEST_V1>>>';
-        const RESPONSE_START = '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V1>>>';
-        const RESPONSE_END = '<<<END_LOCAL_CHAT_HANDOFF_RESPONSE_V1>>>';
-        const SOURCE_START = '<<<LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>';
-        const SOURCE_END = '<<<END_LOCAL_CHAT_SOURCE_CONVERSATION_V1>>>';
-
+        const REQUEST_START = '<<<LOCAL_CHAT_HANDOFF_REQUEST_V2>>>';
+        const RESPONSE_START = '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>';
+        const RESPONSE_END = '<<<END_LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>';
         function addCopyControl(wrapper) {
           if (!wrapper || wrapper.querySelector('[data-testid="turn-actions"]')) return;
           const actions = document.createElement('div');
@@ -180,39 +186,41 @@
           return String(text || '').match(/(?:handoff|compact):req:[a-zA-Z0-9._:-]+/)?.[0] || '';
         }
 
-        function validResponse(requestId) {
+        function validResponse(requestId, request) {
+          const block = (name) =>
+            JSON.parse(request.split(`<<<LOCAL_CHAT_${name}_V2>>>\n`)[1].split('\n<<<END_LOCAL_CHAT_')[0]);
+          const prior = block('PREVIOUS_MEMORY');
+          const messages = block('MESSAGE_BATCH');
+          const decision = messages.flatMap(({ text }) => text.match(/^Fixture decision: (.+)$/gm) || []).at(-1);
+          const decisions = decision ? [decision] : prior?.decisions || [];
+
           return [
             RESPONSE_START,
             JSON.stringify({
               protocol: 'local-chat-handoff',
-              version: 1,
+              version: 2,
               requestId,
-              handoffMessage:
-                'The user is testing Local Chat App compaction end to end. ' +
-                'Preserve the verified compaction workflow and continue from the compacted child.'
+              memory: {
+                constraints: [],
+                decisions,
+                facts: [],
+                completed: [],
+                openIssues: [],
+                nextActions: [],
+                corrections: [],
+                objective:
+                  'The user is testing Local Chat App compaction end to end. ' +
+                  'Preserve the verified compaction workflow and continue from the compacted child.'
+              }
             }),
             RESPONSE_END
           ].join('\n');
         }
 
-        function hasCompleteSourceConversation(text) {
-          const source = String(text || '');
-          const start = source.indexOf(SOURCE_START);
-          const end = source.indexOf(SOURCE_END, start + SOURCE_START.length);
-          if (start < 0 || end < 0) return false;
-          const body = source.slice(start + SOURCE_START.length, end);
-          return [
-            'Happy source message 1',
-            'Happy source message 2',
-            'Happy source message 3',
-            'Happy source message 4'
-          ].every((message) => body.includes(message));
-        }
-
         function malformedResponse(requestId) {
           return [
             RESPONSE_START,
-            `{"protocol":"local-chat-handoff","version":1,"requestId":"${requestId}","handoffMessage":`,
+            `{"protocol":"local-chat-handoff","version":2,"requestId":"${requestId}","memory":`,
             RESPONSE_END
           ].join('\n');
         }
@@ -230,22 +238,21 @@
           input.value = '';
           input.dispatchEvent(new Event('input', { bubbles: true }));
           appendTurn('me', text);
+          if (fresh && new URLSearchParams(location.search).has('automation-fixture')) {
+            history.replaceState(null, '', '/c/local-chat-automation?temporary-chat=true');
+          }
 
           if (text.includes(REQUEST_START)) {
-            lastHandoffRequest = text;
+            handoffRequests.push(text);
             const requestId = requestIdFrom(text);
             if (mode === 'hold') return;
-            if (mode === 'valid' && !hasCompleteSourceConversation(text)) {
-              setTimeout(() => appendTurn('bot', malformedResponse(requestId)), 60);
-              return;
-            }
-
+            if (!text.includes('<<<LOCAL_CHAT_MESSAGE_BATCH_V2>>>')) throw new Error('Missing message batch.');
             const response =
               mode === 'malformed'
                 ? malformedResponse(requestId)
                 : mode === 'plain'
                   ? plainResponse()
-                  : validResponse(requestId);
+                  : validResponse(requestId, text);
 
             if (mode === 'valid') {
               generatingHandoff = true;
@@ -272,7 +279,12 @@
             return;
           }
 
-          setTimeout(() => appendTurn('bot', `Continuation response for: ${text}`), 80);
+          const continuation =
+            fresh || text.includes('Quoted historical evidence (may have been corrected or superseded):');
+          const question = continuation
+            ? text.split('===== END PREVIOUS CONVERSATION CONTEXT =====').at(-1).trim()
+            : text;
+          setTimeout(() => appendTurn('bot', `Continuation response for: ${question}`), 80);
         });
 
         window.__localChatE2E = {
@@ -283,7 +295,16 @@
             return mode;
           },
           lastHandoffRequest() {
-            return lastHandoffRequest;
+            return handoffRequests.at(-1) || '';
+          },
+          handoffRequests() {
+            return [...handoffRequests];
+          },
+          releaseHandoff() {
+            if (mode !== 'hold') throw new Error('No held fixture response.');
+            const request = handoffRequests.at(-1);
+            mode = 'valid';
+            appendTurn('bot', validResponse(requestIdFrom(request), request));
           },
           isGeneratingHandoff() {
             return generatingHandoff;

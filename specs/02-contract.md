@@ -13,6 +13,8 @@ Specify and test v2 data in server validators and extension protocol helpers bef
 3. Validate types, lengths, total budget, IDs and versions independently on both sides. Reject missing, ambiguous, unstructured, empty and obvious refusal-only outputs before replacement. Keep plain-text fallback scoped to v1. Render deterministic Markdown into `compaction.text` for older readers, omitting empty headings. Derive it on the server.
 4. Define a server-owned snapshot with parent ID, base child revision (or absence), covered count and last ID, digest of ordered covered messages including roles and text, and planned cutoff. Bind the request to its plan. Keep these fields outside model output. Document canonical serialization and versioning.
 
+[Spec 10](10-preferences.md) adds an escaped JSON focus block to V2 requests. The response envelope, protocol, request ID and structured memory validation are unchanged.
+
 ## Acceptance
 
 - Round-trip general and engineering examples, corrections, fences, literal markers and hostile markup. Verify malformed, mismatched and over-budget inputs fail closed. Verify both protocol versions are ignored by save controls.

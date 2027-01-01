@@ -11,6 +11,21 @@
   return {
     key: 'deepseek',
     name: 'DeepSeek',
+    freshChatPaths: Object.freeze({ 'chat.deepseek.com': '/' }),
+    conversationIdentity(locationLike) {
+      let url;
+      try {
+        url = new URL(locationLike?.href || '');
+      } catch {
+        return null;
+      }
+      const conversation = /^\/a\/chat\/s\/([^/]+)\/?$/.exec(url.pathname);
+      if (conversation) return { kind: 'conversation', id: conversation[1] };
+      if (url.pathname === '/' || url.pathname === '/a/chat' || url.pathname === '/a/chat/') {
+        return { kind: 'new', id: 'new' };
+      }
+      return null;
+    },
     hostIncludes: ['chat.deepseek.com'],
     turnContainerSelectors: ['.ds-message', 'section.chat-message', '.chat-message', '[class*="chat-message" i]'],
     roleContainerSelectors: ['[data-message-author-role]'],

@@ -1,6 +1,8 @@
 const path = require('path');
+const { validatePinnedMemory } = require('../services/pinned-memory');
 const {
   SESSION_ID_PATTERN,
+  MAX_MESSAGE_LENGTH,
   MESSAGE_ID_PATTERN,
   FOLDER_ID_PATTERN,
   IDEMPOTENCY_KEY_PATTERN,
@@ -10,6 +12,13 @@ const {
   CURRENT_SESSION_SCHEMA_VERSION
 } = require('../config');
 const { appError } = require('../errors');
+const {
+  COMPACTION_MEMORY_VERSION,
+  renderCompactionMemoryMarkdown,
+  validateCompactionMemory,
+  validateCompactionSnapshot
+} = require('../services/compaction-contract');
+const { CHECKPOINT_LIMIT } = require('../services/compaction-checkpoints');
 const { readJson } = require('./file-store');
 
 function storedDataError(kind, detail) {
@@ -74,7 +83,7 @@ function validateMessageRecord(message, index, seenIds) {
   if (message.sender !== 'me' && message.sender !== 'bot') {
     throw storedDataError(kind, `${label}.sender must be "me" or "bot"`);
   }
-  assertRequiredString(message.text, kind, `${label}.text`, 2_000_000);
+  assertRequiredString(message.text, kind, `${label}.text`, MAX_MESSAGE_LENGTH);
   assertTimestamp(message.createdAt, kind, `${label}.createdAt`);
   assertTimestamp(message.updatedAt, kind, `${label}.updatedAt`, { optional: true });
   assertPattern(message.clientIdempotencyKey, IDEMPOTENCY_KEY_PATTERN, kind, `${label}.clientIdempotencyKey`, {
@@ -110,10 +119,69 @@ function migrateLegacySessionRecord(session) {
   return true;
 }
 
-function validateCompactionRecord(compaction) {
+function validateCompactionRecord(compaction, { parentSessionId } = {}) {
   const kind = 'session';
   assertPlainObject(compaction, kind, 'compaction');
+  const version = compaction.version === undefined ? 1 : compaction.version;
+  if (version !== 1 && version !== COMPACTION_MEMORY_VERSION) {
+    throw storedDataError(kind, `compaction uses unsupported compaction version ${String(compaction.version)}`);
+  }
+  if (version === 1) {
+    for (const field of ['memory', 'snapshot']) {
+      if (compaction[field] !== undefined) {
+        throw storedDataError(kind, `legacy compaction must not contain ${field}`);
+      }
+    }
+  }
+
+  assertPattern(compaction.coveredDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'compaction.coveredDigest', {
+    optional: true
+  });
   assertRequiredString(compaction.text, kind, 'compaction.text', 2_000_000);
+  if (version === COMPACTION_MEMORY_VERSION) {
+    let memory;
+    try {
+      memory = validateCompactionMemory(compaction.memory);
+    } catch (error) {
+      throw storedDataError(kind, `compaction.memory is invalid: ${error.message}`);
+    }
+    if (JSON.stringify(memory) !== JSON.stringify(compaction.memory)) {
+      throw storedDataError(kind, 'compaction.memory must use normalized field order and trimmed strings');
+    }
+    if (compaction.text !== renderCompactionMemoryMarkdown(memory)) {
+      throw storedDataError(kind, 'compaction.text does not match deterministic memory Markdown');
+    }
+
+    let snapshot;
+    try {
+      snapshot = validateCompactionSnapshot(compaction.snapshot);
+    } catch (error) {
+      throw storedDataError(kind, `compaction.snapshot is invalid: ${error.message}`);
+    }
+    if (parentSessionId && snapshot.parentSessionId !== parentSessionId) {
+      throw storedDataError(kind, 'compaction.snapshot.parentSessionId does not match the session parentSessionId');
+    }
+    if (compaction.sourceMessageCount !== snapshot.coveredMessageCount) {
+      throw storedDataError(kind, 'compaction.sourceMessageCount must match compaction.snapshot.coveredMessageCount');
+    }
+    if (compaction.throughMessageId !== snapshot.lastCoveredMessageId) {
+      throw storedDataError(kind, 'compaction.throughMessageId must match compaction.snapshot.lastCoveredMessageId');
+    }
+  }
+
+  if (compaction.invalidatedAt !== undefined) {
+    assertTimestamp(compaction.invalidatedAt, kind, 'compaction.invalidatedAt');
+  }
+  if (compaction.invalidatedReason !== undefined) {
+    assertRequiredString(compaction.invalidatedReason, kind, 'compaction.invalidatedReason', 120);
+    if (compaction.invalidatedAt === undefined) {
+      throw storedDataError(kind, 'compaction.invalidatedReason requires compaction.invalidatedAt');
+    }
+  }
+
+  assertPattern(compaction.restoredFrom, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.restoredFrom', {
+    optional: true
+  });
   assertPattern(compaction.requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compaction.requestId');
   assertTimestamp(compaction.createdAt, kind, 'compaction.createdAt');
   assertOptionalString(compaction.providerKey, kind, 'compaction.providerKey', 80);
@@ -151,7 +219,17 @@ function validateSessionRelationship(session) {
   if (session.compactedSessionId !== undefined) {
     throw storedDataError(kind, 'compacted sessions must not contain compactedSessionId');
   }
-  validateCompactionRecord(session.compaction);
+  validateCompactionRecord(session.compaction, { parentSessionId: session.parentSessionId });
+}
+
+function validateDetachEvidence(evidence) {
+  assertPlainObject(evidence, 'session', 'detached');
+  assertPattern(evidence.sharedRevision, /^rev:\d+:[a-f0-9]{64}$/, 'session', 'detached.sharedRevision', {
+    optional: true
+  });
+  assertPattern(evidence.prefixDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, 'session', 'detached.prefixDigest', {
+    optional: true
+  });
 }
 
 function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
@@ -175,10 +253,75 @@ function validateSessionRecord(session, expectedId, { trashed = false } = {}) {
     optional: true
   });
   validateSessionRelationship(session);
+  if (session.checkpoints !== undefined) {
+    if (
+      session.kind !== 'compacted' ||
+      !Array.isArray(session.checkpoints) ||
+      session.checkpoints.length > CHECKPOINT_LIMIT
+    ) {
+      throw storedDataError(kind, 'invalid checkpoints');
+    }
+    const revisions = new Set([session.compaction.requestId]);
+    for (const revision of session.checkpoints) {
+      assertPlainObject(revision, kind, 'checkpoint');
+      assertPattern(revision.id, COMPACTION_REQUEST_ID_PATTERN, kind, 'checkpoint.id');
+      if (revisions.has(revision.id)) throw storedDataError(kind, 'duplicate checkpoint');
+      revisions.add(revision.id);
+      assertTimestamp(revision.createdAt, kind, 'checkpoint.createdAt');
+      assertOptionalString(revision.providerKey, kind, 'checkpoint.providerKey', 80);
+      assertPattern(revision.coveredDigest, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'checkpoint.coveredDigest');
+      assertPattern(revision.lastCoveredMessageId, MESSAGE_ID_PATTERN, kind, 'checkpoint.lastCoveredMessageId');
+      if (!Number.isSafeInteger(revision.coveredMessageCount) || revision.coveredMessageCount < 1) {
+        throw storedDataError(kind, 'invalid checkpoint coverage');
+      }
+      if (revision.memory === undefined) {
+        assertRequiredString(revision.text, kind, 'checkpoint.text', 2_000_000);
+      } else {
+        try {
+          if (
+            revision.text !== undefined ||
+            JSON.stringify(validateCompactionMemory(revision.memory)) !== JSON.stringify(revision.memory)
+          ) {
+            throw new Error('checkpoint memory is not canonical');
+          }
+        } catch {
+          throw storedDataError(kind, 'invalid checkpoint memory');
+        }
+      }
+    }
+  }
+  if (session.detachedCompactedSessionIds !== undefined) {
+    const ids = session.detachedCompactedSessionIds;
+    if (
+      session.kind !== 'normal' ||
+      !Array.isArray(ids) ||
+      new Set(ids).size !== ids.length ||
+      ids.includes(session.id)
+    ) {
+      throw storedDataError(kind, 'invalid detachedCompactedSessionIds');
+    }
+    for (const childId of ids) assertPattern(childId, SESSION_ID_PATTERN, kind, 'detachedCompactedSessionIds');
+  }
+  if (session.compactionRequestIds !== undefined) {
+    if (session.kind !== 'normal' || !Array.isArray(session.compactionRequestIds))
+      throw storedDataError(kind, 'invalid compactionRequestIds');
+    for (const requestId of session.compactionRequestIds)
+      assertPattern(requestId, COMPACTION_REQUEST_ID_PATTERN, kind, 'compactionRequestIds');
+  }
+  if (session.deletedMessageKeys !== undefined) {
+    if (session.kind !== 'normal' || !Array.isArray(session.deletedMessageKeys))
+      throw storedDataError(kind, 'invalid deletedMessageKeys');
+    for (const key of session.deletedMessageKeys)
+      assertPattern(key, IDEMPOTENCY_FINGERPRINT_PATTERN, kind, 'deletedMessageKeys');
+  }
+  if (session.detached !== undefined) validateDetachEvidence(session.detached);
+  if (session.pairedTrashEvidence !== undefined) validateDetachEvidence(session.pairedTrashEvidence);
 
   if (!Array.isArray(session.messages)) throw storedDataError(kind, 'messages must be an array');
   const messageIds = new Set();
   session.messages.forEach((message, index) => validateMessageRecord(message, index, messageIds));
+
+  if (!validatePinnedMemory(session, messageIds)) throw storedDataError(kind, 'invalid pinned memory');
 
   assertTimestamp(session.deletedAt, kind, 'deletedAt', { optional: !trashed });
   if (!trashed && session.deletedAt !== undefined) {
@@ -257,10 +400,12 @@ async function readStateDocument(filePath) {
 }
 
 module.exports = {
+  validateDetachEvidence,
   CURRENT_SCHEMA_VERSION,
   CURRENT_SESSION_SCHEMA_VERSION,
   storedDataError,
   isPlainObject,
+  validateCompactionRecord,
   validateSessionRecord,
   validateFoldersDocument,
   validateStateDocument,

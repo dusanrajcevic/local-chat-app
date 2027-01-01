@@ -5,13 +5,27 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function createLocalChatContentSidebar() {
   'use strict';
 
+  const LocalChatContextMeter = (() => {
+    if (typeof require === 'function') return require('./content-context-meter');
+    if (globalThis.LocalChatContextMeter) return globalThis.LocalChatContextMeter;
+    throw new Error('LocalChatContextMeter must be loaded before content-sidebar.js');
+  })();
+
+  const compactionPreferencesDialog =
+    typeof require === 'function'
+      ? require('./content-compaction-preferences')
+      : globalThis.LocalChatCompactionPreferencesDialog;
+
   const DEFAULTS = Object.freeze({
     localPinSelectInteractionMs: 2500,
     localSidebarRefreshMs: 5000,
     localSidebarMaxChats: 150,
     pendingLoadDelayMs: 650,
     selectedFolderStorageKey: 'localChatSidebarSelectedFolderId',
-    pendingLoadSessionStorageKey: 'localChatPendingSidebarSessionId'
+    pendingLoadSessionStorageKey: 'localChatPendingSidebarSessionId',
+    contextMeterDebounceMs: 350,
+    contextSettingsStorageKey: 'localChatContextSettings',
+    contextSettingsModalId: 'local-chat-context-settings-modal'
   });
 
   function createNoopDependency(name) {
@@ -56,15 +70,29 @@
     const isLocalChatAppConnectionError = deps.isLocalChatAppConnectionError || (() => false);
     const setLocalChatAppAvailability = deps.setLocalChatAppAvailability || (() => {});
     const replaceComposerWithText = deps.replaceComposerWithText || createNoopDependency('replaceComposerWithText');
+    const loadContinuation = deps.loadContinuation || createNoopDependency('loadContinuation');
     const updateLoadPastControls = deps.updateLoadPastControls || (() => {});
     const showToast = deps.showToast || (() => {});
     const startCompaction = deps.startCompaction || createNoopDependency('startCompaction');
+    const startFreshChat = deps.startFreshChat || (() => {});
+    const supportsFreshChat = deps.supportsFreshChat || (() => false);
+    const isFreshChatRunning = deps.isFreshChatRunning || (() => false);
     const cancelCompaction = deps.cancelCompaction || (() => false);
     const clearCompactionStatus = deps.clearCompactionStatus || (() => false);
     const getCompactionState =
       deps.getCompactionState || (() => ({ phase: 'idle', running: false, cancellable: false, error: '' }));
     const isCompactionRunning = deps.isCompactionRunning || (() => false);
+    const getProviderModel = deps.getProviderModel || (() => '');
+    const automationSettings = (command, details) =>
+      deps.automationSettings?.(command, { ...details, model: getProviderModel(providerInfo()) });
+
+    const getProviderConversationIdentity = deps.providerConversationIdentity || null;
     const chromeApi = deps.chromeApi || (typeof chrome !== 'undefined' ? chrome : null);
+
+    const CONTEXT_METER_DEBOUNCE_MS = config.contextMeterDebounceMs;
+    const CONTEXT_SETTINGS_MODAL_ID = config.contextSettingsModalId;
+    const NEW_CHAT_SUBMISSION_EVIDENCE_MS = 2 * 60 * 1000;
+    const contextSuggestionTracker = LocalChatContextMeter.createSuggestionTracker();
 
     let localSidebarSelectedFolderId = null;
     let localSidebarLastFetchAt = 0;
@@ -72,7 +100,34 @@
     let localSidebarData = { folders: [], sessions: [], activeSessionId: null };
     let localSidebarError = '';
     let localSidebarPendingSessionId = '';
+    let pendingLoadTimer = null;
     let localPinSelectInteractionUntil = 0;
+    let contextSettings = LocalChatContextMeter.normalizeContextSettings();
+    let preferencesDialog;
+    let contextSettingsLoaded = false;
+    let contextSettingsLoadPromise = null;
+    let contextEstimateState = {
+      status: 'idle',
+      sessionId: '',
+      providerKey: '',
+      conversationFacet: '',
+      estimate: null,
+      observedTokens: null,
+      observedSource: '',
+      usage: null,
+      level: 'none',
+      suggestionLevel: null,
+      error: '',
+      anchorMessageId: ''
+    };
+    let contextEstimateTimer = null;
+    let contextEstimateSeq = 0;
+    let contextEstimateCacheKey = '';
+    let lastContextActiveSessionId = '';
+    let lastProviderIdentity = null;
+    let pendingNewChatTransition = null;
+    let pendingNewChatSubmission = null;
+    let contextDetailsExpanded = false;
 
     function isChatGptProvider() {
       return providerInfo().key === 'chatgpt';
@@ -104,7 +159,17 @@
     function storePendingLocalSidebarLoad(sessionId) {
       if (!sessionId) return false;
       try {
-        sessionStorage.setItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY, String(sessionId));
+        const url = new URL(location.href);
+        url.searchParams.set('temporary-chat', 'true');
+        sessionStorage.setItem(
+          LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY,
+          JSON.stringify({
+            sessionId,
+            url: url.href,
+            active: getData().activeSessionId,
+            createdAt: Date.now()
+          })
+        );
         return true;
       } catch {
         return false;
@@ -114,16 +179,29 @@
     function consumePendingLocalSidebarLoad() {
       if (!isTopLevelChatGptPage() || !isTemporaryChatUrl()) return;
 
-      let sessionId = '';
+      let pending;
       try {
-        sessionId = sessionStorage.getItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY) || '';
-        if (sessionId) sessionStorage.removeItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        const stored = sessionStorage.getItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        if (!stored) return;
+        sessionStorage.removeItem(LOCAL_SIDEBAR_PENDING_LOAD_SESSION_KEY);
+        pending = JSON.parse(stored);
       } catch {
-        sessionId = '';
+        return;
       }
+      if (!pending?.sessionId || pending.url !== location.href) return;
+      pendingLoadTimer = setTimeout(() => {
+        if (
+          pending.url === location.href &&
+          Date.now() - pending.createdAt < 30000 &&
+          pending.active === getData().activeSessionId
+        )
+          selectLocalSidebarSession(pending.sessionId);
+      }, config.pendingLoadDelayMs);
+    }
 
-      if (!sessionId) return;
-      setTimeout(() => selectLocalSidebarSession(sessionId), config.pendingLoadDelayMs);
+    function cancelPendingSidebarLoad() {
+      clearTimeout(pendingLoadTimer);
+      pendingLoadTimer = null;
     }
 
     function currentLocalChatTarget() {
@@ -216,7 +294,12 @@
     function isLikelyLeftSidebarShape(element) {
       if (!element || !isVisibleElement(element)) return false;
       if (element === document.body || element === document.documentElement) return false;
-      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return false;
+      if (
+        element.closest?.(
+          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
+        )
+      )
+        return false;
       if (element.querySelector?.('textarea, [contenteditable="true"]')) return false;
 
       const rect = element.getBoundingClientRect?.();
@@ -297,7 +380,12 @@
       const hints = sidebarProviderHints();
       const unique = [...new Set(candidates)].filter((element) => {
         if (!element || !isVisibleElement(element)) return false;
-        if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return false;
+        if (
+          element.closest?.(
+            `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
+          )
+        )
+          return false;
         if (element.querySelector?.('textarea, [contenteditable="true"]')) return false;
 
         const rect = element.getBoundingClientRect?.();
@@ -406,7 +494,12 @@
     function sidebarSectionScore(element, root) {
       if (!element || !root || !isVisibleElement(element)) return -1;
       if (element === root || element.hasAttribute?.(LOCAL_SIDEBAR_MARKER)) return -1;
-      if (element.closest?.(`[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`)) return -1;
+      if (
+        element.closest?.(
+          `[${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #${CONTEXT_SETTINGS_MODAL_ID}, #local-chat-compaction-preferences-modal`
+        )
+      )
+        return -1;
       if (isNativeSidebarControl(element)) return -1;
 
       const rootRect = root.getBoundingClientRect?.();
@@ -671,8 +764,8 @@
           ...common,
           tone: 'progress',
           buttonLabel: 'Loading…',
-          title: 'Loading source conversation',
-          detail: 'Reading the complete active Local Chat transcript before sending anything to the provider.'
+          title: 'Planning compaction',
+          detail: 'Checking which older exchanges are eligible.'
         };
       }
       if (phase === 'sending-request') {
@@ -681,7 +774,7 @@
           tone: 'progress',
           buttonLabel: 'Sending…',
           title: 'Sending compaction request',
-          detail: `Sending the handoff instructions and complete Local Chat transcript to ${providerName}.`
+          detail: state.detail || `${state.progress} · Sending to ${providerName}.`
         };
       }
       if (phase === 'waiting-response') {
@@ -690,7 +783,16 @@
           tone: 'progress',
           buttonLabel: 'Waiting…',
           title: `Waiting for ${providerName}`,
-          detail: 'Keep this provider conversation open while the compacted context is generated.'
+          detail: `${state.progress || ''} Keep this provider conversation open.`
+        };
+      }
+      if (phase === 'validating') {
+        return {
+          ...common,
+          tone: 'progress',
+          buttonLabel: 'Checking…',
+          title: 'Validating memory',
+          detail: state.progress
         };
       }
       if (phase === 'cancelling') {
@@ -726,7 +828,7 @@
           tone: 'success',
           buttonLabel: 'Compact',
           title: 'Compaction complete',
-          detail: 'The compacted continuation is ready.'
+          detail: state.detail || 'Local context updated. Provider history is unchanged.'
         };
       }
       if (phase === 'cancelled') {
@@ -781,6 +883,1137 @@
         ${action}
       </div>
     `;
+    }
+
+    function contextBackgroundMessage(type, payload = {}) {
+      if (!chromeApi?.runtime?.sendMessage) return Promise.resolve(null);
+      return chromeApi.runtime.sendMessage({ type, payload });
+    }
+
+    async function loadObservedRecord(providerKey, conversationFacet, sessionId) {
+      try {
+        const response = await contextBackgroundMessage('GET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', {
+          providerKey,
+          conversationFacet,
+          sessionId
+        });
+        if (!response?.ok) return null;
+        return LocalChatContextMeter.normalizeObservedRecord(response.record) || null;
+      } catch {
+        return null;
+      }
+    }
+
+    async function saveObservedRecord(providerKey, conversationFacet, sessionId, record) {
+      const normalized = LocalChatContextMeter.normalizeObservedRecord(record);
+      if (!normalized) return false;
+      try {
+        const response = await contextBackgroundMessage('SET_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', {
+          providerKey,
+          conversationFacet,
+          sessionId,
+          record: normalized
+        });
+        return Boolean(response?.ok);
+      } catch {
+        return false;
+      }
+    }
+
+    async function migrateObservedRecord(payload) {
+      try {
+        const response = await contextBackgroundMessage('MIGRATE_LOCAL_CHAT_CONTEXT_OBSERVED_STATE', payload);
+        return Boolean(response?.ok && response.migrated);
+      } catch {
+        return false;
+      }
+    }
+
+    async function loadContextSettings() {
+      if (contextSettingsLoaded) return contextSettings;
+      if (contextSettingsLoadPromise) return contextSettingsLoadPromise;
+      contextSettingsLoadPromise = (async () => {
+        try {
+          const response = await contextBackgroundMessage('GET_LOCAL_CHAT_CONTEXT_SETTINGS');
+          if (response && !response.ok) throw new Error(response.error || 'Could not load context settings.');
+          contextSettings = LocalChatContextMeter.parseStoredContextSettings(response?.settings ?? null);
+        } catch {
+          contextSettings = LocalChatContextMeter.normalizeContextSettings();
+        }
+        contextSettingsLoaded = true;
+        contextSettingsLoadPromise = null;
+        return contextSettings;
+      })();
+      return contextSettingsLoadPromise;
+    }
+
+    function applyContextSettingsUpdate(settings) {
+      try {
+        contextSettings = LocalChatContextMeter.normalizeContextSettings(settings);
+      } catch {
+        return false;
+      }
+      contextSettingsLoaded = true;
+      contextSettingsLoadPromise = null;
+      contextEstimateCacheKey = '';
+      contextEstimateSeq++;
+      scheduleContextEstimateRefresh();
+      applyContextEvaluation();
+      refreshContextUi();
+      return true;
+    }
+
+    function activeContextSessionId() {
+      return localSidebarData.activeSessionId || localSidebarData.activeSession?.id || '';
+    }
+
+    function contextConversationKey(providerKey, conversationFacet, sessionId) {
+      return `${providerKey || 'unknown'}:${conversationFacet || 'unknown'}:${sessionId || ''}`;
+    }
+
+    function currentProviderConversation() {
+      let identity;
+      if (getProviderConversationIdentity) {
+        try {
+          identity = getProviderConversationIdentity();
+        } catch {
+          identity = null;
+        }
+      } else {
+        try {
+          const providers =
+            typeof require === 'function' ? require('./content-providers') : globalThis.LocalChatContentProviders;
+          const locationLike = typeof location !== 'undefined' ? location : globalThis.location;
+          identity = providers?.providerConversationIdentity?.(locationLike) || null;
+        } catch {
+          identity = null;
+        }
+      }
+      const facet = LocalChatContextMeter.conversationIdentityFacet(identity);
+      if (!identity || typeof identity.key !== 'string' || !identity.key) {
+        return { key: 'unknown', kind: 'unknown', facet, known: false };
+      }
+      return { key: identity.key, kind: identity.kind || 'unknown', facet, known: true };
+    }
+
+    function isNewChatIdentity(identity) {
+      return identity.known && (identity.kind === 'new' || identity.kind === 'temporary-new');
+    }
+
+    function isConcreteConversationIdentity(identity) {
+      return identity.known && (identity.kind === 'conversation' || identity.kind === 'temporary');
+    }
+
+    function migrateContextSuggestion(fromKey, toKey) {
+      if (!fromKey || !toKey || fromKey === toKey) return;
+      const previousDismissal = contextSuggestionTracker.get(fromKey);
+      if (!previousDismissal) return;
+      const keepTarget = Boolean(contextSuggestionTracker.get(toKey));
+      contextSuggestionTracker.clear(fromKey);
+      if (!keepTarget) contextSuggestionTracker.dismiss(toKey, previousDismissal);
+    }
+
+    function noteProviderSubmission(details = {}) {
+      const providerKey = providerInfo().key || 'unknown';
+      const identity = currentProviderConversation();
+      if (!isNewChatIdentity(identity)) return false;
+      const evidence = {
+        providerKey,
+        key: identity.key,
+        facet: identity.facet,
+        at: Date.now(),
+        confirmed: !details.confirmation
+      };
+      evidence.confirmation = details.confirmation?.then((confirmed) => {
+        evidence.confirmed = confirmed;
+        evidence.confirmation = null;
+      });
+      pendingNewChatSubmission = evidence;
+      return true;
+    }
+
+    function consumeNewChatSubmissionEvidence(providerKey, previousIdentity) {
+      const evidence = pendingNewChatSubmission;
+      pendingNewChatSubmission = null;
+      if (!evidence) return false;
+      if (
+        evidence.providerKey !== providerKey ||
+        evidence.key !== previousIdentity.key ||
+        evidence.facet !== previousIdentity.facet
+      ) {
+        return false;
+      }
+      if (!Number.isFinite(evidence.at) || Date.now() - evidence.at > NEW_CHAT_SUBMISSION_EVIDENCE_MS) {
+        return false;
+      }
+      return evidence.confirmed;
+    }
+
+    function isCurrentContextConversation(providerKey, sessionId, identity) {
+      if (!sessionId || activeContextSessionId() !== sessionId) return false;
+      if ((providerInfo().key || 'unknown') !== providerKey) return false;
+      const current = currentProviderConversation();
+      return current.key === identity.key && current.facet === identity.facet;
+    }
+
+    async function discardNewChatBaseline(providerKey, conversationFacet, sessionId) {
+      contextSuggestionTracker.clear(contextConversationKey(providerKey, conversationFacet, sessionId));
+      await saveObservedRecord(providerKey, conversationFacet, sessionId, {
+        baselineTokens: 0,
+        anchorMessageId: null,
+        awaitingAnchor: true
+      });
+    }
+
+    async function completePendingNewChatTransition(providerKey, sessionId, identity) {
+      if (!pendingNewChatTransition) return false;
+      if (
+        pendingNewChatTransition.sessionId !== sessionId ||
+        pendingNewChatTransition.toFacet !== identity.facet ||
+        (pendingNewChatTransition.providerKey && pendingNewChatTransition.providerKey !== providerKey) ||
+        !isConcreteConversationIdentity(identity)
+      ) {
+        return false;
+      }
+      const transition = pendingNewChatTransition;
+      pendingNewChatTransition = null;
+      const current = () => isCurrentContextConversation(providerKey, sessionId, identity);
+      const existing = await loadObservedRecord(providerKey, identity.facet, sessionId);
+      if (!current()) return false;
+      if (existing) {
+        contextEstimateCacheKey = '';
+        await discardNewChatBaseline(providerKey, transition.fromFacet, sessionId);
+        return true;
+      }
+      const migrated = await migrateObservedRecord({
+        providerKey,
+        fromConversationFacet: transition.fromFacet,
+        toConversationFacet: identity.facet,
+        fromSessionId: sessionId,
+        toSessionId: sessionId
+      });
+      if (!current()) return false;
+      contextEstimateCacheKey = '';
+      if (migrated) {
+        migrateContextSuggestion(
+          contextConversationKey(providerKey, transition.fromFacet, sessionId),
+          contextConversationKey(providerKey, identity.facet, sessionId)
+        );
+      } else {
+        contextSuggestionTracker.clear(contextConversationKey(providerKey, transition.fromFacet, sessionId));
+      }
+      return true;
+    }
+
+    async function syncContextConversationState() {
+      const providerKey = providerInfo().key || 'unknown';
+      const sessionId = activeContextSessionId();
+      if (!sessionId) {
+        lastContextActiveSessionId = '';
+        pendingNewChatTransition = null;
+        pendingNewChatSubmission = null;
+        return;
+      }
+
+      const identity = currentProviderConversation();
+      const conversationKey = contextConversationKey(providerKey, identity.facet, sessionId);
+      const current = () => isCurrentContextConversation(providerKey, sessionId, identity);
+      const previous = lastProviderIdentity;
+
+      if (lastContextActiveSessionId && lastContextActiveSessionId !== sessionId) {
+        const previousSessionId = lastContextActiveSessionId;
+        lastContextActiveSessionId = sessionId;
+        const active = getActiveLocalSidebarSession();
+        const isCompactedChild = active?.kind === 'compacted' && active?.parentSessionId === previousSessionId;
+        if (isCompactedChild) {
+          migrateContextSuggestion(
+            contextConversationKey(providerKey, identity.facet, previousSessionId),
+            conversationKey
+          );
+          await migrateObservedRecord({
+            providerKey,
+            fromConversationFacet: identity.facet,
+            toConversationFacet: identity.facet,
+            fromSessionId: previousSessionId,
+            toSessionId: sessionId
+          });
+          if (!current()) return;
+          contextEstimateCacheKey = '';
+        }
+      } else {
+        lastContextActiveSessionId = sessionId;
+      }
+      if (pendingNewChatTransition && pendingNewChatTransition.sessionId !== sessionId) {
+        pendingNewChatTransition = null;
+      }
+      if (!current()) return;
+      lastProviderIdentity = identity;
+
+      if (!previous) {
+        if (isNewChatIdentity(identity)) {
+          pendingNewChatSubmission = null;
+          const existing = await loadObservedRecord(providerKey, identity.facet, sessionId);
+          if (!current()) return;
+          if (!existing) {
+            await saveObservedRecord(providerKey, identity.facet, sessionId, {
+              baselineTokens: 0,
+              anchorMessageId: null,
+              awaitingAnchor: true
+            });
+            if (!current()) return;
+            contextSuggestionTracker.clear(conversationKey);
+            contextEstimateCacheKey = '';
+          }
+        }
+      } else if (previous.key !== identity.key || previous.facet !== identity.facet) {
+        if (isNewChatIdentity(previous) && isConcreteConversationIdentity(identity)) {
+          const verifiedFirstSubmission = consumeNewChatSubmissionEvidence(providerKey, previous);
+          if (verifiedFirstSubmission) {
+            pendingNewChatTransition = {
+              providerKey,
+              fromFacet: previous.facet,
+              toFacet: identity.facet,
+              sessionId
+            };
+            await completePendingNewChatTransition(providerKey, sessionId, identity);
+          } else {
+            pendingNewChatTransition = null;
+            await discardNewChatBaseline(providerKey, previous.facet, sessionId);
+            if (!current()) return;
+            contextEstimateCacheKey = '';
+          }
+        } else if (isNewChatIdentity(identity)) {
+          pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
+          await saveObservedRecord(providerKey, identity.facet, sessionId, {
+            baselineTokens: 0,
+            anchorMessageId: null,
+            awaitingAnchor: true
+          });
+          if (!current()) return;
+          contextSuggestionTracker.clear(conversationKey);
+          contextEstimateCacheKey = '';
+        } else if (isConcreteConversationIdentity(identity)) {
+          pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
+          contextEstimateCacheKey = '';
+        } else {
+          pendingNewChatTransition = null;
+          pendingNewChatSubmission = null;
+          contextEstimateCacheKey = '';
+        }
+      } else if (isConcreteConversationIdentity(identity)) {
+        await completePendingNewChatTransition(providerKey, sessionId, identity);
+      }
+    }
+
+    function applyContextEvaluation() {
+      const providerKey = contextEstimateState.providerKey || providerInfo().key || 'unknown';
+      const sessionId = contextEstimateState.sessionId || activeContextSessionId();
+      const conversationFacet = contextEstimateState.conversationFacet || currentProviderConversation().facet;
+      const model = String(getProviderModel(providerInfo()) || '');
+      const resolved = LocalChatContextMeter.resolveContextWindow(contextSettings, providerKey, model);
+      const observedSource = contextEstimateState.observedSource;
+      const observedActive = observedSource === 'observed' && Number.isFinite(contextEstimateState.observedTokens);
+      const usage = observedActive
+        ? LocalChatContextMeter.evaluateContextUsage({
+            usageTokens: contextEstimateState.observedTokens,
+            windowTokens: resolved.window,
+            thresholds: contextSettings.thresholds
+          })
+        : {
+            available: false,
+            usageTokens:
+              observedSource === 'partial' && Number.isFinite(contextEstimateState.observedTokens)
+                ? Math.round(contextEstimateState.observedTokens)
+                : null,
+            windowTokens: resolved.window,
+            percentage: null,
+            percentDisplay: null,
+            level: 'none',
+            remainingTokens: null,
+            reserveTokens: null,
+            thresholds: contextSettings.thresholds,
+            reason: observedSource === 'partial' ? 'partial' : 'unobserved'
+          };
+      contextEstimateState.usage = usage;
+      contextEstimateState.level = observedActive ? usage.level : 'none';
+      contextEstimateState.suggestionLevel =
+        observedActive && sessionId
+          ? contextSuggestionTracker.evaluate(
+              contextConversationKey(providerKey, conversationFacet, sessionId),
+              usage.level
+            )
+          : null;
+    }
+
+    function contextLevelLabel(level) {
+      if (level === 'warn') return 'Warning';
+      if (level === 'suggest') return 'Suggestion';
+      return 'Estimated';
+    }
+
+    function renderContextSuggestion(level) {
+      if (!level) return '';
+      const compactionRunning = isCompactionRunning() || Boolean(compactionPresentation().running);
+      const busy = compactionRunning || isFreshChatRunning();
+      const warning = level === 'warn';
+      const detail = warning ? 'Context nearly full.' : 'Compact older turns.';
+      return `
+      <div class="local-chat-context-suggestion ${warning ? 'warn' : 'suggest'}" role="status" aria-live="polite" data-local-context-suggestion="${warning ? 'warn' : 'suggest'}">
+        <div class="local-chat-context-suggestion-line">
+          <span class="local-chat-context-suggestion-badge">${warning ? 'Warning' : 'Suggestion'}</span>
+          <span class="local-chat-context-suggestion-detail">${escapeHtml(detail)}</span>
+          <button type="button" class="local-chat-context-details-toggle" data-local-sidebar-context-suggestion-dismiss aria-label="Dismiss compaction suggestion">Dismiss</button>
+        </div>
+        <div class="local-chat-context-suggestion-actions">
+          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-context-suggestion-compact aria-label="Compact older exchanges into local working context"${busy || !activeContextSessionId() ? ' disabled' : ''}>Compact</button>
+          ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-context-suggestion-fresh aria-label="Compact and continue in a fresh provider chat"${busy || !activeContextSessionId() ? ' disabled' : ''}>Compact &amp; Continue</button>` : ''}
+        </div>
+      </div>
+    `;
+    }
+
+    function renderContextMeter() {
+      const providerKey = providerInfo().key || 'unknown';
+      const sessionId = activeContextSessionId();
+      const resolved = LocalChatContextMeter.resolveContextWindow(
+        contextSettings,
+        providerKey,
+        String(getProviderModel(providerInfo()) || '')
+      );
+      const state = contextEstimateState;
+      const hasEstimate = state.status === 'ready' && state.estimate && state.sessionId === sessionId;
+      const usage =
+        state.usage || LocalChatContextMeter.evaluateContextUsage({ usageTokens: null, windowTokens: resolved.window });
+      const fmt = LocalChatContextMeter.formatEstimatedTokens;
+
+      if (!sessionId) return '';
+
+      const settingsButton = `<button type="button" class="local-chat-sidebar-icon local-chat-context-settings" data-local-sidebar-context-settings aria-label="Context window settings" title="Context window settings">⚙</button>`;
+      const header = (statusText) => `
+      <div class="local-chat-context-header">
+        <div class="local-chat-context-heading"><span class="local-chat-context-label">Context</span><span class="local-chat-context-status">· ${escapeHtml(statusText)}</span></div>
+        ${settingsButton}
+      </div>
+    `;
+
+      if (!hasEstimate) {
+        const message = state.status === 'error' ? 'Context estimate unavailable.' : 'Estimating context…';
+        return `
+        <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="none" aria-label="Context estimate">
+          ${header(state.status === 'error' ? 'unavailable' : 'estimating')}
+          <div class="local-chat-context-note"${state.status === 'error' ? ' role="status"' : ''}>${escapeHtml(message)}</div>
+        </div>
+      `;
+      }
+
+      const estimate = state.estimate;
+      const working = estimate.workingContext;
+      const archived = estimate.archived;
+      const compactionInfo = estimate.compaction;
+      const observedTokens = state.observedTokens;
+      const windowTokens = resolved.window;
+      const level = state.level || 'none';
+      const compact = LocalChatContextMeter.formatCompactTokens;
+      let progress;
+      let usageLine;
+      let statusText;
+      const observedSource = state.observedSource;
+      if (observedSource === 'observed' && usage.available && windowTokens) {
+        const percent = usage.percentDisplay;
+        const clampedPercent = Math.min(100, Math.max(0, percent));
+        const levelText = level === 'none' ? '' : ` · ${contextLevelLabel(level)}`;
+        statusText = `${percent}% estimated${levelText}`;
+        usageLine = `~${compact(observedTokens)} / ${compact(windowTokens)} est. tokens`;
+        progress = `
+          <div class="local-chat-context-barlevel ${escapeHtml(level)}" role="progressbar" aria-label="Estimated provider conversation usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${clampedPercent}" aria-valuetext="Estimated ${percent}% of the configured context window, about ${fmt(observedTokens)} of ${fmt(windowTokens)} tokens">
+            <span style="width:${clampedPercent}%"></span>
+          </div>
+        `;
+      } else if (observedSource === 'observed') {
+        statusText = 'window unknown';
+        usageLine = `~${compact(observedTokens)} est. tokens`;
+        progress = `
+          <div class="local-chat-context-barlevel unknown" role="img" aria-label="Context window unknown. Estimated provider chat usage is about ${fmt(observedTokens)} tokens.">
+            <span style="width:0%"></span>
+          </div>
+        `;
+      } else if (observedSource === 'partial') {
+        statusText = 'partially observed';
+        usageLine = `~${compact(observedTokens)}+ est. tokens`;
+        progress = `
+          <div class="local-chat-context-barlevel unknown" role="img" aria-label="Provider activity is partially observed. At least about ${fmt(observedTokens)} estimated tokens are known.">
+            <span style="width:0%"></span>
+          </div>
+        `;
+      } else {
+        statusText = 'not observed';
+        usageLine = 'Not observed';
+        progress = `
+          <div class="local-chat-context-barlevel unknown" role="img" aria-label="Provider activity is not observed.">
+            <span style="width:0%"></span>
+          </div>
+        `;
+      }
+
+      const partialLine = estimate.partialHistory
+        ? `Compacted working context (partial history: ${Number(working?.coveredMessageCount || 0)} covered, ${Number(working?.retainedMessageCount ?? estimate.messageCount ?? 0)} retained messages).`
+        : 'Full archive history.';
+      const workingLine = working?.available
+        ? `Working context ~${fmt(working.estimatedTokens)} est. · Archived chat ~${fmt(archived?.estimatedTokens)} est.`
+        : `Working context unavailable · Archived chat ~${fmt(archived?.estimatedTokens)} est.`;
+
+      let compactionLine = '';
+      if (compactionInfo?.available) {
+        const retained = Number(compactionInfo.retainedMessages || 0);
+        if (compactionInfo.status === 'ready') {
+          const reductionPercent =
+            compactionInfo.beforeTokens > 0
+              ? Math.round((compactionInfo.reductionTokens / compactionInfo.beforeTokens) * 100)
+              : 0;
+          compactionLine = `Compaction estimate: ~${fmt(compactionInfo.beforeTokens)} → ~${fmt(compactionInfo.afterTokens)} est. tokens (saves ~${fmt(compactionInfo.reductionTokens)} est., ${reductionPercent}% reduction) · retains ${retained} messages.${compactionInfo.rebuildRequired ? ' Rebuild required.' : ''}${compactionInfo.overflow ? ' Continuation may exceed the context budget.' : ''}`;
+        } else if (compactionInfo.reason === 'no_eligible_messages') {
+          compactionLine = `Compaction estimate: no older exchanges eligible · retains ${retained} messages.`;
+        } else if (compactionInfo.warning) {
+          compactionLine = `Compaction estimate: ${escapeHtml(compactionInfo.warning.code === 'required_exchange_too_large' ? 'next exchange is too large for the input budget' : 'no summary output space in the input budget')} · retains ${retained} messages.`;
+        } else {
+          compactionLine = `Compaction estimate: ${escapeHtml(compactionInfo.reason || 'unavailable')} · retains ${retained} messages.`;
+        }
+      } else if (compactionInfo) {
+        compactionLine = `Compaction estimate unavailable (${escapeHtml(compactionInfo.reason || 'unavailable')}).`;
+      }
+
+      const reservePercent = contextSettings.thresholds.reservePercent;
+      const reserveLine =
+        Number.isFinite(windowTokens) && windowTokens
+          ? `${reservePercent}% (~${fmt(Math.floor((windowTokens * reservePercent) / 100))} est. tokens)`
+          : `${reservePercent}% of configured window`;
+      const sourceLine =
+        observedSource === 'observed'
+          ? 'Observed from a verified provider baseline plus local archive appends.'
+          : observedSource === 'partial'
+            ? 'Partially observed: the local archive anchor is missing.'
+            : 'Provider activity is not observed. Archived history and working context are local estimates, not provider usage.';
+      const detailsId = 'local-chat-context-details';
+      const detailsHidden = contextDetailsExpanded ? '' : ' hidden';
+
+      return `
+      <div class="local-chat-context-meter" data-local-context-meter data-local-context-level="${escapeHtml(level)}" aria-label="Context estimate">
+        ${header(statusText)}
+        ${progress}
+        <div class="local-chat-context-summary">
+          <div class="local-chat-context-usage">${escapeHtml(usageLine)}</div>
+          <button type="button" class="local-chat-context-details-toggle" data-local-sidebar-context-details aria-expanded="${contextDetailsExpanded ? 'true' : 'false'}" aria-controls="${detailsId}">${contextDetailsExpanded ? 'Hide details' : 'Details'}</button>
+        </div>
+        ${state.suggestionLevel ? renderContextSuggestion(state.suggestionLevel) : ''}
+        <div class="local-chat-context-details" id="${detailsId}"${detailsHidden}>
+          <div class="local-chat-context-breakdown">${escapeHtml(workingLine)}</div>
+          ${working?.pinnedContextEstimatedTokens ? `<div class="local-chat-context-breakdown">Pins: ~${fmt(working.pinnedContextEstimatedTokens)} additional est. tokens</div>` : ''}
+          <div class="local-chat-context-breakdown">${escapeHtml(partialLine)}</div>
+          ${compactionLine ? `<div class="local-chat-context-breakdown">${compactionLine}</div>` : ''}
+          <div class="local-chat-context-breakdown">Reply reserve: ${escapeHtml(reserveLine)}</div>
+          <div class="local-chat-context-note">${escapeHtml(sourceLine)} Counts are UTF-8 byte-based estimates; local estimates only and hidden provider context is unknown.</div>
+        </div>
+      </div>
+    `;
+    }
+
+    function refreshContextUi() {
+      return refreshCompactionUi();
+    }
+
+    function contextMetadataKeyFor(sessionId, providerKey, conversationFacet) {
+      const active = getActiveLocalSidebarSession();
+      const summary =
+        (Array.isArray(localSidebarData.sessions) ? localSidebarData.sessions : []).find(
+          (session) => session.id === sessionId
+        ) || active;
+      return [
+        sessionId,
+        providerKey,
+        conversationFacet || 'unknown',
+        summary?.messageCount ?? '',
+        summary?.updatedAt ?? '',
+        summary?.pinRevision ?? 0,
+        String(getProviderModel(providerInfo()) || '')
+      ].join('|');
+    }
+
+    function contextCacheKeyFor(sessionId, providerKey, conversationFacet, anchorMessageId) {
+      return `${contextMetadataKeyFor(sessionId, providerKey, conversationFacet)}|${anchorMessageId || ''}`;
+    }
+
+    function contextRequestMetadataMatches(sessionId, providerKey, conversationFacet, expectedMetadataKey) {
+      return contextMetadataKeyFor(sessionId, providerKey, conversationFacet) === expectedMetadataKey;
+    }
+
+    async function getContinuationBudget() {
+      await loadContextSettings();
+      const provider = providerInfo();
+      const { window } = LocalChatContextMeter.resolveContextWindow(
+        contextSettings,
+        provider.key,
+        getProviderModel(provider)
+      );
+      return window
+        ? Math.max(1, Math.floor((window * (100 - contextSettings.thresholds.reservePercent)) / 100))
+        : null;
+    }
+
+    function compactionScopeKey() {
+      const provider = providerInfo();
+      return JSON.stringify([
+        provider.key,
+        currentProviderConversation().facet,
+        location.href,
+        currentLocalChatTarget()?.sessionId,
+        getProviderModel(provider),
+        contextSettings.providers[provider.key]?.activeModel
+      ]);
+    }
+
+    async function openCompactionPreferences() {
+      const target = currentLocalChatTarget();
+      const page = location.href;
+      await loadContextSettings();
+      if (page !== location.href || target?.sessionId !== currentLocalChatTarget()?.sessionId) return;
+      const provider = providerInfo();
+      preferencesDialog =
+        compactionPreferencesDialog.open({
+          send: contextBackgroundMessage,
+          dialogUrl: chromeApi?.runtime?.getURL?.('compaction-preferences-dialog.html'),
+          scope: { ...target, key: compactionScopeKey(), providerKey: provider.key, providerName: provider.name },
+          getScopeKey: compactionScopeKey,
+          getBudget: getContinuationBudget,
+          automationSettings,
+          supportsFresh: supportsFreshChat(),
+          start: (options) => {
+            if (isCompactionRunning() || isFreshChatRunning()) {
+              showToast('A compaction is already in progress.', true);
+              return;
+            }
+            Promise.resolve(options.fresh ? startFreshChat(options) : startCompaction(options)).catch(() => {});
+          },
+          onSave: () => refreshContextEstimate({ force: true }).catch(() => {}),
+          onError: (message) => showToast(message, true),
+          focusFallback: () => document.querySelector('[data-local-sidebar-compaction-preferences]')
+        }) || preferencesDialog;
+    }
+
+    async function refreshContextEstimate({ force = false } = {}) {
+      preferencesDialog?.checkScope();
+      const seq = ++contextEstimateSeq;
+      if (!activeContextSessionId()) {
+        contextEstimateState = {
+          status: 'idle',
+          sessionId: '',
+          providerKey: '',
+          conversationFacet: '',
+          estimate: null,
+          observedTokens: null,
+          observedSource: '',
+          usage: null,
+          level: 'none',
+          suggestionLevel: null,
+          error: '',
+          anchorMessageId: ''
+        };
+        contextEstimateCacheKey = '';
+        refreshContextUi();
+        return contextEstimateState;
+      }
+
+      await loadContextSettings();
+      // An SPA can assign its conversation URL before the send check finishes.
+      // Wait before synchronizing identity so that transition can use the result.
+      if (pendingNewChatSubmission?.confirmation) await pendingNewChatSubmission.confirmation;
+      if (seq !== contextEstimateSeq) return contextEstimateState;
+      const providerKey = providerInfo().key || 'unknown';
+      const sessionId = activeContextSessionId();
+      if (!sessionId) {
+        contextEstimateState = {
+          status: 'idle',
+          sessionId: '',
+          providerKey: '',
+          conversationFacet: '',
+          estimate: null,
+          observedTokens: null,
+          observedSource: '',
+          usage: null,
+          level: 'none',
+          suggestionLevel: null,
+          error: '',
+          anchorMessageId: ''
+        };
+        contextEstimateCacheKey = '';
+        refreshContextUi();
+        return contextEstimateState;
+      }
+      const identityBeforeSync = currentProviderConversation();
+      await syncContextConversationState();
+      if (seq !== contextEstimateSeq) return contextEstimateState;
+      if (!isCurrentContextConversation(providerKey, sessionId, identityBeforeSync)) {
+        scheduleContextEstimateRefresh();
+        return contextEstimateState;
+      }
+      const identity = currentProviderConversation();
+
+      const record = await loadObservedRecord(providerKey, identity.facet, sessionId);
+      if (seq !== contextEstimateSeq) return contextEstimateState;
+      if (!isCurrentContextConversation(providerKey, sessionId, identity)) {
+        scheduleContextEstimateRefresh();
+        return contextEstimateState;
+      }
+      const anchorMessageId = record && !record.awaitingAnchor ? record.anchorMessageId || '' : '';
+      const requestMetadataKey = contextMetadataKeyFor(sessionId, providerKey, identity.facet);
+      const cacheKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, anchorMessageId);
+      if (
+        !force &&
+        contextEstimateState.status === 'ready' &&
+        contextEstimateState.sessionId === sessionId &&
+        contextEstimateState.providerKey === providerKey &&
+        contextEstimateState.conversationFacet === identity.facet &&
+        contextEstimateCacheKey === cacheKey
+      ) {
+        return contextEstimateState;
+      }
+
+      const switchingConversation =
+        contextEstimateState.sessionId !== sessionId ||
+        contextEstimateState.providerKey !== providerKey ||
+        contextEstimateState.conversationFacet !== identity.facet;
+      contextEstimateState = {
+        ...(switchingConversation
+          ? { estimate: null, observedTokens: null, observedSource: '', usage: null, suggestionLevel: null }
+          : {}),
+        status: 'loading',
+        sessionId,
+        providerKey,
+        conversationFacet: identity.facet,
+        error: '',
+        anchorMessageId
+      };
+      if (switchingConversation) refreshContextUi();
+
+      try {
+        if (!chromeApi?.runtime?.sendMessage) throw new Error('Browser extension APIs are unavailable.');
+        const providerBudget = await getContinuationBudget();
+        if (seq !== contextEstimateSeq || !isCurrentContextConversation(providerKey, sessionId, identity))
+          return contextEstimateState;
+        const response = await chromeApi.runtime.sendMessage({
+          type: 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE',
+          payload: {
+            sessionId,
+            ...(anchorMessageId ? { anchorMessageId } : {}),
+            useCompactionPreferences: true,
+            providerBudget
+          }
+        });
+        if (seq !== contextEstimateSeq) return contextEstimateState;
+        if (!isCurrentContextConversation(providerKey, sessionId, identity)) {
+          scheduleContextEstimateRefresh();
+          return contextEstimateState;
+        }
+        if (!contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)) {
+          scheduleContextEstimateRefresh();
+          return contextEstimateState;
+        }
+        if (!response?.ok) throw new Error(response?.error || 'Could not estimate context.');
+        const estimate = response.estimate;
+        if (!estimate || estimate.sessionId !== sessionId) throw new Error('Context estimate response is invalid.');
+
+        const wasAwaitingAnchor = Boolean(record?.awaitingAnchor);
+        let currentRecord = record;
+        if (currentRecord?.awaitingAnchor) {
+          currentRecord = {
+            baselineTokens: currentRecord.baselineTokens,
+            anchorMessageId: estimate.contextBoundaryMessageId || null,
+            awaitingAnchor: false
+          };
+          await saveObservedRecord(providerKey, identity.facet, sessionId, currentRecord);
+          if (seq !== contextEstimateSeq) return contextEstimateState;
+          if (
+            !isCurrentContextConversation(providerKey, sessionId, identity) ||
+            !contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)
+          ) {
+            scheduleContextEstimateRefresh();
+            return contextEstimateState;
+          }
+        }
+        const observed = LocalChatContextMeter.estimateObservedUsage({ record: currentRecord, estimate });
+        let observedTokens = observed.tokens;
+        let observedSource = observed.source;
+        if (wasAwaitingAnchor && currentRecord && !currentRecord.awaitingAnchor) {
+          // The anchor is established now; messages appended after it start on the next estimate.
+          observedTokens = currentRecord.baselineTokens;
+          observedSource = 'observed';
+        }
+        const resolvedAnchor =
+          currentRecord && !currentRecord.awaitingAnchor ? currentRecord.anchorMessageId || '' : '';
+        contextEstimateState = {
+          status: 'ready',
+          sessionId,
+          providerKey,
+          conversationFacet: identity.facet,
+          estimate,
+          observedTokens,
+          observedSource,
+          usage: null,
+          level: 'none',
+          suggestionLevel: null,
+          error: '',
+          anchorMessageId: resolvedAnchor
+        };
+        contextEstimateCacheKey = contextCacheKeyFor(sessionId, providerKey, identity.facet, resolvedAnchor);
+        applyContextEvaluation();
+        refreshContextUi();
+        return contextEstimateState;
+      } catch (error) {
+        if (seq !== contextEstimateSeq) return contextEstimateState;
+        if (!isCurrentContextConversation(providerKey, sessionId, identity)) return contextEstimateState;
+        if (!contextRequestMetadataMatches(sessionId, providerKey, identity.facet, requestMetadataKey)) {
+          scheduleContextEstimateRefresh();
+          return contextEstimateState;
+        }
+        contextEstimateState = {
+          ...contextEstimateState,
+          status: 'error',
+          error: error?.message || 'Could not estimate context.'
+        };
+        refreshContextUi();
+        return contextEstimateState;
+      }
+    }
+
+    function scheduleContextEstimateRefresh({ force = false, delay = CONTEXT_METER_DEBOUNCE_MS } = {}) {
+      clearTimeout(contextEstimateTimer);
+      const wait = Number.isFinite(delay) ? Math.max(0, delay) : CONTEXT_METER_DEBOUNCE_MS;
+      contextEstimateTimer = setTimeout(() => {
+        contextEstimateTimer = null;
+        refreshContextEstimate({ force }).catch(() => {});
+      }, wait);
+      return contextEstimateTimer;
+    }
+
+    async function noteFreshProviderConversation({ sessionId, baselineTokens } = {}) {
+      const providerKey = providerInfo().key || 'unknown';
+      const safeSessionId = String(sessionId || activeContextSessionId() || '');
+      if (!safeSessionId) return false;
+      const identity = currentProviderConversation();
+      const saved = await saveObservedRecord(providerKey, identity.facet, safeSessionId, {
+        baselineTokens: Math.max(0, Math.round(Number(baselineTokens) || 0)),
+        anchorMessageId: null,
+        awaitingAnchor: true
+      });
+      const activeSessionNow = activeContextSessionId();
+      if (!isCurrentContextConversation(providerKey, safeSessionId, identity) && activeSessionNow) {
+        return saved;
+      }
+      if ((providerInfo().key || 'unknown') !== providerKey) return saved;
+      if (currentProviderConversation().key !== identity.key) return saved;
+      contextSuggestionTracker.clear(contextConversationKey(providerKey, identity.facet, safeSessionId));
+      contextEstimateCacheKey = '';
+      lastContextActiveSessionId = safeSessionId;
+      lastProviderIdentity = identity;
+      pendingNewChatTransition = null;
+      pendingNewChatSubmission = null;
+      scheduleContextEstimateRefresh({ force: true });
+      return true;
+    }
+
+    function dismissContextSuggestion() {
+      const providerKey = contextEstimateState.providerKey || providerInfo().key || 'unknown';
+      const sessionId = contextEstimateState.sessionId || activeContextSessionId();
+      const conversationFacet = contextEstimateState.conversationFacet || currentProviderConversation().facet;
+      if (!sessionId) return false;
+      contextSuggestionTracker.dismiss(
+        contextConversationKey(providerKey, conversationFacet, sessionId),
+        contextEstimateState.level
+      );
+      contextEstimateState.suggestionLevel = null;
+      refreshContextUi();
+      return true;
+    }
+
+    function openContextSettingsDialog() {
+      return new Promise((resolve) => {
+        if (typeof document === 'undefined' || !document.body) {
+          resolve(null);
+          return;
+        }
+        const providerKey = providerInfo().key || 'unknown';
+        const providerName = providerInfo().name || 'provider';
+        const settings = LocalChatContextMeter.ensureProvider(contextSettings, providerKey);
+        const provider = settings.providers[providerKey];
+        const activeModel = provider.activeModel || '';
+        const modelWindow = activeModel ? provider.models[activeModel] : null;
+        const previousFocus = document.activeElement;
+        const overlay = document.createElement('div');
+        overlay.id = CONTEXT_SETTINGS_MODAL_ID;
+        overlay.className = 'local-chat-modal-backdrop';
+        overlay.dataset.localChatProvider = providerKey;
+        overlay.innerHTML = `
+      <div class="local-chat-modal-card local-chat-modal-card--compact" role="dialog" aria-modal="true" aria-labelledby="localChatContextSettingsTitle">
+        <div class="local-chat-modal-header">
+          <div>
+            <div class="local-chat-modal-eyebrow">Local Chat</div>
+            <h2 id="localChatContextSettingsTitle">Context window settings</h2>
+            <p>${escapeHtml(providerName)} window and compaction thresholds. Counts are local estimates only.</p>
+          </div>
+          <button type="button" class="local-chat-modal-close" aria-label="Close">×</button>
+        </div>
+        <div class="local-chat-modal-form local-chat-context-settings-form">
+          <label for="localChatContextProviderWindow">Provider context window (tokens, blank = unknown)</label>
+          <input id="localChatContextProviderWindow" class="local-chat-modal-input" type="number" min="${LocalChatContextMeter.MIN_WINDOW_TOKENS}" max="${LocalChatContextMeter.MAX_WINDOW_TOKENS}" step="1000" inputmode="numeric" value="${provider.window ?? ''}" />
+          <label for="localChatContextModelName">Model override name (optional)</label>
+          <input id="localChatContextModelName" class="local-chat-modal-input" type="text" maxlength="80" autocomplete="off" value="${escapeHtml(activeModel)}" />
+          <label for="localChatContextModelWindow">Model context window (tokens)</label>
+          <input id="localChatContextModelWindow" class="local-chat-modal-input" type="number" min="${LocalChatContextMeter.MIN_WINDOW_TOKENS}" max="${LocalChatContextMeter.MAX_WINDOW_TOKENS}" step="1000" inputmode="numeric" value="${modelWindow ?? ''}" />
+          <div class="local-chat-context-settings-row">
+            <div>
+              <label for="localChatContextSuggestPercent">Suggest at %</label>
+              <input id="localChatContextSuggestPercent" class="local-chat-modal-input" type="number" min="1" max="99" step="1" inputmode="numeric" value="${settings.thresholds.suggestPercent}" />
+            </div>
+            <div>
+              <label for="localChatContextWarnPercent">Warn at %</label>
+              <input id="localChatContextWarnPercent" class="local-chat-modal-input" type="number" min="1" max="100" step="1" inputmode="numeric" value="${settings.thresholds.warnPercent}" />
+            </div>
+            <div>
+              <label for="localChatContextReservePercent">Reserve %</label>
+              <input id="localChatContextReservePercent" class="local-chat-modal-input" type="number" min="0" max="50" step="1" inputmode="numeric" value="${settings.thresholds.reservePercent}" />
+            </div>
+          </div>
+          <label for="localChatAutomationPercent">Automatic Compact at % (requires opt-in)</label>
+          <input id="localChatAutomationPercent" class="local-chat-modal-input" type="number" min="1" max="99" step="1" inputmode="numeric" value="${LocalChatContextMeter.getAutomationPercent(settings)}" />
+          <div class="local-chat-modal-error" data-local-chat-context-settings-error role="alert"></div>
+          <div class="local-chat-modal-actions">
+            <button type="button" class="local-chat-modal-button" data-local-chat-dialog-cancel>Cancel</button>
+            <button type="button" class="local-chat-modal-button local-chat-modal-button--primary" data-local-chat-dialog-submit>Save</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+        const errorEl = overlay.querySelector('[data-local-chat-context-settings-error]');
+        let settled = false;
+        const cleanup = (value) => {
+          if (settled) return;
+          settled = true;
+          document.removeEventListener('keydown', onKeyDown, true);
+          overlay.remove();
+          if (previousFocus?.focus && document.documentElement.contains(previousFocus)) {
+            try {
+              previousFocus.focus();
+            } catch {}
+          }
+          resolve(value);
+        };
+        const readOptionalNumber = (id) => {
+          const raw = String(overlay.querySelector(`#${id}`).value || '').trim();
+          if (!raw) return null;
+          const value = Number(raw);
+          if (!Number.isFinite(value)) throw new Error('Enter whole numbers for context settings.');
+          return value;
+        };
+        const submit = async () => {
+          try {
+            const providerWindow = readOptionalNumber('localChatContextProviderWindow');
+            const modelName = String(overlay.querySelector('#localChatContextModelName').value || '').trim();
+            const modelWindow = readOptionalNumber('localChatContextModelWindow');
+            if (modelName && modelWindow === null) throw new Error('Enter a model window or clear the model name.');
+            if (!modelName && modelWindow !== null) throw new Error('Enter a model name for the model window.');
+            const next = LocalChatContextMeter.ensureProvider(contextSettings, providerKey);
+            const nextProvider = next.providers[providerKey];
+            nextProvider.window = providerWindow;
+            if (modelName) {
+              nextProvider.models = { ...nextProvider.models, [modelName]: modelWindow };
+              nextProvider.activeModel = modelName;
+            } else {
+              nextProvider.activeModel = '';
+            }
+            next.thresholds = {
+              suggestPercent: readOptionalNumber('localChatContextSuggestPercent'),
+              warnPercent: readOptionalNumber('localChatContextWarnPercent'),
+              reservePercent: readOptionalNumber('localChatContextReservePercent')
+            };
+            next.automationPercent = readOptionalNumber('localChatAutomationPercent') ?? undefined;
+            const validated = LocalChatContextMeter.normalizeContextSettings(next);
+            const response = await contextBackgroundMessage('SET_LOCAL_CHAT_CONTEXT_SETTINGS', {
+              settings: validated
+            });
+            if (!response?.ok) throw new Error(response?.error || 'Could not save context settings.');
+            contextSettings = validated;
+            contextSettingsLoaded = true;
+            contextEstimateCacheKey = '';
+            cleanup(validated);
+            applyContextEvaluation();
+            refreshContextUi();
+            refreshContextEstimate({ force: true }).catch(() => {});
+          } catch (error) {
+            errorEl.textContent = error.message || 'Context settings are invalid.';
+          }
+        };
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cleanup(null);
+            return;
+          }
+          if (event.key !== 'Tab') return;
+          const focusable = Array.from(
+            overlay.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
+          ).filter((element) => !element.disabled && element.tabIndex !== -1);
+          if (!focusable.length) return;
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        };
+
+        overlay.addEventListener('click', (event) => {
+          if (
+            event.target === overlay ||
+            event.target.closest?.('[data-local-chat-dialog-cancel], .local-chat-modal-header .local-chat-modal-close')
+          ) {
+            cleanup(null);
+          }
+          if (event.target.closest?.('[data-local-chat-dialog-submit]')) submit();
+        });
+        document.addEventListener('keydown', onKeyDown, true);
+        document.body.appendChild(overlay);
+        const firstInput = overlay.querySelector('#localChatContextProviderWindow');
+        firstInput?.focus();
+        firstInput?.select?.();
+      });
+    }
+
+    function updateAutomationUi(panel) {
+      const mount = panel.querySelector?.('[data-local-sidebar-automation]');
+      if (!mount) return;
+      const state = deps.automationStatus?.() || {};
+      const provider = providerInfo().name;
+      const progress = getCompactionState();
+      const countdown = state.status === 'countdown';
+      const running = countdown || state.status === 'running';
+      const labels = {
+        waiting: 'Automatic Compact · Waiting for threshold',
+        running:
+          progress.phase === 'waiting-response'
+            ? `Automatic Compact · Waiting for ${provider}`
+            : progress.phase === 'validating'
+              ? 'Automatic Compact · Validating memory'
+              : 'Automatic Compact · Compacting',
+        paused: 'Automatic Compact paused. Review this conversation and use manual Compact to recover.',
+        cancelled: 'Automatic Compact cancelled before sending.',
+        'disable-failed': 'Automatic Compact stopped in this tab. Retry Disable to save it across tabs.',
+        complete: 'Automatic Compact completed. Local memory saved.'
+      };
+      let label =
+        state.enabled || (state.status === 'paused' && state.pausedAutomatic) ? labels[state.status] || '' : '';
+      if (state.settingsChanged && !state.enabled)
+        label = 'Automatic Compact is off. Review changed settings to enable it again.';
+      if (state.status === 'disable-failed') label = labels[state.status];
+      if (state.pauseReason === 'automatic_capacity' && state.status === 'paused' && !state.settingsChanged) {
+        label =
+          'Automatic Compact paused. Estimated provider space cannot fit the full run. Review a manual plan or use Load past in a fresh chat.';
+      }
+      if (
+        state.enabled &&
+        state.currentConfig !== state.config &&
+        !running &&
+        !['paused', 'disable-failed'].includes(state.status)
+      ) {
+        label = 'Automatic Compact paused. Review updated defaults in Compaction settings.';
+      }
+      if (countdown) {
+        const preset = state.preferences?.preset || state.preset;
+        const percent = Math.floor((state.used / state.window) * 100);
+        label = `Automatic Compact to ${provider} in 10 seconds · ~${percent}% of window, ${state.threshold}% trigger · ${preset} · messages ${state.start}–${state.end} · ~${state.estimate} requests`;
+      }
+      if (state.dispatched && (running || state.status === 'paused'))
+        label += ' A dispatched request may finish and remain in the provider chat.';
+      mount.hidden = !label;
+      const announcement = mount.querySelector('[role="status"]');
+      if (announcement.textContent !== label) announcement.textContent = label;
+      mount.querySelector('[data-automation-seconds]').textContent = countdown ? `${state.seconds}s` : '';
+      mount.querySelector('[data-local-sidebar-automation-cancel]').hidden = !running || !state.runId;
+      mount.querySelector('[data-local-sidebar-automation-disable]').hidden =
+        !state.enabled && state.status !== 'disable-failed';
+    }
+
+    function focusRestorePlan(element) {
+      if (!element?.matches) return null;
+      if (element.matches('[data-local-sidebar-automation-cancel], [data-local-sidebar-automation-disable]')) {
+        return [
+          `[${element.hasAttribute('data-local-sidebar-automation-cancel') ? 'data-local-sidebar-automation-cancel' : 'data-local-sidebar-automation-disable'}]:not([hidden])`,
+          '[data-local-sidebar-compaction-preferences]'
+        ];
+      }
+      if (element.matches('[data-local-sidebar-cancel-compaction]'))
+        return ['[data-local-sidebar-cancel-compaction]', '[data-local-sidebar-refresh]'];
+      if (element.matches('[data-local-sidebar-dismiss-compaction]'))
+        return ['[data-local-sidebar-dismiss-compaction]', '[data-local-sidebar-compact]:enabled'];
+      if (element.matches('[data-local-sidebar-rebuild]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-rebuild]:enabled',
+          '[data-local-sidebar-refresh]'
+        ];
+      if (element.matches('[data-local-sidebar-compact]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-compact]:enabled',
+          '[data-local-sidebar-refresh]'
+        ];
+      if (element.matches('[data-local-sidebar-fresh-chat]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-fresh-chat]:enabled',
+          '[data-local-sidebar-compact]:enabled',
+          '[data-local-sidebar-refresh]'
+        ];
+      if (element.matches('[data-local-sidebar-context-suggestion-dismiss]'))
+        return ['[data-local-sidebar-context-suggestion-dismiss]', '[data-local-sidebar-context-settings]'];
+      if (element.matches('[data-local-sidebar-context-suggestion-compact]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-context-suggestion-compact]:enabled',
+          '[data-local-sidebar-compact]:enabled',
+          '[data-local-sidebar-context-settings]'
+        ];
+      if (element.matches('[data-local-sidebar-context-suggestion-fresh]'))
+        return [
+          '[data-local-sidebar-cancel-compaction]',
+          '[data-local-sidebar-context-suggestion-fresh]:enabled',
+          '[data-local-sidebar-fresh-chat]:enabled',
+          '[data-local-sidebar-context-settings]'
+        ];
+      if (element.matches('[data-local-sidebar-context-details]')) return ['[data-local-sidebar-context-details]'];
+      if (element.matches('[data-local-sidebar-context-settings]')) return ['[data-local-sidebar-context-settings]'];
+      if (element.matches('[data-local-sidebar-compaction-preferences]'))
+        return ['[data-local-sidebar-compaction-preferences]'];
+      if (element.matches('[data-local-sidebar-refresh]')) return ['[data-local-sidebar-refresh]'];
+      if (element.matches('[data-local-sidebar-pin-select]')) {
+        const sessionId = element.getAttribute('data-local-sidebar-session-id') || '';
+        return [`[data-local-sidebar-pin-select][data-local-sidebar-session-id="${sessionId.replace(/"/g, '\\"')}"]`];
+      }
+      if (element.matches('.local-chat-sidebar-chat[data-local-sidebar-session-id]')) {
+        const sessionId = element.getAttribute('data-local-sidebar-session-id') || '';
+        return [`.local-chat-sidebar-chat[data-local-sidebar-session-id="${sessionId.replace(/"/g, '\\"')}"]`];
+      }
+      if (element.matches('.local-chat-sidebar-folder[data-local-sidebar-folder-id]')) {
+        const folderId = element.getAttribute('data-local-sidebar-folder-id') || '';
+        return [`.local-chat-sidebar-folder[data-local-sidebar-folder-id="${folderId.replace(/"/g, '\\"')}"]`];
+      }
+      if (element.matches('[data-local-sidebar-new-folder]')) return ['[data-local-sidebar-new-folder]'];
+      if (element.matches('[data-local-sidebar-new]')) return ['[data-local-sidebar-new]'];
+      return null;
     }
 
     function renderLocalSidebarPanel(panel) {
@@ -852,20 +2085,35 @@
   `;
 
       // Read immediately before replacing the list so scrolling during a fetch is preserved.
+      const activeControl = panel.ownerDocument?.activeElement;
+      const focusPlan = activeControl && panel.contains?.(activeControl) ? focusRestorePlan(activeControl) : null;
       const panelScrollTop = panel.scrollTop;
       const previousList = panel.querySelector?.('.local-chat-sidebar-chat-list');
       const folderKey = localSidebarSelectedFolderId || '';
       const scrollTop = previousList?.dataset.folderKey === folderKey ? previousList.scrollTop : 0;
+      const hasActiveContextSuggestion =
+        Boolean(contextEstimateState.suggestionLevel) &&
+        contextEstimateState.sessionId === (localSidebarData.activeSessionId || localSidebarData.active?.id || '');
 
+      const automationMount = panel.querySelector?.('[data-local-sidebar-automation]');
       panel.innerHTML = `
     <div class="local-chat-sidebar-header">
       <div>
         <div class="local-chat-sidebar-eyebrow">Local Chat</div>
         <div class="local-chat-sidebar-heading">Folders & chats</div>
       </div>
-      <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-refresh title="Refresh local folders and chats">↻</button>
+      <div class="local-chat-sidebar-section-actions">
+        <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-compaction-preferences aria-label="Compaction settings" title="Compaction settings">⚙</button>
+        <button type="button" class="local-chat-sidebar-icon" data-local-sidebar-refresh title="Refresh local folders and chats">↻</button>
+      </div>
     </div>
     ${localSidebarError ? `<div class="local-chat-sidebar-error">${escapeHtml(localSidebarError)}</div>` : ''}
+    ${renderContextMeter()}
+    <div class="local-chat-sidebar-subtitle" data-local-sidebar-automation hidden>
+      <span role="status" aria-live="polite"></span> <span data-automation-seconds aria-hidden="true"></span>
+      <button type="button" class="local-chat-sidebar-new" data-local-sidebar-automation-cancel hidden>Cancel automatic Compact</button>
+      <button type="button" class="local-chat-sidebar-new" data-local-sidebar-automation-disable hidden>Disable automatic Compact</button>
+    </div>
     <div class="local-chat-sidebar-section">
       <div class="local-chat-sidebar-section-row">
         <div class="local-chat-sidebar-section-title">Local folders</div>
@@ -877,7 +2125,13 @@
       <div class="local-chat-sidebar-section-row">
         <div class="local-chat-sidebar-section-title">Local chats</div>
         <div class="local-chat-sidebar-section-actions">
-          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
+          ${
+            hasActiveContextSuggestion
+              ? ''
+              : `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-compact title="Compact the active local chat into continuation context"${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>${escapeHtml(compaction.buttonLabel)}</button>
+          ${supportsFreshChat() ? `<button type="button" class="local-chat-sidebar-new" data-local-sidebar-fresh-chat${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Compact &amp; Continue</button>` : ''}`
+          }
+          <button type="button" class="local-chat-sidebar-new" data-local-sidebar-rebuild${localSidebarData.activeSessionId && !compaction.running && !isFreshChatRunning() ? '' : ' disabled'}>Rebuild from original archive</button>
           <button type="button" class="local-chat-sidebar-new" data-local-sidebar-new title="Create a new local chat session">New chat</button>
         </div>
       </div>
@@ -886,8 +2140,18 @@
       <div class="local-chat-sidebar-list local-chat-sidebar-chat-list" data-folder-key="${escapeHtml(folderKey)}">${chatButtons}</div>
     </div>
   `;
+      if (automationMount) panel.querySelector?.('[data-local-sidebar-automation]').replaceWith(automationMount);
+      updateAutomationUi(panel);
       if (scrollTop) panel.querySelector('.local-chat-sidebar-chat-list').scrollTop = scrollTop;
       if (panelScrollTop) panel.scrollTop = panelScrollTop;
+      if (focusPlan) {
+        let restore = null;
+        for (const selector of focusPlan) {
+          restore = panel.querySelector(selector);
+          if (restore) break;
+        }
+        restore?.focus({ preventScroll: true });
+      }
     }
 
     function refreshCompactionUi() {
@@ -904,12 +2168,13 @@
       if (!force && localSidebarRefreshPromise) return localSidebarRefreshPromise;
       if (!force && now - localSidebarLastFetchAt < LOCAL_SIDEBAR_REFRESH_MS) return localSidebarData;
 
-      localSidebarRefreshPromise = chromeApi.runtime
+      const request = chromeApi.runtime
         .sendMessage({
           type: 'LIST_LOCAL_SIDEBAR',
           payload: { limit: 500 }
         })
         .then((response) => {
+          if (request !== localSidebarRefreshPromise) return localSidebarData;
           if (!response?.ok) throw new Error(response?.error || 'Could not load local sidebar.');
           localSidebarData = {
             folders: Array.isArray(response.folders) ? response.folders : [],
@@ -919,9 +2184,11 @@
           };
           localSidebarError = '';
           localSidebarLastFetchAt = Date.now();
+          void Promise.resolve(automationSettings('status')).catch(() => {});
           return localSidebarData;
         })
         .catch((error) => {
+          if (request !== localSidebarRefreshPromise) return localSidebarData;
           localSidebarError = error.message || 'Could not load local folders and chats.';
           if (isLocalChatAppConnectionError(error?.message)) {
             setLocalChatAppAvailability(false, localSidebarError);
@@ -929,17 +2196,21 @@
           throw error;
         })
         .finally(() => {
-          localSidebarRefreshPromise = null;
+          if (request === localSidebarRefreshPromise) localSidebarRefreshPromise = null;
         });
 
-      return localSidebarRefreshPromise;
+      localSidebarRefreshPromise = request;
+      return request;
     }
 
     function invalidateLocalSidebarCache() {
       localSidebarLastFetchAt = 0;
       if (shouldShowLocalSidebarReplacement()) {
         requestLocalSidebarData(true)
-          .then(() => renderLocalSidebarReplacement())
+          .then(() => {
+            renderLocalSidebarReplacement();
+            scheduleContextEstimateRefresh();
+          })
           .catch(() => renderLocalSidebarReplacement());
       }
     }
@@ -1062,6 +2333,7 @@
       renderLocalSidebarPanel(panel);
       fitScrollableSidebar(panel);
       updateLoadPastControls();
+      scheduleContextEstimateRefresh();
     }
 
     function removeLocalSidebarReplacement() {
@@ -1089,6 +2361,7 @@
     }
 
     async function selectLocalSidebarSession(sessionId) {
+      cancelPendingSidebarLoad();
       if (!sessionId) return;
 
       if (ensureTemporaryChatUrlForLocalMode({ force: true, pendingSessionId: sessionId })) return;
@@ -1102,39 +2375,15 @@
       const fallbackTitle = sidebarSession?.title || 'selected conversation';
 
       try {
-        const response = await chromeApi.runtime.sendMessage({
-          type: 'LOAD_LOCAL_CHAT_EXPORT',
-          payload: { sessionId, activate: true }
-        });
-
-        if (!response?.ok) throw new Error(response?.error || 'Could not load the selected local chat.');
-
-        localSidebarData.activeSessionId = response.sessionId || sessionId;
-        if (response.session) localSidebarData.activeSession = response.session;
-        localSidebarLastFetchAt = 0;
-
+        const response = await loadContinuation(sessionId);
+        if (!response) return;
         const title = response.session?.title || response.sessionTitle || fallbackTitle;
-        const exportText = String(response.text || '');
-
-        try {
-          await replaceComposerWithText(exportText);
-          showToast(
-            exportText.trim()
-              ? `Loaded local chat → ${title}. Future saves go there.`
-              : `Selected empty local chat → ${title}. Future saves go there.`
-          );
-        } catch (pasteError) {
-          showToast(
-            `Selected local chat → ${title}, but could not update the textbox: ${pasteError.message || 'textbox not found'}`,
-            true
-          );
-        }
-
+        showToast(`Loaded local chat → ${title}. Future saves go there.`);
         scheduleLocalSidebarRefresh(true);
       } catch (error) {
         showToast(error.message || 'Could not select local chat.', true);
       } finally {
-        localSidebarPendingSessionId = '';
+        if (localSidebarPendingSessionId === sessionId) localSidebarPendingSessionId = '';
         renderLocalSidebarReplacement();
       }
     }
@@ -1579,6 +2828,33 @@
     }
 
     function handleLocalSidebarClick(event) {
+      if (
+        deps.automationSettings &&
+        !event.isTrusted &&
+        event.target?.closest?.(
+          '[data-local-sidebar-compact], [data-local-sidebar-fresh-chat], [data-local-sidebar-rebuild], ' +
+            '[data-local-sidebar-context-suggestion-compact], [data-local-sidebar-context-suggestion-fresh]'
+        )
+      )
+        return;
+      const automationControl = event.target?.closest?.(
+        '[data-local-sidebar-automation-cancel], [data-local-sidebar-automation-disable]'
+      );
+      if (automationControl) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.isTrusted || !automationControl.closest(`[${LOCAL_SIDEBAR_MARKER}]`)) return;
+        if (automationControl.hasAttribute('data-local-sidebar-automation-cancel')) deps.cancelAutomation?.();
+        else
+          Promise.resolve(automationSettings('disable'))
+            .then((result) => {
+              if (!result?.ok)
+                showToast(result?.error || 'Could not save Disable. Retry from Compaction settings.', true);
+            })
+            .catch(() => showToast('Could not disable automatic Compact.', true));
+        return;
+      }
+
       const renameFolderButton = event.target?.closest?.('[data-local-sidebar-rename-folder]');
       if (renameFolderButton) {
         event.preventDefault();
@@ -1643,13 +2919,79 @@
         return;
       }
 
-      const compactButton = event.target?.closest?.('[data-local-sidebar-compact]');
+      const contextDetailsToggle = event.target?.closest?.('[data-local-sidebar-context-details]');
+      if (contextDetailsToggle) {
+        event.preventDefault();
+        event.stopPropagation();
+        contextDetailsExpanded = !contextDetailsExpanded;
+        refreshContextUi();
+        return;
+      }
+
+      if (event.target?.closest?.('[data-local-sidebar-compaction-preferences]')) {
+        event.preventDefault();
+        event.stopPropagation();
+        openCompactionPreferences();
+        return;
+      }
+
+      const contextSettingsButton = event.target?.closest?.('[data-local-sidebar-context-settings]');
+      if (contextSettingsButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        openContextSettingsDialog();
+        return;
+      }
+
+      const contextSuggestionDismiss = event.target?.closest?.('[data-local-sidebar-context-suggestion-dismiss]');
+      if (contextSuggestionDismiss) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissContextSuggestion();
+        return;
+      }
+
+      const contextSuggestionFresh = event.target?.closest?.('[data-local-sidebar-context-suggestion-fresh]');
+      if (contextSuggestionFresh) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (contextSuggestionFresh.disabled || isCompactionRunning() || isFreshChatRunning()) return;
+        contextSuggestionFresh.disabled = true;
+        Promise.resolve(startFreshChat()).finally(() => scheduleLocalSidebarRefresh(true));
+        return;
+      }
+
+      const contextSuggestionCompact = event.target?.closest?.('[data-local-sidebar-context-suggestion-compact]');
+      if (contextSuggestionCompact) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (contextSuggestionCompact.disabled || isCompactionRunning() || isFreshChatRunning()) return;
+        contextSuggestionCompact.disabled = true;
+        Promise.resolve(startCompaction())
+          .catch(() => {})
+          .finally(() => scheduleLocalSidebarRefresh(true));
+        return;
+      }
+
+      const freshButton = event.target?.closest?.('[data-local-sidebar-fresh-chat]');
+      if (freshButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (freshButton.disabled || isCompactionRunning() || isFreshChatRunning()) return;
+        freshButton.disabled = true;
+        Promise.resolve(startFreshChat()).finally(() => scheduleLocalSidebarRefresh(true));
+        return;
+      }
+
+      const compactButton = event.target?.closest?.('[data-local-sidebar-compact], [data-local-sidebar-rebuild]');
       if (compactButton) {
         event.preventDefault();
         event.stopPropagation();
-        if (compactButton.disabled || isCompactionRunning()) return;
+        if (compactButton.disabled || isCompactionRunning() || isFreshChatRunning()) return;
         compactButton.disabled = true;
-        Promise.resolve(startCompaction())
+        Promise.resolve(
+          startCompaction(compactButton.hasAttribute('data-local-sidebar-rebuild') ? { rebuild: true } : undefined)
+        )
           .catch(() => {})
           .finally(() => scheduleLocalSidebarRefresh(true));
         return;
@@ -1704,9 +3046,11 @@
     }
 
     function setActiveSessionFromExport(response = {}, fallbackSessionId = '') {
+      localSidebarRefreshPromise = null;
       localSidebarData.activeSessionId = response.sessionId || fallbackSessionId || null;
-      if (response.session) localSidebarData.activeSession = response.session;
+      localSidebarData.activeSession = response.session || null;
       localSidebarLastFetchAt = 0;
+      scheduleContextEstimateRefresh({ force: true });
     }
 
     function getData() {
@@ -1734,6 +3078,8 @@
     }
 
     function resetForTest() {
+      preferencesDialog?.close();
+      preferencesDialog = null;
       localSidebarSelectedFolderId = null;
       localSidebarLastFetchAt = 0;
       localSidebarRefreshPromise = null;
@@ -1741,6 +3087,46 @@
       localSidebarError = '';
       localSidebarPendingSessionId = '';
       localPinSelectInteractionUntil = 0;
+      clearTimeout(contextEstimateTimer);
+      contextEstimateTimer = null;
+      contextEstimateSeq += 1;
+      contextEstimateCacheKey = '';
+      contextEstimateState = {
+        status: 'idle',
+        sessionId: '',
+        providerKey: '',
+        conversationFacet: '',
+        estimate: null,
+        observedTokens: null,
+        observedSource: '',
+        usage: null,
+        level: 'none',
+        suggestionLevel: null,
+        error: '',
+        anchorMessageId: ''
+      };
+      contextSettings = LocalChatContextMeter.normalizeContextSettings();
+      contextSettingsLoaded = false;
+      contextSettingsLoadPromise = null;
+      contextSuggestionTracker.reset();
+      lastContextActiveSessionId = '';
+      lastProviderIdentity = null;
+      pendingNewChatTransition = null;
+      pendingNewChatSubmission = null;
+      contextDetailsExpanded = false;
+    }
+
+    const contextSettingsMessageListener = (message) => {
+      if (message?.type === 'LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED') {
+        applyContextSettingsUpdate(message.payload?.settings);
+      }
+      if (message?.type === 'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED') {
+        refreshContextEstimate({ force: true }).catch(() => {});
+      }
+      return false;
+    };
+    if (chromeApi?.runtime?.onMessage?.addListener) {
+      chromeApi.runtime.onMessage.addListener(contextSettingsMessageListener);
     }
 
     return {
@@ -1783,8 +3169,21 @@
       isLocalPinSelectInteracting,
       handleLocalPinSelectInteractionEvent,
       consumePendingLocalSidebarLoad,
+      cancelPendingSidebarLoad,
       storePendingLocalSidebarLoad,
       setActiveSessionFromExport,
+      renderContextMeter,
+      refreshContextEstimate,
+      scheduleContextEstimateRefresh,
+      noteFreshProviderConversation,
+      noteProviderSubmission,
+      dismissContextSuggestion,
+      openContextSettingsDialog,
+      loadContextSettings,
+      getContextSettings: () => contextSettings,
+      openCompactionPreferences,
+      getContinuationBudget,
+      getContextEstimateState: () => ({ ...contextEstimateState }),
       getData,
       setStateForTest,
       resetForTest

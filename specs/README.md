@@ -1,6 +1,6 @@
 # Rolling chat compaction implementation plan
 
-These are proposed changes. The [current behavior](../README.md#compacted-conversations) is the starting point. The goal is to resume long conversations using bounded working context while preserving the complete local archive.
+This plan records the [rolling compaction upgrade](../README.md#compacted-conversations). The goal is to resume long conversations using bounded working context while preserving the complete local archive.
 
 ## Agent instructions
 
@@ -10,19 +10,19 @@ Give an agent this prompt to execute one step.
 
 ## Ordered checklist
 
-- [ ] [01 — Plan bounded rolling compaction](01-planner.md)
-- [ ] [02 — Define structured memory and snapshot contracts](02-contract.md)
-- [ ] [03 — Commit exact boundaries and preserve recent turns](03-persistence.md)
-- [ ] [04 — Run incremental compaction through the extension](04-workflow.md)
-- [ ] [05 — Assemble and display continuation context](05-continuation.md)
-- [ ] [06 — Add Compact & Continue in a fresh chat](06-fresh-chat.md)
-- [ ] [07 — Show estimates and suggest compaction](07-meter.md)
-- [ ] [08 — Keep checkpoints and rebuild from the archive](08-checkpoints.md)
-- [ ] [09 — Add persistent pinned memory](09-pins.md)
-- [ ] [10 — Add compaction presets and custom guidance](10-preferences.md)
-- [ ] [11 — Offer opt-in automatic compaction](11-automation.md)
-- [ ] [12 — Retrieve relevant history on demand](12-retrieval.md)
-- [ ] [13 — Verify the complete upgrade](13-verification.md)
+- [x] [01 — Plan bounded rolling compaction](01-planner.md)
+- [x] [02 — Define structured memory and snapshot contracts](02-contract.md)
+- [x] [03 — Commit exact boundaries and preserve recent turns](03-persistence.md)
+- [x] [04 — Run incremental compaction through the extension](04-workflow.md)
+- [x] [05 — Assemble and display continuation context](05-continuation.md)
+- [x] [06 — Add Compact & Continue in a fresh chat](06-fresh-chat.md)
+- [x] [07 — Show estimates and suggest compaction](07-meter.md)
+- [x] [08 — Keep checkpoints and rebuild from the archive](08-checkpoints.md)
+- [x] [09 — Add persistent pinned memory](09-pins.md)
+- [x] [10 — Add compaction presets and custom guidance](10-preferences.md)
+- [x] [11 — Offer opt-in automatic compaction](11-automation.md)
+- [x] [12 — Retrieve relevant history on demand](12-retrieval.md)
+- [x] [13 — Verify the complete upgrade](13-verification.md)
 
 Steps 01–06 deliver the core workflow. Step 07 adds estimates, step 08 adds recovery, steps 09–10 add user controls, and steps 11–12 add optional automation and retrieval. Step 13 tests the combined system. Do not enable unfinished behavior between steps.
 

@@ -1,4 +1,6 @@
+const { applyPinChange, resolvePinnedMemory } = require('./pinned-memory');
 const fs = require('fs/promises');
+const { createHash } = require('node:crypto');
 const path = require('path');
 const {
   DATA_DIR,
@@ -15,11 +17,12 @@ const {
   normalizeIdempotencyKey,
   optionalFolderId,
   optionalMessageSender,
+  validateMessageText,
   validateId
 } = require('../validation');
 const { requireExistingFolderId } = require('../storage/folder-store');
 const { collectSessionSummaries } = require('../storage/session-store');
-const { findSessionFile, writeJson, withLock, ensureBaseFiles } = require('../storage/file-store');
+const { findSessionFile, writeJson, ensureBaseFiles } = require('../storage/file-store');
 const {
   withMutationConsistency,
   moveSessionToTrashRecoverably,
@@ -27,23 +30,30 @@ const {
   permanentlyDeleteTrashRecoverably,
   syncSessionMetadataRecoverably,
   upsertCompactedSessionRecoverably,
-  addCompactedSessionMessageRecoverably
+  readCheckpointHistory,
+  restoreCheckpointRecoverably,
+  addCompactedSessionMessageRecoverably,
+  updateSessionMessageRecoverably,
+  deleteSessionMessageRecoverably
 } = require('../storage/mutation-coordinator');
+const {
+  createCompactionPlanForSession,
+  checkAutomaticCompactionBatch,
+  nextCompactionBatch
+} = require('./compaction-plan-service');
+const { COMPACTION_PLAN_ID_PATTERN, validateCompactionMemory } = require('./compaction-contract');
 const { CURRENT_SESSION_SCHEMA_VERSION, readSessionRecord } = require('../storage/record-validation');
 const { botNameForSession, summarizeSession } = require('./session-format');
+const { projectTrashedCompaction, verifyTrashedMemory } = require('./compaction-state');
 const { buildSessionExportResponse } = require('./export-service');
-const {
-  createMessageRequestPayload,
-  fingerprintMessageRequest,
-  bindExistingMessageToPayload
-} = require('./message-idempotency');
+const { createMessageRequestPayload, fingerprintMessageRequest } = require('./message-idempotency');
 
 async function listSessions() {
-  return collectSessionSummaries();
+  return withMutationConsistency(collectSessionSummaries);
 }
 
 async function recentChats(limit) {
-  return (await collectSessionSummaries()).slice(0, limit);
+  return (await listSessions()).slice(0, limit);
 }
 
 function readFoundSession(found, expectedId) {
@@ -51,6 +61,28 @@ function readFoundSession(found, expectedId) {
 }
 
 function normalizeCompactionRequest(body) {
+  const hasMemory = Object.prototype.hasOwnProperty.call(body, 'memory');
+  const hasPlanId = Object.prototype.hasOwnProperty.call(body, 'planId');
+
+  if (hasMemory || hasPlanId) {
+    if (Object.prototype.hasOwnProperty.call(body, 'compactedMessage')) {
+      throw appError(400, 'Compaction memory requests must not include compactedMessage.');
+    }
+    if (!hasMemory) throw appError(400, 'Compaction memory is required.');
+    let memory;
+    try {
+      memory = validateCompactionMemory(body.memory);
+    } catch (error) {
+      throw appError(400, error.message);
+    }
+    const requestId = validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Compaction request ID');
+    const providerKey = Object.prototype.hasOwnProperty.call(body, 'providerKey')
+      ? cleanName(body.providerKey, 80, 'Provider key')
+      : '';
+    const planId = hasPlanId ? validateId(body.planId, COMPACTION_PLAN_ID_PATTERN, 'Compaction plan ID') : null;
+    return { version: 2, memory, requestId, providerKey, planId };
+  }
+
   const text = cleanText(body.compactedMessage, 'Compacted message');
   if (!text) throw appError(400, 'Compacted message is required.');
   if (text.length > 2_000_000) throw appError(400, 'Compacted message is too long.');
@@ -60,7 +92,74 @@ function normalizeCompactionRequest(body) {
     ? cleanName(body.providerKey, 80, 'Provider key')
     : '';
 
-  return { text, requestId, providerKey };
+  return { version: 1, text, requestId, providerKey };
+}
+
+async function planSessionCompaction(sessionId, body = {}) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  const options = {};
+  if (Object.prototype.hasOwnProperty.call(body, 'requestId')) {
+    options.requestId = validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Compaction request ID');
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'providerKey')) {
+    options.providerKey = cleanName(body.providerKey, 80, 'Provider key');
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'rebuildFromParent')) {
+    if (typeof body.rebuildFromParent !== 'boolean') {
+      throw appError(400, 'rebuildFromParent must be a boolean.');
+    }
+    options.rebuildFromParent = body.rebuildFromParent;
+  }
+  if (body.requireActive !== undefined && typeof body.requireActive !== 'boolean') {
+    throw appError(400, 'requireActive must be a boolean.');
+  }
+  if (body.requireActive === true) options.activeSessionId = safeSessionId;
+  if (body.previewOnly !== undefined && typeof body.previewOnly !== 'boolean') {
+    throw appError(400, 'previewOnly must be a boolean.');
+  }
+  options.previewOnly = body.previewOnly;
+  options.preferences = body.preferences;
+  options.providerBudget = body.providerBudget;
+  if (body.automaticObservedTokens !== undefined) {
+    if (
+      !Number.isSafeInteger(body.automaticObservedTokens) ||
+      body.automaticObservedTokens < 1 ||
+      !Number.isSafeInteger(body.providerBudget) ||
+      body.preferences === undefined ||
+      !options.activeSessionId ||
+      options.rebuildFromParent
+    ) {
+      throw appError(
+        400,
+        'Automatic planning requires observed usage, a provider budget, saved preferences and the active session.'
+      );
+    }
+    options.automaticObservedTokens = body.automaticObservedTokens;
+  }
+  return createCompactionPlanForSession(safeSessionId, options);
+}
+
+async function checkSessionCompaction(sessionId, body) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  return checkAutomaticCompactionBatch(safeSessionId, {
+    requestId: validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Compaction request ID'),
+    providerKey: cleanName(body.providerKey, 80, 'Provider key'),
+    planId: validateId(body.planId, COMPACTION_PLAN_ID_PATTERN, 'Compaction plan ID'),
+    exchangeMessageId: validateId(body.exchangeMessageId, MESSAGE_ID_PATTERN, 'Assistant message ID'),
+    promptMessageId: validateId(body.promptMessageId, MESSAGE_ID_PATTERN, 'User message ID')
+  });
+}
+
+async function advanceSessionCompaction(sessionId, body) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  if (
+    ['preferences', 'providerBudget', 'previewOnly', 'automaticObservedTokens'].some((key) => Object.hasOwn(body, key))
+  ) {
+    throw appError(400, 'Compaction settings are fixed for this plan. Start a new plan to change them.');
+  }
+  const request = normalizeCompactionRequest(body);
+  if (request.version !== 2 || !request.planId) throw appError(400, 'A plan ID and structured memory are required.');
+  return nextCompactionBatch(safeSessionId, request);
 }
 
 async function upsertCompactedSession(sessionId, body) {
@@ -72,6 +171,29 @@ async function upsertCompactedSession(sessionId, body) {
     created: result.created,
     replaced: result.replaced
   };
+}
+
+function getCheckpointHistory(sessionId, revisionId) {
+  return readCheckpointHistory(
+    validateId(sessionId, SESSION_ID_PATTERN, 'Session ID'),
+    revisionId === undefined ? undefined : validateId(revisionId, COMPACTION_REQUEST_ID_PATTERN, 'Revision ID')
+  );
+}
+
+async function restoreCheckpoint(sessionId, revisionId, body) {
+  if (body.acceptOverBudget !== undefined && typeof body.acceptOverBudget !== 'boolean') {
+    throw appError(400, 'acceptOverBudget must be a boolean.');
+  }
+  const result = await restoreCheckpointRecoverably(
+    validateId(sessionId, SESSION_ID_PATTERN, 'Session ID'),
+    validateId(revisionId, COMPACTION_REQUEST_ID_PATTERN, 'Revision ID'),
+    {
+      requestId: validateId(body.requestId, COMPACTION_REQUEST_ID_PATTERN, 'Restore request ID'),
+      expectedRevision: validateId(body.expectedRevision, COMPACTION_REQUEST_ID_PATTERN, 'Current revision ID'),
+      acceptOverBudget: body.acceptOverBudget === true
+    }
+  );
+  return summarizeSession(result.session, result.dateDir);
 }
 
 async function createSession(body) {
@@ -136,33 +258,129 @@ async function updateBotName(sessionId, body) {
   };
 }
 
-async function getSessionExport(sessionId) {
+// Acquire the coordinator once for the entire lookup, read and continuation check.
+function withSessionRead(sessionId, consume) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
-  const found = await findSessionFile(safeSessionId, true);
-  if (!found) throw appError(404, 'Session not found.');
-  const session = await readFoundSession(found, safeSessionId);
-  return buildSessionExportResponse(session, found.dateDir, found.trashed);
+  return withMutationConsistency(async () => {
+    const found = await findSessionFile(safeSessionId, true);
+    if (!found) throw appError(404, 'Session not found.');
+    return consume(await readFoundSession(found, safeSessionId), found);
+  });
+}
+
+async function findCompactionParent(session) {
+  if (session.kind !== 'compacted') return {};
+  const found = await findSessionFile(session.parentSessionId, true);
+  const parent = found && (await readFoundSession(found, session.parentSessionId));
+  return { parent: parent?.kind === 'normal' ? parent : null, parentFound: found };
+}
+
+function unavailableTrashedCompaction(session, reason) {
+  return appError(409, 'The compacted conversation in Trash needs a verifiable original archive.', {
+    code: 'compaction_invalidated',
+    action: 'rebuild_from_parent',
+    details: { parentSessionId: session.parentSessionId, reason }
+  });
+}
+
+async function getSessionExport(sessionId, options = {}) {
+  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
+  const scope = options.scope === undefined ? 'continuation' : options.scope;
+  if (scope !== 'continuation' && scope !== 'archive') {
+    throw appError(400, 'Export scope must be "continuation" or "archive".');
+  }
+
+  return withSessionRead(safeSessionId, async (session, found) => {
+    const { parent, parentFound } = await findCompactionParent(session);
+
+    if (scope === 'archive' && session.kind === 'compacted') {
+      if (!parent) {
+        throw appError(409, 'The original archive is missing. Restore the original chat before exporting it.', {
+          code: 'compaction_invalidated',
+          action: 'rebuild_from_parent',
+          details: { parentSessionId: session.parentSessionId || null, reason: 'parent-missing' }
+        });
+      }
+      return buildSessionExportResponse(parent, parentFound.dateDir, parentFound.trashed, { scope: 'archive' });
+    }
+
+    if (found.trashed && session.kind === 'compacted' && (!parent || !verifyTrashedMemory(parent, session))) {
+      throw unavailableTrashedCompaction(session, parent ? 'trash-coverage-unverified' : 'parent-missing');
+    }
+    const result = buildSessionExportResponse(session, found.dateDir, found.trashed, {
+      scope,
+      includePins: !found.trashed && !parentFound?.trashed,
+      ...(session.kind === 'compacted' ? { parent } : {})
+    });
+    if (options.handoff === undefined && !options.prepareTransfer) return result;
+    if (found.trashed || parentFound?.trashed || scope !== 'continuation' || !result.text) {
+      throw appError(409, 'This conversation is unavailable for continuation.');
+    }
+    const revision = createHash('sha256')
+      .update(JSON.stringify([session, result]))
+      .digest('hex');
+    if (options.prepareTransfer) return { ...result, revision };
+    if (options.handoff === 'prepare')
+      return {
+        revision,
+        ...(result.context.pinnedContextCount
+          ? {
+              text: result.text,
+              context: result.context,
+              sourceSessionIds: [
+                session.id,
+                session.kind === 'compacted' ? parent?.id : session.compactedSessionId
+              ].filter(Boolean)
+            }
+          : {})
+      };
+    if (options.handoff !== revision) throw appError(409, 'The continuation changed. Prepare it again.');
+    return { ...result, revision };
+  });
+}
+
+async function withPinOwner(sessionId, consume) {
+  return withSessionRead(sessionId, async (session, found) => {
+    if (found.trashed || session.detached) throw appError(409, 'Restore the conversation before managing pins.');
+    if (session.kind === 'normal') return consume(session, found);
+    const { parent, parentFound } = await findCompactionParent(session);
+    if (!parent || parentFound.trashed || parent.compactedSessionId !== session.id) {
+      throw appError(409, 'The compacted chat has no active original archive.');
+    }
+    return consume(parent, parentFound);
+  });
+}
+
+function getPinnedMemory(sessionId) {
+  return withPinOwner(sessionId, (parent) => ({ ...resolvePinnedMemory(parent), aiName: botNameForSession(parent) }));
+}
+
+function mutatePinnedMemory(sessionId, body) {
+  return withPinOwner(sessionId, async (parent, found) => {
+    if (applyPinChange(parent, body)) {
+      parent.updatedAt = new Date().toISOString();
+      await writeJson(found.filePath, parent);
+    }
+    return { ...resolvePinnedMemory(parent), aiName: botNameForSession(parent) };
+  });
 }
 
 async function readSession(sessionId) {
-  const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
-  const found = await findSessionFile(safeSessionId, true);
-  if (!found) throw appError(404, 'Session not found.');
-  const session = await readFoundSession(found, safeSessionId);
-  session.aiName = botNameForSession(session);
-  return { ...session, trashed: found.trashed };
-}
-
-function nextMessageSender(messages) {
-  const lastSender = messages.at(-1)?.sender;
-  if (lastSender === 'me') return 'bot';
-  if (lastSender === 'bot') return 'me';
-  return 'me';
+  return withSessionRead(sessionId, async (session, found) => {
+    if (found.trashed && session.kind === 'compacted') {
+      const { parent } = await findCompactionParent(session);
+      if (!parent) throw unavailableTrashedCompaction(session, 'parent-missing');
+      session = projectTrashedCompaction(parent, session);
+    }
+    const response = { ...session, aiName: botNameForSession(session), trashed: found.trashed };
+    delete response.checkpoints;
+    delete response.pinnedMemory;
+    return response;
+  });
 }
 
 function normalizeMessageRequest(body, rawIdempotencyKey) {
-  const text = cleanText(body.text, 'Message text');
-  if (!text) throw appError(400, 'Message text is required.');
+  const text = validateMessageText(cleanText(body.text, 'Message text'));
 
   const sender = optionalMessageSender(body.sender);
   const source = Object.prototype.hasOwnProperty.call(body, 'source')
@@ -189,92 +407,24 @@ function normalizeMessageRequest(body, rawIdempotencyKey) {
 async function addMessage(sessionId, body, rawIdempotencyKey) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
   const request = normalizeMessageRequest(body, rawIdempotencyKey);
-  const found = await findSessionFile(safeSessionId);
-  if (!found) throw appError(404, 'Session not found.');
-
-  const target = await readFoundSession(found, safeSessionId);
-  if (target.kind === 'compacted') {
-    return addCompactedSessionMessageRecoverably(safeSessionId, request);
-  }
-
-  return withLock(found.filePath, async () => {
-    const session = await readFoundSession(found, safeSessionId);
-    if (request.idempotencyKey) {
-      const existing = session.messages.find((item) => item.clientIdempotencyKey === request.idempotencyKey);
-      if (existing) {
-        const fingerprintAdded = bindExistingMessageToPayload(
-          existing,
-          request.idempotencyPayload,
-          request.idempotencyFingerprint
-        );
-        if (fingerprintAdded) await writeJson(found.filePath, session);
-        return { message: existing, created: false };
-      }
-    }
-
-    const now = new Date().toISOString();
-    const nextMessage = {
-      id: id('msg'),
-      sender: request.sender || nextMessageSender(session.messages),
-      text: request.text,
-      createdAt: now
-    };
-
-    if (request.idempotencyKey) {
-      nextMessage.clientIdempotencyKey = request.idempotencyKey;
-      nextMessage.clientIdempotencyFingerprint = request.idempotencyFingerprint;
-    }
-    if (request.source) nextMessage.source = request.source;
-    if (request.providerKey) nextMessage.providerKey = request.providerKey;
-
-    session.messages.push(nextMessage);
-    session.updatedAt = now;
-    await writeJson(found.filePath, session);
-    return { message: nextMessage, created: true };
-  });
+  return addCompactedSessionMessageRecoverably(safeSessionId, request);
 }
 
 async function updateMessage(sessionId, messageId, body) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
   const safeMessageId = validateId(messageId, MESSAGE_ID_PATTERN, 'Message ID');
-  const text = cleanText(body.text, 'Message text');
+  const text = validateMessageText(cleanText(body.text, 'Message text'));
   const sender = optionalMessageSender(body.sender);
-  if (!text) throw appError(400, 'Message text is required.');
-
-  const found = await findSessionFile(safeSessionId);
-  if (!found) throw appError(404, 'Session not found.');
-
-  return withLock(found.filePath, async () => {
-    const session = await readFoundSession(found, safeSessionId);
-    const existing = (session.messages || []).find((msg) => msg.id === safeMessageId);
-    if (!existing) throw appError(404, 'Message not found.');
-
-    existing.text = text;
-    if (sender) existing.sender = sender;
-    existing.updatedAt = new Date().toISOString();
-    session.updatedAt = new Date().toISOString();
-
-    await writeJson(found.filePath, session);
-    return existing;
+  return updateSessionMessageRecoverably(safeSessionId, safeMessageId, {
+    text,
+    ...(sender ? { sender } : {})
   });
 }
 
 async function deleteMessage(sessionId, messageId) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
   const safeMessageId = validateId(messageId, MESSAGE_ID_PATTERN, 'Message ID');
-  const found = await findSessionFile(safeSessionId);
-  if (!found) throw appError(404, 'Session not found.');
-
-  await withLock(found.filePath, async () => {
-    const session = await readFoundSession(found, safeSessionId);
-    const originalLength = Array.isArray(session.messages) ? session.messages.length : 0;
-    session.messages = (session.messages || []).filter((msg) => msg.id !== safeMessageId);
-
-    if (session.messages.length === originalLength) throw appError(404, 'Message not found.');
-
-    session.updatedAt = new Date().toISOString();
-    await writeJson(found.filePath, session);
-  });
+  await deleteSessionMessageRecoverably(safeSessionId, safeMessageId);
 }
 
 async function pinSession(sessionId, body) {
@@ -297,6 +447,7 @@ async function listTrash() {
   const sessions = [];
   for (const file of files.filter((f) => f.endsWith('.json'))) {
     const session = await readSessionRecord(path.join(TRASH_DIR, file), { trashed: true });
+    if (session.kind === 'compacted' && !(await findSessionFile(session.parentSessionId, true))) continue;
     sessions.push(summarizeSession(session, null, true));
   }
   sessions.sort((a, b) => new Date(b.updatedAt || 0) - new Date(a.updatedAt || 0));
@@ -320,10 +471,17 @@ module.exports = {
   recentChats,
   createSession,
   upsertCompactedSession,
+  getCheckpointHistory,
+  restoreCheckpoint,
+  planSessionCompaction,
+  checkSessionCompaction,
+  advanceSessionCompaction,
   updateSessionMetadata,
   updateBotName,
   getSessionExport,
   readSession,
+  getPinnedMemory,
+  mutatePinnedMemory,
   addMessage,
   updateMessage,
   deleteMessage,

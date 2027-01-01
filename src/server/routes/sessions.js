@@ -1,6 +1,9 @@
+const { retrieveHistory } = require('../services/history-retrieval');
 const { requireJsonObjectBody } = require('../middleware/request-body');
 const { asyncRoute } = require('./helpers');
 const { searchResponse } = require('../services/search-service');
+const { compactionPlanningOptions } = require('../services/compaction-plan-service');
+const { estimateSessionContext } = require('../services/context-estimate-service');
 const { collectionRevision } = require('../storage/session-store');
 const {
   paginationFromQuery,
@@ -14,10 +17,17 @@ const {
   listSessions,
   createSession,
   upsertCompactedSession,
+  getCheckpointHistory,
+  restoreCheckpoint,
+  planSessionCompaction,
+  checkSessionCompaction,
+  advanceSessionCompaction,
   updateSessionMetadata,
   updateBotName,
   getSessionExport,
   readSession,
+  getPinnedMemory,
+  mutatePinnedMemory,
   addMessage,
   updateMessage,
   deleteMessage,
@@ -98,6 +108,53 @@ function registerSessionRoutes(app) {
     })
   );
 
+  app.post(
+    '/api/sessions/:sessionId/compaction/plan',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await planSessionCompaction(req.params.sessionId, req.body));
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/compaction/next',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await advanceSessionCompaction(req.params.sessionId, req.body));
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/compaction/check',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await checkSessionCompaction(req.params.sessionId, req.body));
+    })
+  );
+
+  const historyPath = '/api/sessions/:sessionId/compaction/history';
+  app.get(
+    historyPath,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await getCheckpointHistory(req.params.sessionId));
+    })
+  );
+  app.get(
+    historyPath + '/:revisionId',
+    asyncRoute(async (req, res) => {
+      res
+        .set('Cache-Control', 'no-store')
+        .json(await getCheckpointHistory(req.params.sessionId, req.params.revisionId));
+    })
+  );
+  app.post(
+    historyPath + '/:revisionId',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.json(await restoreCheckpoint(req.params.sessionId, req.params.revisionId, req.body));
+    })
+  );
+
   app.put(
     '/api/sessions/:sessionId/compaction',
     requireJsonObjectBody,
@@ -126,7 +183,58 @@ function registerSessionRoutes(app) {
   app.get(
     '/api/sessions/:sessionId/export',
     asyncRoute(async (req, res) => {
-      res.json(await getSessionExport(req.params.sessionId));
+      res.set('Cache-Control', 'no-store').json(
+        await getSessionExport(req.params.sessionId, {
+          scope: req.query.scope,
+          handoff: req.query.handoff,
+          prepareTransfer: req.query.preview === 'true'
+        })
+      );
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/history-retrieval',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      const client = req.get('origin') || req.get('x-local-chat-extension-id') || 'local';
+      res.set('Cache-Control', 'no-store').json(await retrieveHistory(req.params.sessionId, req.body, client));
+    })
+  );
+
+  const pinsPath = '/api/sessions/:sessionId/pinned-memory';
+  app.get(
+    pinsPath,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await getPinnedMemory(req.params.sessionId));
+    })
+  );
+  app.post(
+    pinsPath,
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      res.set('Cache-Control', 'no-store').json(await mutatePinnedMemory(req.params.sessionId, req.body));
+    })
+  );
+
+  app.get(
+    '/api/sessions/:sessionId/context-estimate',
+    asyncRoute(async (req, res) => {
+      const { anchorMessageId, preset, summaryTargetTokens, retainTokens, providerBudget } = req.query;
+      const tokenCount = (value) => (typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN);
+      const preferences =
+        preset === undefined
+          ? undefined
+          : { preset, summaryTargetTokens: tokenCount(summaryTargetTokens), retainTokens: tokenCount(retainTokens) };
+      res.json(
+        await estimateSessionContext(req.params.sessionId, {
+          anchorMessageId,
+          planning: compactionPlanningOptions(
+            preferences,
+            providerBudget === undefined ? undefined : tokenCount(providerBudget)
+          )
+        })
+      );
     })
   );
 

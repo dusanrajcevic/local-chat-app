@@ -25,34 +25,33 @@ test.afterEach(() => {
   delete global.HTMLElement;
 });
 
-test('content autosave builds stable sanitized idempotency keys', () => {
+test('content autosave builds stable keys per exchange and sender', () => {
   const controller = autosave.createAutosaveController({
     normalizeText: contentDom.normalizeText,
-    hashText: contentDom.hashText,
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' })
   });
 
-  const keyA = controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', 'me', '  Hello world  ', 'chat_1');
-  const keyB = controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', 'me', 'Hello world', 'chat_1');
-
-  assert.equal(keyA, keyB);
-  assert.match(keyA, /^lc-auto-submit-chatgpt-me-chat_1-11-/);
-  assert.doesNotMatch(keyA, /\s/);
+  const key = (id, sender = 'me') => controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', sender, id, 'chat_1');
+  assert.equal(key('submission-1'), key('submission-1'));
+  assert.notEqual(key('submission-1'), key('submission-2'));
+  assert.notEqual(key('submission-1'), key('submission-1', 'bot'));
+  assert.match(key('submission-1'), /^lc-auto-submit-chatgpt-me-chat_1-v2-submission-1$/);
+  assert.doesNotMatch(key('submission 1'), /\s/);
 });
 
-test('content autosave saveContainer uses the armed target and auto-save idempotency key', async () => {
+test('an in-flight assistant autosave keeps its original target and idempotency key when another send arms', async () => {
   installDom();
   const payloads = [];
+  const extraction = Promise.withResolvers();
   const container = document.querySelector('#msg');
   const button = document.querySelector('#save');
 
   const controller = autosave.createAutosaveController({
     normalizeText: contentDom.normalizeText,
-    hashText: contentDom.hashText,
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
     currentLocalChatTarget: () => ({ sessionId: 'chat_active', sessionTitle: 'Active' }),
     inferSender: () => 'bot',
-    extractMessageText: async () => 'Assistant answer',
+    extractMessageText: () => extraction.promise,
     cleanExtractedMessageText: contentDom.cleanExtractedMessageText,
     shouldSkipExtractedMessageText: () => false,
     sendLocalChatMessage: async (payload) => {
@@ -67,9 +66,11 @@ test('content autosave saveContainer uses the armed target and auto-save idempot
     sessionTitle: 'Pinned target'
   });
 
-  const result = await controller.saveContainer(container, button, null, { auto: true });
+  const saving = controller.saveContainer(container, button, null, { auto: true });
+  controller.armAssistantAutoSave('Different question', { sessionId: 'chat_new_target', sessionTitle: 'New target' });
+  extraction.resolve('Assistant answer');
 
-  assert.equal(result.ok, true);
+  assert.equal((await saving).ok, true);
   assert.equal(payloads.length, 1);
   assert.equal(payloads[0].sessionId, 'chat_1700000000000_target');
   assert.equal(payloads[0].sessionTitle, 'Pinned target');
@@ -78,12 +79,11 @@ test('content autosave saveContainer uses the armed target and auto-save idempot
   assert.match(payloads[0].idempotencyKey, /^lc-auto-assistant-complete-chatgpt-bot-chat_1700000000000_target-/);
 });
 
-test('content autosave queues outgoing prompts once within the dedupe window', async () => {
+test('content autosave coalesces multiple event paths for the same draft', async () => {
   const payloads = [];
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'Claude', key: 'claude' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -95,8 +95,7 @@ test('content autosave queues outgoing prompts once within the dedupe window', a
       removeEmptyChatOnlyButtons: () => {}
     },
     {
-      outgoingAutoSaveDelayMs: 1,
-      outgoingAutoSaveDedupMs: 50
+      outgoingAutoSaveDelayMs: 1
     }
   );
 
@@ -111,6 +110,97 @@ test('content autosave queues outgoing prompts once within the dedupe window', a
   assert.equal(payloads[0].source, 'auto-submit');
   assert.equal(payloads[0].sessionId, 'chat_target');
   assert.match(payloads[0].idempotencyKey, /^lc-auto-submit-claude-me-chat_target-/);
+});
+
+test('content autosave separates early prompt capture from first-submission evidence', () => {
+  const notes = [];
+  let restored = null;
+  const controller = autosave.createAutosaveController(
+    {
+      normalizeText: contentDom.normalizeText,
+      providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+      isAutoSendEnabled: () => false,
+      captureFreshSubmission: () => restored,
+      noteProviderSubmission: (details) => {
+        notes.push(details?.trigger || '');
+        return true;
+      },
+      currentLocalChatTarget: () => null,
+      removeEmptyChatOnlyButtons: () => {}
+    },
+    { outgoingAutoSaveDelayMs: 1 }
+  );
+
+  controller.queueOutgoingPromptSave('  First message  ', 'enter');
+  controller.queueOutgoingPromptSave('   ', 'send-button');
+  assert.deepEqual(notes, [], 'early prompt capture does not report submission evidence');
+
+  assert.equal(controller.noteProviderSendActivation('enter', null, { text: '  First message  ' }), true);
+  assert.equal(controller.noteProviderSendActivation('send-button', null, { text: '   ' }), false);
+  restored = { skip: true };
+  assert.equal(controller.queueOutgoingPromptSave('Ignored fresh submission', 'form-submit'), false);
+  restored = { text: 'Kept fresh draft', target: { sessionId: 'chat_child' } };
+  assert.equal(controller.queueOutgoingPromptSave('Kept fresh draft', 'send-button'), true);
+  assert.equal(controller.noteProviderSendActivation('send-button', null, { text: 'Kept fresh draft' }), true);
+
+  assert.deepEqual(notes, ['enter', 'send-button']);
+});
+
+test('content autosave requires provider acceptance when a send event is cancelled during propagation', async () => {
+  const notes = [];
+  let composerValue = 'Draft prompt';
+  let input = null;
+  const composer = { id: 'composer' };
+  const controller = autosave.createAutosaveController({
+    normalizeText: contentDom.normalizeText,
+    providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
+    isAutoSendEnabled: () => false,
+    textFromComposer: (container, preferredInput) =>
+      container === composer && preferredInput === input ? composerValue : '',
+    noteProviderSubmission: (details) => {
+      notes.push(details);
+      return true;
+    },
+    currentLocalChatTarget: () => null,
+    removeEmptyChatOnlyButtons: () => {}
+  });
+
+  function activate() {
+    const event = { defaultPrevented: false };
+    assert.equal(
+      controller.noteProviderSendActivation('click', event, { text: 'Draft prompt', composer, input }),
+      true
+    );
+    return { event, confirmation: notes.at(-1).confirmation };
+  }
+
+  const uncancelled = activate();
+  assert.equal(await uncancelled.confirmation, true, 'an uncancelled activation is confirmed');
+
+  const cancelled = activate();
+  cancelled.event.defaultPrevented = true;
+  assert.equal(await cancelled.confirmation, false, 'cancellation with an unchanged draft is not confirmed');
+  composerValue = '';
+  assert.equal(await cancelled.confirmation, false, 'a later change cannot confirm a rejected send');
+
+  composerValue = 'Draft prompt';
+  const accepted = activate();
+  accepted.event.defaultPrevented = true;
+  composerValue = '';
+  assert.equal(await accepted.confirmation, true, 'a provider that clears the composer confirms the send');
+  composerValue = 'Draft prompt';
+  assert.equal(await accepted.confirmation, true, 'a later draft cannot undo confirmation');
+
+  assert.equal(
+    controller.noteProviderSendActivation(
+      'click',
+      { defaultPrevented: true },
+      { text: 'Draft prompt', composer, input }
+    ),
+    false,
+    'an event cancelled before the capture listener does not report evidence'
+  );
+  assert.equal(notes.length, 3);
 });
 
 test('content autosave trusts provider completion signals once streaming has ended', () => {
@@ -154,7 +244,6 @@ test('content autosave keeps its response slot when a transient Claude render di
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'Claude', key: 'claude' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -225,7 +314,6 @@ test('content autosave does not let a pre-arm assistant consume a later response
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -294,7 +382,6 @@ test('content autosave ignores provider action-bar assistants that existed when 
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'DeepSeek', key: 'deepseek' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,

@@ -1,3 +1,4 @@
+const { withMutationConsistency } = require('../storage/mutation-coordinator');
 const { cleanName } = require('../validation');
 const { summarizeSession } = require('./session-format');
 const { collectSearchCandidates, readSearchCandidate, collectSessionSummaries } = require('../storage/session-store');
@@ -25,7 +26,7 @@ function compactSnippet(value, query, maxLength = 220) {
 function buildSearchResult(session, dateDir, normalizedQuery) {
   const summary = summarizeSession(session, dateDir);
   const messages = Array.isArray(session.messages) ? session.messages : [];
-  const compactionText = session.compaction?.text || '';
+  const compactionText = session.compaction?.invalidatedAt || session.detached ? '' : session.compaction?.text || '';
   const searchParts = [
     session.title,
     session.aiName,
@@ -155,5 +156,5 @@ module.exports = {
   searchSessionsPage,
   searchSessions,
   normalizeLimit,
-  searchResponse
+  searchResponse: (...args) => withMutationConsistency(() => searchResponse(...args))
 };

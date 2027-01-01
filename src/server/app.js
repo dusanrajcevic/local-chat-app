@@ -17,6 +17,9 @@ function createApp() {
     })
   );
   app.use(express.static(path.join(ROOT_DIR, 'public')));
+  for (const asset of ['history-retrieval-ui.js', 'history-retrieval.css']) {
+    app.get(`/assets/${asset}`, (_req, res) => res.sendFile(path.join(ROOT_DIR, 'browser-extension', asset)));
+  }
   registerApiRoutes(app);
   app.use(errorHandler);
   return app;

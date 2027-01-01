@@ -17,3 +17,7 @@ Offer optional local retrieval of older evidence for the next continuation. Keep
 
 - Use synthetic chats with overlapping identifiers. Verify ranking, no cross-session results, edited and deleted sources, no matches, stale selections, exact budget limits and hostile content. Show that a selected command omitted from memory is recoverable in the next composer exactly once.
 - Run `node --test test/search-modal.test.js test/compacted-export.test.js test/content-composer.test.js`, new retrieval tests and `npm run test:compaction-e2e`.
+
+## Implemented contract
+
+The authenticated local API takes explicit, short-lived search references rather than client-authored excerpt text. The continuation serializer measures the actual quoted section after required context and applies a 2,000-token retrieval ceiling. The local app and Electron use the same API as the extension. Queries and previews on provider pages stay in an extension-origin dialog until approval. See the [API](../docs/API.md#historical-retrieval), [architecture](../docs/ARCHITECTURE.md#on-demand-historical-evidence) and [extension guide](../browser-extension/README.md#find-historical-evidence) for the detailed contract.

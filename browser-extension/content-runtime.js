@@ -658,6 +658,7 @@
     }
 
     function collectMessageSaveTargets() {
+      deps.restoreProtocolTurns?.();
       const grouped = new Map();
       const senderHints = new Map();
 
@@ -763,7 +764,9 @@
       if (!shouldExposeLocalChatUi()) return;
 
       refreshAuxiliaryUi(Boolean(options.forceAuxiliaryUi));
-      autosaveController()?.scheduleOutgoingDomSaveIfNeeded?.();
+      const autosave = autosaveController();
+      autosave?.scheduleOutgoingDomSaveIfNeeded?.();
+      const exchangeForAssistant = autosave?.findRenderedAssistantExchanges?.();
 
       const targets = collectMessageSaveTargets();
       const validCopyButtons = new Set(targets.map((target) => target.copyButton));
@@ -792,11 +795,16 @@
         const actionBar = keepProviderActionBarVisible(copyButton);
         const providerCompletionSignal = Boolean(actionBar && currentProviderAdapter().actionBarCompletionSignal);
 
-        if (sender === 'bot' && isNewestAssistant && !hasNewerUserTurn) {
-          autosaveController()?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {
-            assumeNewest: true,
-            providerCompletionSignal
-          });
+        if (sender === 'bot') {
+          const exchange = exchangeForAssistant?.(container);
+          const newest = isNewestAssistant && !hasNewerUserTurn;
+          if (exchange || newest) {
+            autosave?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {
+              assumeNewest: newest,
+              providerCompletionSignal,
+              ...(exchange ? { exchange } : {})
+            });
+          }
         }
       }
     }
@@ -816,6 +824,9 @@
             `[${AUTO_SEND_TOGGLE_MOUNT_MARKER}]`,
             `[${LOCAL_SIDEBAR_MARKER}]`,
             `#${LOAD_PAST_MODAL_ID}`,
+            '#local-chat-context-budget-modal',
+            '#local-chat-context-settings-modal',
+            '#local-chat-compaction-preferences-modal',
             '#local-chat-save-toast'
           ].join(',')
         )

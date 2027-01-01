@@ -163,7 +163,7 @@
           if (isInsideComposer(element)) return false;
           if (
             element.closest?.(
-              `[${EXT_MARKER}], [${NEW_SESSION_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}`
+              `[${EXT_MARKER}], [${NEW_SESSION_MARKER}], [${LOAD_PAST_MARKER}], [${TOP_PIN_SELECT_MARKER}], [${AUTO_SEND_TOGGLE_MARKER}], [${LOCAL_SIDEBAR_MARKER}], #${LOAD_PAST_MODAL_ID}, #local-chat-context-budget-modal, #local-chat-context-settings-modal`
             )
           )
             return false;

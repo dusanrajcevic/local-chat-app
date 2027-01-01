@@ -20,17 +20,47 @@ const SOURCE_EXPORT_TEXT = [
   'Source assistant response that must also be sent.'
 ].join('\n');
 
-function responseText(requestId, compactedMessage = 'Local Chat handoff snapshot.') {
+function memory(objective = 'Local Chat handoff snapshot.') {
+  return {
+    objective,
+    constraints: [],
+    decisions: [],
+    facts: [],
+    completed: [],
+    openIssues: [],
+    nextActions: [],
+    corrections: []
+  };
+}
+
+function responseText(requestId, objective) {
   return [
-    protocol.RESPONSE_START,
-    JSON.stringify({
-      protocol: protocol.COMPACTION_PROTOCOL,
-      version: protocol.COMPACTION_PROTOCOL_VERSION,
-      requestId,
-      handoffMessage: compactedMessage
-    }),
-    protocol.RESPONSE_END
+    protocol.RESPONSE_START_V2,
+    JSON.stringify({ protocol: protocol.COMPACTION_PROTOCOL, version: 2, requestId, memory: memory(objective) }),
+    protocol.RESPONSE_END_V2
   ].join('\n');
+}
+
+function planFor(requestId, extra = {}) {
+  return {
+    protocolVersion: 2,
+    requestId,
+    planId: 'plan:test-workflow',
+    status: 'ready',
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+    coverageEnd: 2,
+    summaryTargetTokens: 2701,
+    previousMemory: null,
+    nextBatch: {
+      startIndex: 0,
+      endNumber: 2,
+      messages: [
+        { sender: 'me', text: 'Source user message that must be sent to the provider.' },
+        { sender: 'bot', text: 'Source assistant response that must also be sent.' }
+      ]
+    },
+    ...extra
+  };
 }
 
 function fakeContainer(sender, text) {
@@ -41,6 +71,9 @@ function fakeContainer(sender, text) {
     text,
     attributes,
     classes,
+    hasAttribute(name) {
+      return attributes.has(name);
+    },
     setAttribute(name, value) {
       attributes.set(name, value);
     },
@@ -71,6 +104,7 @@ function createHarness(options = {}) {
   let pageIdentity = 'https://chatgpt.com/c/source';
   let composerText = '';
   let sent = false;
+  const prompts = [];
   let activeSessionUpdate = null;
   let refreshCount = 0;
 
@@ -80,18 +114,28 @@ function createHarness(options = {}) {
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       currentLocalChatTarget: () => target,
       currentPageIdentity: () => pageIdentity,
-      replaceComposerWithText: async (text) => {
+      checkComposer: options.checkComposer || (() => {}),
+      confirmRun: options.confirmRun,
+      loadPreferences: options.loadPreferences,
+      getProviderBudget: options.getProviderBudget,
+      currentDocument: options.currentDocument,
+      insertPrompt: async (text) => {
         composerText = text;
+        await options.insertGate;
       },
       findComposerContainer: () => ({ id: 'composer' }),
       findSendButtonNear: () => ({
+        isConnected: true,
         click() {
           sent = true;
-          requestContainer.text = composerText;
-          containers.push(requestContainer);
+          const request = prompts.length ? fakeContainer('me', '') : requestContainer;
+          const reply = prompts.length ? fakeContainer('bot', '') : responseContainer;
+          prompts.push(composerText);
+          request.text = composerText;
+          containers.push(request);
           if (options.response !== false) {
-            responseContainer.text = options.responseText || responseText(requestId);
-            containers.push(responseContainer);
+            reply.text = options.reply?.(prompts.length) || options.responseText || responseText(requestId);
+            containers.push(reply);
           }
           options.afterSend?.({
             setPageIdentity(value) {
@@ -104,6 +148,7 @@ function createHarness(options = {}) {
         }
       }),
       isDisabledControl: () => false,
+      messageContainers: () => containers,
       visibleMessageContainers: () =>
         containers.filter(
           (container) =>
@@ -115,25 +160,20 @@ function createHarness(options = {}) {
       cleanExtractedMessageText: contentDom.cleanExtractedMessageText,
       shouldSkipExtractedMessageText: contentDom.shouldSkipExtractedMessageText,
       hasStreamingMarker: (container) => Boolean(options.hasStreamingMarker?.(container)),
+      isTransientAssistantStatusText: contentDom.isTransientAssistantStatusText,
       hasVisibleGenerationStopControl: () => Boolean(options.hasVisibleGenerationStopControl?.()),
       hasMessageCompletionCopyControl: (container) =>
         options.hasMessageCompletionCopyControl
           ? Boolean(options.hasMessageCompletionCopyControl(container))
-          : container === responseContainer,
+          : container.sender === 'bot',
       sendRuntimeMessage: async (message) => {
         runtimeMessages.push(message);
         options.onRuntimeMessage?.(message);
-        if (message.type === 'LOAD_LOCAL_CHAT_EXPORT') {
-          if (typeof options.loadExportResponse === 'function') {
-            return options.loadExportResponse(message, target);
-          }
-          return {
-            ok: true,
-            sessionId: target.sessionId,
-            text: options.sourceConversation || SOURCE_EXPORT_TEXT,
-            session: { id: target.sessionId, title: target.sessionTitle || 'Source chat' }
-          };
-        }
+        const override = options.runtime?.(message);
+        if (override) return override;
+        if (message.type === 'CHECK_LOCAL_CHAT_APP') return { ok: true, active: target };
+        if (message.type === 'PLAN_LOCAL_CHAT_COMPACTION')
+          return { ok: true, plan: options.plan || planFor(requestId) };
         if (message.type === 'UPSERT_LOCAL_CHAT_COMPACTION') {
           options.afterPersist?.({
             setPageIdentity(value) {
@@ -192,6 +232,7 @@ function createHarness(options = {}) {
     requestContainer,
     responseContainer,
     runtimeMessages,
+    prompts,
     stateChanges,
     toasts,
     get composerText() {
@@ -220,16 +261,18 @@ test('Compact workflow sends the protocol prompt, persists the response, and act
   assert.match(harness.composerText, /Source assistant response that must also be sent\./);
   assert.deepEqual(
     harness.runtimeMessages.map((message) => message.type),
-    ['LOAD_LOCAL_CHAT_EXPORT', 'UPSERT_LOCAL_CHAT_COMPACTION', 'SET_ACTIVE_LOCAL_CHAT_SESSION']
+    ['PLAN_LOCAL_CHAT_COMPACTION', 'UPSERT_LOCAL_CHAT_COMPACTION', 'SET_ACTIVE_LOCAL_CHAT_SESSION']
   );
   assert.deepEqual(harness.runtimeMessages[0].payload, {
     sessionId: 'chat_1700000000000_11111111',
-    activate: false
+    requestId: harness.requestId,
+    providerKey: 'chatgpt'
   });
   assert.deepEqual(harness.runtimeMessages[1].payload, {
     sessionId: 'chat_1700000000000_11111111',
     requestId: harness.requestId,
-    compactedMessage: 'Local Chat handoff snapshot.',
+    planId: 'plan:test-workflow',
+    memory: memory(),
     providerKey: 'chatgpt'
   });
   assert.equal(harness.runtimeMessages[2].payload.sessionId, 'chat_1700000000000_22222222');
@@ -240,6 +283,7 @@ test('Compact workflow sends the protocol prompt, persists the response, and act
     'loading-source',
     'sending-request',
     'waiting-response',
+    'validating',
     'persisting',
     'activating',
     'complete'
@@ -249,29 +293,25 @@ test('Compact workflow sends the protocol prompt, persists the response, and act
   assert.equal(harness.toasts.at(-1).isError, false);
 });
 
-test('Compact workflow associates a plain ChatGPT-style reply with the exact request instead of an older assistant turn', async () => {
-  const oldAssistant = fakeContainer('bot', 'Older assistant reply that must never be used for this handoff.');
-  const plainReply =
-    'Conversation state: Preserve the current Local Chat App work, verified fixes, and the next pending action.';
-  const harness = createHarness({
-    initialContainers: [oldAssistant],
-    responseText: plainReply
-  });
-
-  const result = await harness.workflow.startCompaction();
-
-  assert.equal(result.ok, true);
-  assert.equal(harness.runtimeMessages[1].type, 'UPSERT_LOCAL_CHAT_COMPACTION');
-  assert.equal(harness.runtimeMessages[1].payload.compactedMessage, plainReply);
-  assert.notEqual(harness.runtimeMessages[1].payload.compactedMessage, oldAssistant.text);
-  assert.equal(harness.responseContainer.attributes.get('data-local-chat-compaction-turn'), 'response');
-  assert.equal(oldAssistant.attributes.has('data-local-chat-compaction-turn'), false);
+test('Plain, stale and legacy replies cannot satisfy a V2 request', async () => {
+  for (const reply of [
+    'Plain message',
+    responseText('handoff:req:wrong-ID'),
+    [protocol.RESPONSE_START, '{}', protocol.RESPONSE_END].join('\n')
+  ]) {
+    const harness = createHarness({
+      responseText: reply,
+      initialContainers: [fakeContainer('bot', responseText('compact:req:workflow-001'))]
+    });
+    await assert.rejects(harness.workflow.startCompaction(), /marker|does not match|version/i);
+    assert.equal(harness.runtimeMessages.length, 1);
+  }
 });
 
 test('Compact workflow keeps tracking an associated response after hiding it from visible message discovery', async () => {
   const plainReply = 'Plain handoff response that remains trackable after the provider turn is hidden.';
   const harness = createHarness({
-    responseText: plainReply,
+    responseText: responseText('compact:req:workflow-001', plainReply),
     hideMarkedTurnsFromVisible: true,
     responseStableMs: 5,
     responsePollMs: 1,
@@ -282,7 +322,7 @@ test('Compact workflow keeps tracking an associated response after hiding it fro
   const result = await harness.workflow.startCompaction();
 
   assert.equal(result.ok, true);
-  assert.equal(harness.runtimeMessages[1].payload.compactedMessage, plainReply);
+  assert.equal(harness.runtimeMessages[1].payload.memory.objective, plainReply);
   assert.equal(harness.responseContainer.attributes.get('data-local-chat-compaction-turn'), 'response');
 });
 
@@ -290,13 +330,13 @@ test('Compact workflow rejects malformed matching provider responses without per
   const requestId = 'compact:req:workflow-bad';
   const harness = createHarness({
     requestId,
-    responseText: [protocol.RESPONSE_START, '{bad json', protocol.RESPONSE_END].join('\n') + `\n${requestId}`
+    responseText: [protocol.RESPONSE_START_V2, '{bad json', protocol.RESPONSE_END_V2].join('\n') + `\n${requestId}`
   });
 
-  await assert.rejects(() => harness.workflow.startCompaction(), /text outside|invalid json/i);
+  await assert.rejects(() => harness.workflow.startCompaction(), /text outside|invalid json|incomplete|missing/i);
   assert.deepEqual(
     harness.runtimeMessages.map((message) => message.type),
-    ['LOAD_LOCAL_CHAT_EXPORT']
+    ['PLAN_LOCAL_CHAT_COMPACTION']
   );
   assert.equal(harness.workflow.getState().phase, 'error');
   assert.equal(harness.toasts.at(-1).isError, true);
@@ -313,7 +353,7 @@ test('Compact workflow stops if the provider conversation changes while waiting'
   await assert.rejects(() => harness.workflow.startCompaction(), /provider conversation changed/i);
   assert.deepEqual(
     harness.runtimeMessages.map((message) => message.type),
-    ['LOAD_LOCAL_CHAT_EXPORT']
+    ['PLAN_LOCAL_CHAT_COMPACTION']
   );
 });
 
@@ -327,50 +367,15 @@ test('Compact workflow does not steal activation if the user switches local sess
   await assert.rejects(() => harness.workflow.startCompaction(), /active Local Chat session changed/i);
   assert.deepEqual(
     harness.runtimeMessages.map((message) => message.type),
-    ['LOAD_LOCAL_CHAT_EXPORT', 'UPSERT_LOCAL_CHAT_COMPACTION']
+    ['PLAN_LOCAL_CHAT_COMPACTION', 'UPSERT_LOCAL_CHAT_COMPACTION']
   );
 });
 
-test('Compact workflow uses the normal parent export when re-compacting an existing compacted child', async () => {
-  const childId = 'chat_1700000000000_11111111';
-  const parentId = 'chat_1700000000000_00000000';
-  const parentExport = `${SOURCE_EXPORT_TEXT}\nParent archive continuation message.`;
-  const harness = createHarness({
-    loadExportResponse(message) {
-      if (message.payload.sessionId === childId) {
-        return {
-          ok: true,
-          sessionId: childId,
-          text: 'Compacted child export that must not be used as the source.',
-          session: {
-            id: childId,
-            title: 'Source chat (compacted)',
-            kind: 'compacted',
-            parentSessionId: parentId
-          }
-        };
-      }
-      if (message.payload.sessionId === parentId) {
-        return {
-          ok: true,
-          sessionId: parentId,
-          text: parentExport,
-          session: { id: parentId, title: 'Source chat', kind: 'normal' }
-        };
-      }
-      throw new Error(`Unexpected source export: ${message.payload.sessionId}`);
-    }
-  });
-
-  const result = await harness.workflow.startCompaction();
-
-  assert.equal(result.ok, true);
-  assert.deepEqual(
-    harness.runtimeMessages.slice(0, 2).map((message) => message.payload.sessionId),
-    [childId, parentId]
-  );
-  assert.match(harness.composerText, /Parent archive continuation message\./);
-  assert.doesNotMatch(harness.composerText, /Compacted child export that must not be used as the source\./);
+test('Compact sends exactly the planned batch, previous structured memory and target', async () => {
+  const plan = planFor('compact:req:workflow-001', { previousMemory: memory('Prior <memory>') });
+  const harness = createHarness({ plan });
+  await harness.workflow.startCompaction();
+  assert.equal(harness.composerText, protocol.buildCompactionPromptV2({ ...plan, messages: plan.nextBatch.messages }));
 });
 
 test('Compact workflow does not persist while the provider response is still streaming', async () => {
@@ -418,8 +423,8 @@ test('Compact workflow ignores ChatGPT Thinking status until the real assistant 
   assert.equal(result.ok, true);
   assert.ok(sleepCount >= 1);
   assert.equal(harness.runtimeMessages[1].type, 'UPSERT_LOCAL_CHAT_COMPACTION');
-  assert.equal(harness.runtimeMessages[1].payload.compactedMessage, 'Finished handoff after thinking status.');
-  assert.notEqual(harness.runtimeMessages[1].payload.compactedMessage, 'Thinking');
+  assert.equal(harness.runtimeMessages[1].payload.memory.objective, 'Finished handoff after thinking status.');
+  assert.notEqual(harness.runtimeMessages[1].payload.memory.objective, 'Thinking');
 });
 
 test('Compact workflow refreshes the inactivity deadline while a long provider generation is active', async () => {
@@ -512,7 +517,7 @@ test('Compact workflow waits for the final message Copy control before persistin
   assert.ok(sleepCount >= 1);
   assert.equal(persistedBeforeCopy, false);
   assert.equal(
-    harness.runtimeMessages[1].payload.compactedMessage,
+    harness.runtimeMessages[1].payload.memory.objective,
     'Finished handoff after the provider exposed Copy.'
   );
   assert.equal(harness.responseContainer.attributes.get('data-local-chat-compaction-pending-response'), undefined);
@@ -524,41 +529,12 @@ test('Compact workflow refuses a second concurrent compaction request', async ()
   const composerGate = new Promise((resolve) => {
     releaseComposer = resolve;
   });
-  const harness = createHarness();
-  const original = harness.workflow;
-  const protocolWithId = { ...protocol, createCompactionRequestId: () => 'compact:req:concurrent-001' };
-  const workflow = createCompactionWorkflow(
-    {
-      protocol: protocolWithId,
-      providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
-      currentLocalChatTarget: () => ({ sessionId: 'chat_1700000000000_11111111', sessionTitle: 'Source' }),
-      currentPageIdentity: () => 'https://chatgpt.com/c/source',
-      replaceComposerWithText: async () => composerGate,
-      findComposerContainer: () => null,
-      visibleMessageContainers: () => [],
-      sendRuntimeMessage: async (message) => {
-        if (message.type === 'LOAD_LOCAL_CHAT_EXPORT') {
-          return {
-            ok: true,
-            sessionId: 'chat_1700000000000_11111111',
-            text: SOURCE_EXPORT_TEXT,
-            session: { id: 'chat_1700000000000_11111111', title: 'Source' }
-          };
-        }
-        return { ok: true };
-      },
-      showToast: () => {},
-      sleep: async () => {}
-    },
-    { sendButtonTimeoutMs: 1, responseTimeoutMs: 1, responsePollMs: 0, responseStableMs: 0 }
-  );
-
+  const { workflow } = createHarness({ insertGate: composerGate });
   const first = workflow.startCompaction();
   await assert.rejects(() => workflow.startCompaction(), /already in progress/i);
   releaseComposer();
-  await assert.rejects(first, /send button/i);
+  assert.equal((await first).ok, true);
   assert.equal(workflow.isRunning(), false);
-  assert.equal(original.isRunning(), false);
 });
 
 test('autosave skips structured compaction request and response turns', async () => {
@@ -656,36 +632,10 @@ test('Compact workflow can be cancelled before persistence and reports a termina
   const composerGate = new Promise((resolve) => {
     releaseComposer = resolve;
   });
-  const stateChanges = [];
-  const toasts = [];
-  const workflow = createCompactionWorkflow(
-    {
-      protocol: { ...protocol, createCompactionRequestId: () => 'compact:req:cancel-001' },
-      providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
-      currentLocalChatTarget: () => ({ sessionId: 'chat_1700000000000_11111111', sessionTitle: 'Source' }),
-      currentPageIdentity: () => 'https://chatgpt.com/c/source',
-      replaceComposerWithText: async () => composerGate,
-      findComposerContainer: () => ({ id: 'composer' }),
-      findSendButtonNear: () => ({ click() {} }),
-      visibleMessageContainers: () => [],
-      sendRuntimeMessage: async (message) => {
-        if (message.type === 'LOAD_LOCAL_CHAT_EXPORT') {
-          return {
-            ok: true,
-            sessionId: 'chat_1700000000000_11111111',
-            text: SOURCE_EXPORT_TEXT,
-            session: { id: 'chat_1700000000000_11111111', title: 'Source' }
-          };
-        }
-        throw new Error('persistence should not run after cancellation');
-      },
-      showToast: (message, isError) => toasts.push({ message, isError: Boolean(isError) }),
-      sleep: async () => {},
-      onStateChange: (value) => stateChanges.push(value.phase)
-    },
-    { sendButtonTimeoutMs: 50, responseTimeoutMs: 50, responsePollMs: 0, responseStableMs: 0 }
-  );
-
+  const { workflow, stateChanges, toasts } = createHarness({
+    requestId: 'compact:req:cancel-001',
+    insertGate: composerGate
+  });
   const pending = workflow.startCompaction();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(workflow.getState().phase, 'sending-request');
@@ -724,4 +674,359 @@ test('Compact workflow status can be cleared only after the workflow is terminal
     running: false,
     cancellable: false
   });
+});
+
+test('Compact never sends a full export to an incompatible server', async () => {
+  const harness = createHarness({ plan: { status: 'ready' } });
+  await assert.rejects(harness.workflow.startCompaction(), /update/i);
+  assert.equal(harness.sent, false);
+});
+
+test('no-op, expired plans and changed documents never send', async () => {
+  const id = 'compact:req:workflow-001';
+  const empty = createHarness({ plan: planFor(id, { status: 'noop', nextBatch: null }) });
+  assert.equal((await empty.workflow.startCompaction()).noop, true);
+  assert.equal(empty.sent, false);
+  for (const options of [
+    { plan: planFor(id, { expiresAt: new Date(0).toISOString() }) },
+    { currentDocument: () => ({}) }
+  ]) {
+    const h = createHarness(options);
+    await assert.rejects(h.workflow.startCompaction(), /expired|changed/i);
+    assert.equal(h.sent, false);
+  }
+});
+
+test('multi-request workflow asks first, stages cumulative memory and never saves a failed second batch', async () => {
+  for (const mode of ['cancel', 'fail', 'finish']) {
+    const plan = planFor('compact:req:workflow-001', { coverageEnd: 3 });
+    const next = planFor('handoff:req:second', {
+      ...plan,
+      requestId: 'handoff:req:second',
+      previousMemory: memory(),
+      nextBatch: { startIndex: 2, endNumber: 3, messages: [{ sender: 'me', text: 'New message' }] }
+    });
+    let notice;
+    const h = createHarness({
+      plan,
+      confirmRun: (text) => {
+        notice = text;
+        return mode !== 'cancel';
+      },
+      runtime: ({ type }) => type === 'NEXT_LOCAL_CHAT_COMPACTION' && { ok: true, plan: next },
+      reply: (n) => n === 2 && (mode === 'finish' ? responseText(next.requestId) : 'invalid')
+    });
+    const pending = h.workflow.startCompaction();
+    if (mode === 'fail') await assert.rejects(pending, /marker/i);
+    else assert.equal((await pending).ok, mode === 'finish');
+    assert.match(notice, /1–3.*ChatGPT.*2 request/);
+    assert.equal(h.prompts.length, mode === 'cancel' ? 0 : 2);
+    if (h.prompts.length) {
+      assert.match(h.prompts[1], /Local Chat handoff snapshot/);
+      assert.doesNotMatch(h.prompts[1], /Source user message/);
+    }
+    assert.equal(
+      h.runtimeMessages.filter((m) => m.type === 'UPSERT_LOCAL_CHAT_COMPACTION').length,
+      mode === 'finish' ? 1 : 0
+    );
+  }
+});
+
+test('uncertain persistence retries the identical PUT without resending to the provider', async () => {
+  let lost = true;
+  const h = createHarness({
+    runtime: ({ type }) => {
+      if (type === 'UPSERT_LOCAL_CHAT_COMPACTION' && lost) {
+        lost = false;
+        throw new Error('Connection lost');
+      }
+    }
+  });
+  await h.workflow.startCompaction();
+  assert.deepEqual(h.runtimeMessages[1], h.runtimeMessages[2]);
+  assert.equal(h.prompts.length, 1);
+});
+
+test('stale commit replans but requires confirmation before sending again', async () => {
+  const h = createHarness({
+    runtime: ({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION' && { ok: false, action: 'replan' },
+    confirmRun: () => false
+  });
+  assert.equal((await h.workflow.startCompaction()).cancelled, true);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(h.runtimeMessages.at(-1).type, 'PLAN_LOCAL_CHAT_COMPACTION');
+});
+
+test('segmented Copy followed by resumed generation persists only the newest stable response', async () => {
+  let polls = 0;
+  const h = createHarness({
+    responseStableMs: 5,
+    responseTimeoutMs: 300,
+    hasVisibleGenerationStopControl: () => polls === 1,
+    sleep: async (_ms, { containers }) => {
+      polls++;
+      if (polls === 2) containers.push(fakeContainer('bot', responseText(h.requestId, 'Final segment')));
+      await new Promise((resolve) => setTimeout(resolve, 6));
+    }
+  });
+  await h.workflow.startCompaction();
+  assert.equal(h.runtimeMessages[1].payload.memory.objective, 'Final segment');
+  assert.ok(polls >= 3);
+});
+
+test('busy providers and a changed draft block sending', async () => {
+  for (const options of [
+    { hasVisibleGenerationStopControl: () => true },
+    { initialContainers: [fakeContainer('bot', 'Thinking')] },
+    {
+      checkComposer: (prompt) => {
+        if (prompt) throw new Error('Draft changed');
+      }
+    }
+  ]) {
+    const h = createHarness(options);
+    await assert.rejects(h.workflow.startCompaction(), /finish|draft/i);
+    assert.equal(h.sent, false);
+  }
+});
+
+test('a different tab switching sessions during batch confirmation stops the first send', async () => {
+  const h = createHarness({
+    plan: planFor('compact:req:workflow-001', { coverageEnd: 3 }),
+    confirmRun: () => true,
+    runtime: ({ type }) => type === 'CHECK_LOCAL_CHAT_APP' && { ok: true, active: { sessionId: 'other' } }
+  });
+  await assert.rejects(h.workflow.startCompaction(), /session changed/i);
+  assert.equal(h.sent, false);
+});
+
+test('archive rebuild confirms provider work even for one batch and sends no previous memory', async () => {
+  let notice;
+  const h = createHarness({
+    confirmRun: (text) => {
+      notice = text;
+      return false;
+    }
+  });
+  assert.equal((await h.workflow.startCompaction({ rebuild: true })).cancelled, true);
+  assert.equal(h.runtimeMessages[0].payload.rebuildFromParent, true);
+  assert.match(notice, /Rebuild from original archive.*1 request/);
+  assert.equal(h.prompts.length, 0);
+});
+
+test('cancelling a multi-batch archive rebuild while staging prevents later sends and persistence', async () => {
+  const plan = planFor('compact:req:workflow-001', { coverageEnd: 3 });
+  const next = {
+    ...plan,
+    requestId: 'handoff:req:rebuild-second',
+    previousMemory: memory(),
+    nextBatch: { startIndex: 2, endNumber: 3, messages: [{ sender: 'me', text: 'Third message' }] }
+  };
+  let releaseStage;
+  let stageStarted;
+  const started = new Promise((resolve) => {
+    stageStarted = resolve;
+  });
+  const stage = new Promise((resolve) => {
+    releaseStage = resolve;
+  });
+  const h = createHarness({
+    plan,
+    confirmRun: () => true,
+    runtime: ({ type }) => {
+      if (type !== 'NEXT_LOCAL_CHAT_COMPACTION') return;
+      stageStarted();
+      return stage;
+    }
+  });
+  const pending = h.workflow.startCompaction({ rebuild: true });
+  await started;
+  assert.equal(h.workflow.cancelCompaction(), true);
+  releaseStage({ ok: true, plan: next });
+  assert.equal((await pending).cancelled, true);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(!h.runtimeMessages.some(({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION'));
+});
+
+test('guided Compact & Continue reuses the frozen configuration after a conflict and reconfirms', async () => {
+  const { resolvePreferences } = require('../browser-extension/compaction-preferences');
+  const override = { preset: 'research', focus: 'Preserve exact URLs.\nΔ' };
+  const expected = resolvePreferences(override);
+  const preview = { start: 1, end: 2, requestCount: 1, beforeTokens: 9000, afterTokens: 4000 };
+  const estimates = { promptTokens: 550, outputTargetTokens: 3000, inputTokenLimit: 10000, retainedMessages: 1 };
+  let budgetReads = 0;
+  let planCount = 0;
+  let putCount = 0;
+  const notices = [];
+  const harness = createHarness({
+    loadPreferences: () => assert.fail('The explicit override takes precedence over saved defaults'),
+    getProviderBudget: () => (++budgetReads === 1 ? 10000 : 5000),
+    confirmRun: (message) => {
+      notices.push(message);
+      return true;
+    },
+    runtime: ({ type, payload }) => {
+      if (type === 'PLAN_LOCAL_CHAT_COMPACTION') {
+        planCount++;
+        assert.deepEqual(payload.preferences, expected);
+        assert.equal(payload.providerBudget, 10000);
+        return {
+          ok: true,
+          plan: planFor(payload.requestId, {
+            settings: expected,
+            providerBudget: 10000,
+            summaryTargetTokens: 3000,
+            preview,
+            estimates
+          })
+        };
+      }
+      if (type === 'UPSERT_LOCAL_CHAT_COMPACTION' && ++putCount === 1) {
+        override.focus = 'Wrong conversation';
+        override.preset = 'aggressive';
+        return { ok: false, action: 'replan', error: 'Compaction base changed.' };
+      }
+      return null;
+    }
+  });
+
+  const result = await harness.workflow.startCompaction({ fresh: true, preferences: override });
+  assert.equal(result.ok, true);
+  assert.equal(budgetReads, 1);
+  assert.equal(planCount, 2);
+  assert.equal(notices.length, 2);
+  assert.match(notices[1], /archive changed[\s\S]*Preserve exact URLs/i);
+  assert.equal(harness.prompts.length, 2);
+  for (const prompt of harness.prompts) {
+    assert.match(prompt, /Preserve exact URLs/);
+    assert.doesNotMatch(prompt, /Wrong conversation/);
+  }
+  assert.equal(
+    harness.runtimeMessages.some(({ type }) => type === 'SET_ACTIVE_LOCAL_CHAT_SESSION'),
+    false
+  );
+});
+
+test('a modified or outdated configured plan cannot reach the provider', async () => {
+  const harness = createHarness({
+    loadPreferences: () => ({ preset: 'detailed' }),
+    plan: planFor('compact:req:workflow-001')
+  });
+  await assert.rejects(harness.workflow.startCompaction(), /settings did not match/);
+  assert.equal(harness.sent, false);
+});
+
+function automaticHarness(options = {}) {
+  const { resolvePreferences } = require('../browser-extension/compaction-preferences');
+  const requestId = 'compact:req:workflow-001';
+  const parent = 'chat_1700000000000_11111111';
+  const providerBudget = 30000;
+  const plan = planFor(requestId, {
+    parentSessionId: parent,
+    settings: resolvePreferences({ preset: 'programming' }),
+    providerBudget,
+    summaryTargetTokens: 3000,
+    preview: { start: 1, end: 2, requestCount: 1 },
+    estimates: { promptTokens: 600, outputTargetTokens: 3000, inputTokenLimit: 30000, retainedMessages: 2 },
+    ...options.plan
+  });
+  const authorization = [];
+  const harness = createHarness({
+    ...options,
+    plan,
+    confirmRun() {
+      throw new Error('Automatic Compact unexpectedly requested manual confirmation.');
+    }
+  });
+  const run = {
+    budget: providerBudget,
+    parent,
+    check() {},
+    checkCapacity() {},
+    captureComposer() {},
+    trackUndo() {},
+    countdown: async () => {},
+    async authorize(command) {
+      authorization.push(command);
+      return options.authorize?.(harness, command);
+    }
+  };
+  return { ...harness, authorization, run, plan };
+}
+
+test('automatic mode uses saved preferences, rejects one-run focus and cannot rebuild or continue', async () => {
+  const h = automaticHarness();
+  const result = await h.workflow.startCompaction({
+    automatic: h.run,
+    fresh: true,
+    rebuild: true,
+    preferences: { preset: 'programming', focus: 'Private manual focus' }
+  });
+  assert.equal(result.ok, true);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(protocol.isCompactionRequestText(h.prompts[0]));
+  assert.doesNotMatch(h.prompts[0], /Private manual focus/);
+  assert.deepEqual(h.authorization, ['dispatch', 'commit']);
+  assert.deepEqual(
+    h.runtimeMessages.map(({ type }) => type),
+    ['PLAN_LOCAL_CHAT_COMPACTION', 'UPSERT_LOCAL_CHAT_COMPACTION', 'SET_ACTIVE_LOCAL_CHAT_SESSION']
+  );
+  assert.equal(h.runtimeMessages[0].payload.rebuildFromParent, undefined);
+});
+
+test('exceptional automatic plans stop before provider submission', async () => {
+  for (const plan of [{ willPruneCheckpoint: true }, { rebuildRequired: true }]) {
+    const h = automaticHarness({ plan });
+    await assert.rejects(
+      h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }),
+      /manual review/
+    );
+    assert.equal(h.prompts.length, 0);
+  }
+});
+
+test('automatic cancel immediately before the click sends nothing', async () => {
+  const h = automaticHarness({ authorize: async ({ workflow }) => workflow.cancelCompaction() });
+  const result = await h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } });
+  assert.equal(result.cancelled, true);
+  assert.equal(h.prompts.length, 0);
+});
+
+test('automatic timeout, malformed output, or failed persistence never sends another provider request', async () => {
+  for (const options of [
+    { response: false, responseTimeoutMs: 1, sleep: () => new Promise((resolve) => setTimeout(resolve, 1)) },
+    { responseText: 'Provider refusal' },
+    { runtime: ({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION' && { ok: false, action: 'replan' } }
+  ]) {
+    const h = automaticHarness(options);
+    await assert.rejects(h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }));
+    assert.equal(h.prompts.length, 1);
+    assert.equal(h.runtimeMessages.filter(({ type }) => type === 'PLAN_LOCAL_CHAT_COMPACTION').length, 1);
+    assert.ok(!h.runtimeMessages.some(({ type }) => type === 'SET_ACTIVE_LOCAL_CHAT_SESSION'));
+  }
+});
+
+test('a reduced budget at the second automatic batch preserves the last committed memory', async () => {
+  let next;
+  let dispatches = 0;
+  const h = automaticHarness({
+    plan: { coverageEnd: 3 },
+    runtime: ({ type }) => type === 'NEXT_LOCAL_CHAT_COMPACTION' && { ok: true, plan: next },
+    authorize: async (_harness, command) => {
+      if (command === 'dispatch' && ++dispatches === 2) throw new Error('Current budget is insufficient.');
+    }
+  });
+  next = {
+    ...h.plan,
+    requestId: 'handoff:req:second',
+    previousMemory: memory(),
+    nextBatch: { startIndex: 2, endNumber: 3, messages: [{ sender: 'me', text: 'Next archived message.' }] }
+  };
+  await assert.rejects(
+    h.workflow.startCompaction({ automatic: h.run, preferences: { preset: 'programming' } }),
+    /budget is insufficient/
+  );
+  assert.deepEqual(h.authorization, ['dispatch', 'dispatch']);
+  assert.equal(h.prompts.length, 1);
+  assert.ok(!h.runtimeMessages.some(({ type }) => type === 'UPSERT_LOCAL_CHAT_COMPACTION'));
 });

@@ -7,19 +7,14 @@
 
   const DEFAULTS = Object.freeze({
     autoAssistantSaveDelayMs: 650,
-    autoAssistantSaveDedupLimit: 250,
     assistantAutoSaveArmWindowMs: 10 * 60 * 1000,
     assistantReadyForButtonStableMs: 1200,
     assistantCompletePollMs: 350,
     assistantCompleteTimeoutMs: 2 * 60 * 1000,
-    assistantAutoSaveArmDedupMs: 3500,
     outgoingDomSaveArmWindowMs: 30 * 1000,
     composerSnapshotMaxAgeMs: 60 * 1000,
     userMessageDomSaveDelayMs: 180,
-    outgoingAutoSaveDedupMs: 3500,
-    outgoingAutoSaveDelayMs: 90,
-    outgoingAutoUserFingerprintTtlMs: 10 * 60 * 1000,
-    outgoingAutoUserFingerprintLimit: 300
+    outgoingAutoSaveDelayMs: 90
   });
 
   function createNoopDependency(name) {
@@ -31,7 +26,6 @@
   function createAutosaveController(deps = {}, options = {}) {
     const config = { ...DEFAULTS, ...options };
     const normalizeText = deps.normalizeText || ((value) => String(value || '').trim());
-    const hashText = deps.hashText || ((value) => String(value || '').length.toString(36));
     const providerInfo = deps.providerInfo || (() => ({ name: 'AI Chat', key: 'provider' }));
     const currentLocalChatTarget = deps.currentLocalChatTarget || (() => null);
     const isAutoSendEnabled = deps.isAutoSendEnabled || (() => true);
@@ -60,92 +54,103 @@
     const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     const markers = deps.markers || {};
 
-    const autoSavedAssistantFingerprints = new Set();
     const pendingAssistantContainers = new WeakSet();
-    const attemptedAssistantContainers = new WeakSet();
+    const attemptedAssistantContainers = new WeakMap();
     const assistantCompletionStates = new WeakMap();
-    const assistantContainersIgnoredByArm = new WeakMap();
-    let assistantAutoSaveArmId = 0;
-    let lastAssistantAutoSaveArm = { key: '', at: 0 };
-    let assistantAutoSaveArmedAt = 0;
-    let assistantAutoSaveBudget = 0;
-    let assistantAutoSaveTarget = null;
-
+    const domExchanges = [];
+    let outgoingExchange = null;
+    let pointerCapture = null;
+    let restoredExchange = null;
+    let archiveWriteTail = Promise.resolve();
+    let savesInProgress = 0;
     let outgoingAutoSaveInstalled = false;
-    let lastOutgoingAutoSave = { text: '', at: 0 };
-    const pendingOutgoingAutoSaves = new Map();
-    const autoSavedOutgoingUserFingerprints = new Map();
-    const attemptedOutgoingDomContainers = new WeakSet();
-    const pendingOutgoingDomContainers = new WeakSet();
-    let outgoingDomSaveArmedAt = 0;
+    let composerInputRevision = 0;
+    let draftRevision = 0;
+    let lastEditedDraft = '';
     let lastComposerSnapshot = { text: '', at: 0 };
 
-    function messageFingerprint(providerKey, sender, text) {
-      const normalized = normalizeText(text);
-      return [providerKey || 'provider', sender || 'bot', normalized.length, hashText(normalized)].join(':');
+    function buildSaveIdempotencyKey(source, providerKey, sender, exchangeId, sessionId = '') {
+      const prefix = ['lc', source, providerKey, sender, sessionId || 'active'].join('-');
+      return `${prefix.slice(0, 115)}-v2-${exchangeId}`.replace(/[^a-zA-Z0-9._:-]/g, '-');
     }
 
-    function buildSaveIdempotencyKey(source, providerKey, sender, text, sessionId = '') {
-      const normalized = normalizeText(text);
-      const parts = [
-        'lc',
-        source || 'save',
-        providerKey || providerInfo().key || 'provider',
-        sender || 'bot',
-        sessionId || 'active',
-        normalized.length,
-        hashText(normalized)
-      ];
-      return parts
-        .join('-')
-        .replace(/[^a-zA-Z0-9._:-]/g, '-')
-        .slice(0, 160);
+    function createExchange(target) {
+      const turns = autosaveTurns();
+      const userCount = turns.filter((turn) => inferSender(turn) === 'me').length;
+      const assistants = turns.filter((turn) => inferSender(turn) === 'bot');
+      return {
+        id: globalThis.crypto.randomUUID(),
+        target: target ? { ...target } : null,
+        provider: { ...providerInfo() },
+        conversation: deps.providerConversationIdentity?.() || null,
+        armedAt: Date.now(),
+        userIndex: userCount,
+        assistantCount: assistants.length,
+        baseline: new WeakSet([...turns, ...knownMessageContainers()]),
+        draftRevision
+      };
     }
 
-    function armAssistantAutoSave(key = 'submit', target = currentLocalChatTarget()) {
-      const now = Date.now();
-      const normalizedKey = normalizeText(key).slice(0, 240) || 'submit';
+    function armAssistantAutoSave(_key = 'submit', target = currentLocalChatTarget()) {
+      outgoingExchange = createExchange(target);
+      return outgoingExchange;
+    }
 
-      assistantAutoSaveTarget = target || null;
-      assistantAutoSaveArmedAt = now;
-      assistantAutoSaveBudget = Math.max(assistantAutoSaveBudget, 1);
-
-      if (
-        now - lastAssistantAutoSaveArm.at < 1500 ||
-        (lastAssistantAutoSaveArm.key === normalizedKey &&
-          now - lastAssistantAutoSaveArm.at < config.assistantAutoSaveArmDedupMs)
-      ) {
-        lastAssistantAutoSaveArm.at = now;
-        return;
+    function sameConversation(exchange) {
+      const previous = exchange.conversation;
+      const current = deps.providerConversationIdentity?.() || null;
+      if (!previous || !current) return previous === current;
+      if (previous.id === current.id && previous.kind === current.kind) return true;
+      // A provider can give an empty chat its permanent ID during the first send.
+      if (previous.id === 'new' && current.id !== 'new') {
+        const user = autosaveTurns().filter((turn) => inferSender(turn) === 'me')[exchange.userIndex];
+        const rendered = user && !exchange.baseline.has(user) && normalizeText(extractMessageTextFallback(user, 'me'));
+        if (exchange.confirmedRestoration || (exchange.text && rendered === exchange.text)) {
+          exchange.conversation = current;
+          return true;
+        }
       }
-
-      assistantAutoSaveArmId += 1;
-      lastAssistantAutoSaveArm = { key: normalizedKey, at: now };
-      markExistingAssistantContainersIgnoredForCurrentArm();
+      return false;
     }
 
-    function hasActiveAssistantAutoSaveSlot() {
-      if (!assistantAutoSaveBudget) return false;
-      if (Date.now() - assistantAutoSaveArmedAt > config.assistantAutoSaveArmWindowMs) {
-        assistantAutoSaveBudget = 0;
-        return false;
+    function exchangeIsActive(exchange, windowMs = config.assistantAutoSaveArmWindowMs) {
+      return exchange && !exchange.cancelled && Date.now() - exchange.armedAt <= windowMs && sameConversation(exchange);
+    }
+
+    function sameTurn(turn, container) {
+      return turn === container || Boolean(turn.contains?.(container) || container.contains?.(turn));
+    }
+
+    function autosavePayload(exchange, sender, text, source, trigger) {
+      const { provider, target, id } = exchange;
+      return {
+        provider: provider.name,
+        providerKey: provider.key,
+        sender,
+        text,
+        source,
+        ...(trigger ? { trigger } : {}),
+        ...(target || {}),
+        idempotencyKey: buildSaveIdempotencyKey(source, provider.key, sender, id, target?.sessionId)
+      };
+    }
+
+    async function sendAutosave(payload) {
+      try {
+        return await sendLocalChatMessage(payload);
+      } catch (error) {
+        const uncertain =
+          /failed to fetch|networkerror|load failed|timed? out|response (?:was )?lost|message (?:port|channel) closed|connection (?:closed|reset)|socket hang up/i;
+        // Without a captured target, a second active-session lookup could write elsewhere.
+        if (!payload.sessionId || !uncertain.test(error.message)) throw error;
+        return sendLocalChatMessage(payload);
       }
-      return true;
     }
 
-    function reserveAssistantAutoSaveSlot() {
-      if (!hasActiveAssistantAutoSaveSlot()) return false;
-      assistantAutoSaveBudget -= 1;
-      return true;
-    }
-
-    function rememberAutoSavedAssistant(fingerprint) {
-      autoSavedAssistantFingerprints.add(fingerprint);
-
-      if (autoSavedAssistantFingerprints.size > config.autoAssistantSaveDedupLimit) {
-        const first = autoSavedAssistantFingerprints.values().next().value;
-        if (first) autoSavedAssistantFingerprints.delete(first);
-      }
+    function enqueueArchiveWrite(save) {
+      const pending = archiveWriteTail.then(save);
+      archiveWriteTail = pending.catch(() => {});
+      return pending;
     }
 
     function buttonLabel(button) {
@@ -169,7 +174,9 @@
         button?.hasAttribute?.(markers.LOAD_PAST_MARKER) ||
         button?.hasAttribute?.(markers.TOP_PIN_SELECT_MARKER) ||
         button?.hasAttribute?.(markers.AUTO_SEND_TOGGLE_MARKER) ||
-        button?.closest?.(`[${markers.LOAD_PAST_MARKER}], [${markers.LOCAL_SIDEBAR_MARKER}]`)
+        button?.closest?.(
+          `[${markers.LOAD_PAST_MARKER}], [${markers.LOCAL_SIDEBAR_MARKER}], #local-chat-context-budget-modal, #local-chat-context-settings-modal, #local-chat-compaction-preferences-modal`
+        )
       );
     }
 
@@ -225,12 +232,57 @@
       return latest === container || latest.contains(container) || container.contains(latest);
     }
 
-    function markExistingAssistantContainersIgnoredForCurrentArm() {
-      for (const container of knownMessageContainers()) {
-        if (inferSender(container) === 'bot') {
-          assistantContainersIgnoredByArm.set(container, assistantAutoSaveArmId);
+    function autosaveTurns() {
+      // An empty provider turn list is a valid baseline. Keep ordinal positions
+      // in the same list when the first structured turn replaces generic markup.
+      const turns = deps.providerTurns ? deps.providerTurns() : knownMessageContainers();
+      return turns.filter((turn) => !deps.isCompactionProtocolContainer?.(turn, inferSender(turn)));
+    }
+
+    function findRenderedAssistantExchanges() {
+      const exchanges = domExchanges.filter(
+        (exchange) => exchange.domMatched && !exchange.answerStored && exchangeIsActive(exchange)
+      );
+      if (!exchanges.length) return () => null;
+      const byUser = new Map(exchanges.map((exchange) => [exchange.userIndex, exchange]));
+      const answers = [];
+      let userIndex = -1;
+      let exchange;
+      for (const turn of autosaveTurns()) {
+        if (inferSender(turn) === 'me') {
+          exchange = byUser.get(++userIndex);
+          if (
+            exchange &&
+            (exchange.baseline.has(turn) ||
+              normalizeText(extractMessageTextFallback(turn, 'me')) !== exchange.renderedPrompt)
+          )
+            exchange = null;
+        } else if (exchange) {
+          answers.push({ turn, exchange });
+          exchange = null;
         }
       }
+      return (container) => answers.find(({ turn }) => sameTurn(turn, container))?.exchange || null;
+    }
+
+    function canSaveAssistant(exchange, container) {
+      if (!exchangeIsActive(exchange) || exchange.answerStored || exchange.savingAnswer) return false;
+      const turns = autosaveTurns();
+      if (
+        exchange.baseline.has(container) ||
+        turns.some((turn) => exchange.baseline.has(turn) && sameTurn(turn, container))
+      )
+        return false;
+      let assistants = 0;
+      let users = 0;
+      for (const turn of turns) {
+        if (sameTurn(turn, container)) {
+          return assistants >= exchange.assistantCount && (!exchange.domMatched || users === exchange.userIndex + 1);
+        }
+        if (inferSender(turn) === 'bot') assistants++;
+        else users++;
+      }
+      return true;
     }
 
     function hasActiveGenerationSignal(container, options = {}) {
@@ -293,11 +345,21 @@
       const originalText = button.textContent;
       const { name, key } = providerInfo();
 
+      const exchange = isAuto ? options.exchange || outgoingExchange : null;
+      if (isAuto && (!exchange || exchange.answerStored || exchange.savingAnswer)) {
+        return { ok: true, skipped: true, reason: 'exchange-unavailable' };
+      }
+      if (exchange) exchange.savingAnswer = true;
+      savesInProgress++;
       button.disabled = true;
       button.textContent = isAuto ? 'Auto-saving…' : 'Saving…';
 
-      try {
+      async function save() {
         const sender = inferSender(container);
+        if (deps.isCompactionProtocolContainer?.(container, sender)) {
+          button.textContent = originalText;
+          return { ok: true, skipped: true, reason: 'compaction-protocol' };
+        }
         const text = cleanExtractedMessageText(await extractMessageText(container, copyButton, sender), sender);
 
         if (!text) {
@@ -316,32 +378,55 @@
           return { ok: true, skipped: true, reason: 'transient-or-transcript' };
         }
 
-        const fingerprint = messageFingerprint(key, sender, text);
-        if (isAuto && sender === 'bot' && autoSavedAssistantFingerprints.has(fingerprint)) {
-          button.textContent = 'Saved local';
-          button.dataset.localChatAutoSaved = 'true';
-          return { ok: true, skipped: true, reason: 'duplicate' };
+        let response;
+        if (exchange) {
+          exchange.answerPayload ||= autosavePayload(exchange, sender, text, source);
+          response = await sendAutosave(exchange.answerPayload);
+          exchange.answerStored = true;
+        } else {
+          response = await sendLocalChatMessage({
+            provider: name,
+            providerKey: key,
+            sender,
+            text,
+            source,
+            ...(currentLocalChatTarget() || {}),
+            idempotencyKey: ''
+          });
         }
-
-        const target = isAuto ? assistantAutoSaveTarget : currentLocalChatTarget();
-        const response = await sendLocalChatMessage({
-          provider: name,
-          providerKey: key,
-          sender,
-          text,
-          source,
-          ...(target || {}),
-          idempotencyKey: isAuto ? buildSaveIdempotencyKey(source, key, sender, text, target?.sessionId) : ''
-        });
-
-        if (sender === 'bot') rememberAutoSavedAssistant(fingerprint);
 
         button.textContent = isAuto ? 'Saved local' : 'Saved';
         button.dataset.localChatAutoSaved = 'true';
         showToast(
           `${isAuto ? 'Auto-saved response' : 'Saved to Local Chat'} → ${response.sessionTitle || 'active session'}`
         );
+        if (
+          exchange &&
+          sender === 'bot' &&
+          response?.sessionId === exchange.target?.sessionId &&
+          response?.message?.id
+        ) {
+          setTimeout(() => {
+            if (exchange === outgoingExchange && exchange.promptMessageId && exchange.scope) {
+              Promise.resolve(
+                deps.onSavedExchange?.({
+                  scope: exchange.scope,
+                  prompt: exchange.text,
+                  answer: exchange.answerPayload.text,
+                  container,
+                  signature: assistantContentSignature(container),
+                  messageId: response.message.id,
+                  promptMessageId: exchange.promptMessageId,
+                  isCurrent: () => exchange === outgoingExchange
+                })
+              ).catch(() => {});
+            }
+          }, 0);
+        }
         return { ok: true, response };
+      }
+      try {
+        return await (exchange ? enqueueArchiveWrite(save) : save());
       } catch (error) {
         button.textContent = isAuto ? 'Save local' : 'Error';
         if (isAuto) {
@@ -352,6 +437,8 @@
         }
         return { ok: false, error };
       } finally {
+        if (exchange) exchange.savingAnswer = false;
+        savesInProgress--;
         setTimeout(
           () => {
             button.disabled = false;
@@ -366,12 +453,10 @@
       if (!isAutoSendEnabled()) return;
       if (!container || !button) return;
       if (inferSender(container) !== 'bot') return;
-      if (!options.assumeNewest && !isLikelyNewestAssistantContainer(container)) return;
-      if (!hasActiveAssistantAutoSaveSlot()) return;
-      if (assistantContainersIgnoredByArm.get(container) === assistantAutoSaveArmId) return;
-      if (attemptedAssistantContainers.has(container) || pendingAssistantContainers.has(container)) return;
-
-      const scheduledArmId = assistantAutoSaveArmId;
+      if (!options.exchange && !options.assumeNewest && !isLikelyNewestAssistantContainer(container)) return;
+      const exchange = options.exchange || outgoingExchange;
+      if (!canSaveAssistant(exchange, container)) return;
+      if (attemptedAssistantContainers.get(container) === exchange || pendingAssistantContainers.has(container)) return;
 
       // Do not consume the one-response autosave budget while the provider may
       // still replace/re-render the assistant container. Claude can swap the
@@ -384,7 +469,7 @@
         try {
           delete button.dataset.localChatAutoPending;
           if (!isAutoSendEnabled()) return;
-          if (scheduledArmId !== assistantAutoSaveArmId) return;
+          if (!canSaveAssistant(exchange, container)) return;
           if (!document.documentElement.contains(container) || !document.documentElement.contains(button)) return;
 
           // Finish the render delay before the final check and slot reservation.
@@ -398,15 +483,9 @@
           )
             return;
 
-          // Reserve only when this exact rendered response is complete, still
-          // attached, and belongs to the same outgoing-message arm that
-          // scheduled it. A stale pre-existing response must never consume a
-          // later prompt's autosave budget.
-          if (scheduledArmId !== assistantAutoSaveArmId) return;
-          if (!reserveAssistantAutoSaveSlot()) return;
-          attemptedAssistantContainers.add(container);
-
-          await saveContainer(container, button, copyButton, { auto: true });
+          if (!canSaveAssistant(exchange, container)) return;
+          attemptedAssistantContainers.set(container, exchange);
+          await saveContainer(container, button, copyButton, { auto: true, exchange });
         } finally {
           pendingAssistantContainers.delete(container);
         }
@@ -433,208 +512,196 @@
     }
 
     function handleComposerSnapshotEvent(event) {
-      rememberComposerSnapshot(event.target);
+      const edited = event.type === 'input' && findComposerInputFromTarget(event.target);
+      const text = rememberComposerSnapshot(event.target);
+      if (!edited) return;
+      composerInputRevision++;
+      const draft = normalizeText(text);
+      // A clear after send belongs to the same gesture. Re-entering text after that clear starts a draft.
+      if (draft && draft !== lastEditedDraft) {
+        draftRevision++;
+        pointerCapture = null;
+      }
+      lastEditedDraft = draft;
     }
 
-    function armOutgoingDomSave(text = '', trigger = 'submit', target = currentLocalChatTarget()) {
-      outgoingDomSaveArmedAt = Date.now();
-      armAssistantAutoSave(normalizeText(text) || recentComposerSnapshotText() || trigger || 'submit', target);
-    }
-
-    function rememberOutgoingSave(text) {
-      lastOutgoingAutoSave = { text: normalizeText(text), at: Date.now() };
-    }
-
-    function pruneAutoSavedOutgoingUserFingerprints(now = Date.now()) {
-      for (const [fingerprint, savedAt] of autoSavedOutgoingUserFingerprints) {
-        if (now - savedAt > config.outgoingAutoUserFingerprintTtlMs) {
-          autoSavedOutgoingUserFingerprints.delete(fingerprint);
-        }
-      }
-
-      while (autoSavedOutgoingUserFingerprints.size > config.outgoingAutoUserFingerprintLimit) {
-        const oldest = autoSavedOutgoingUserFingerprints.keys().next().value;
-        if (!oldest) break;
-        autoSavedOutgoingUserFingerprints.delete(oldest);
-      }
-    }
-
-    function outgoingUserFingerprint(providerKey, text) {
-      return messageFingerprint(providerKey || providerInfo().key, 'me', text);
-    }
-
-    function wasOutgoingUserAutoSaved(providerKey, text) {
-      const fingerprint = outgoingUserFingerprint(providerKey, text);
-      const now = Date.now();
-      pruneAutoSavedOutgoingUserFingerprints(now);
-      const savedAt = autoSavedOutgoingUserFingerprints.get(fingerprint) || 0;
-      return Boolean(savedAt && now - savedAt <= config.outgoingAutoUserFingerprintTtlMs);
-    }
-
-    function rememberOutgoingUserAutoSaved(providerKey, text) {
-      const fingerprint = outgoingUserFingerprint(providerKey, text);
-      autoSavedOutgoingUserFingerprints.set(fingerprint, Date.now());
-      pruneAutoSavedOutgoingUserFingerprints();
-    }
-
-    async function saveOutgoingUserMessageFromDom(container, trigger = 'dom-user-message') {
-      if (!isAutoSendEnabled()) return { ok: false, skipped: true, reason: 'auto-save-disabled' };
-
-      const provider = providerInfo();
-      const text = normalizeText(extractMessageTextFallback(container, 'me'));
-      if (!text) return { ok: false, skipped: true, reason: 'empty' };
-      if (isCompactionProtocolText(text)) {
-        return { ok: true, skipped: true, reason: 'compaction-protocol' };
-      }
-      if (shouldSkipExtractedMessageText(text, 'me', trigger)) {
-        return { ok: true, skipped: true, reason: 'transient-or-transcript' };
-      }
-
-      if (wasOutgoingUserAutoSaved(provider.key, text)) {
-        return { ok: true, skipped: true, reason: 'already-auto-saved' };
-      }
-
-      const pendingAt = pendingOutgoingAutoSaves.get(text) || 0;
-      if (pendingAt && Date.now() - pendingAt < config.outgoingAutoSaveDedupMs) {
-        return { ok: true, skipped: true, reason: 'already-pending' };
-      }
-
-      if (lastOutgoingAutoSave.text === text && Date.now() - lastOutgoingAutoSave.at < config.outgoingAutoSaveDedupMs) {
-        return { ok: true, skipped: true, reason: 'duplicate' };
-      }
-
-      pendingOutgoingAutoSaves.set(text, Date.now());
-
-      try {
-        const target = assistantAutoSaveTarget || currentLocalChatTarget();
-        const response = await sendLocalChatMessage({
-          provider: provider.name,
-          providerKey: provider.key,
-          sender: 'me',
-          text,
-          source: 'auto-submit-dom-fallback',
-          trigger,
-          ...(target || {}),
-          idempotencyKey: buildSaveIdempotencyKey(
-            'auto-submit-dom-fallback',
-            provider.key,
-            'me',
-            text,
-            target?.sessionId
-          )
-        });
-
-        rememberOutgoingSave(text);
-        rememberOutgoingUserAutoSaved(provider.key, text);
-        outgoingDomSaveArmedAt = 0;
-        showToast(`Saved your prompt → ${response.sessionTitle || 'active session'}`);
-        return { ok: true, response };
-      } finally {
-        setTimeout(() => pendingOutgoingAutoSaves.delete(text), config.outgoingAutoSaveDedupMs);
-      }
-    }
-
-    function scheduleOutgoingDomSaveIfNeeded() {
-      if (!isAutoSendEnabled()) return;
-      if (!outgoingDomSaveArmedAt) return;
-      if (Date.now() - outgoingDomSaveArmedAt > config.outgoingDomSaveArmWindowMs) {
-        outgoingDomSaveArmedAt = 0;
-        return;
-      }
-
-      const candidates = visibleMessageContainers().filter((container) => inferSender(container) === 'me');
-      const container = candidates[candidates.length - 1];
-      if (!container) return;
-      if (attemptedOutgoingDomContainers.has(container) || pendingOutgoingDomContainers.has(container)) return;
-
-      const text = normalizeText(extractMessageTextFallback(container, 'me'));
-      if (!text || shouldSkipExtractedMessageText(text, 'me', 'dom-user-message-preview')) return;
-      if (pendingOutgoingAutoSaves.has(text)) return;
-      if (lastOutgoingAutoSave.text === text && Date.now() - lastOutgoingAutoSave.at < config.outgoingAutoSaveDedupMs)
-        return;
-
-      pendingOutgoingDomContainers.add(container);
-
-      setTimeout(async () => {
+    function queueUserTextSave(exchange, text, source, trigger) {
+      if (exchange.promptSave || !text) return;
+      const payload = autosavePayload(exchange, 'me', text, source, trigger);
+      exchange.text = text;
+      savesInProgress++;
+      const ready = new Promise((resolve) => setTimeout(resolve, config.outgoingAutoSaveDelayMs));
+      exchange.promptSave = enqueueArchiveWrite(async () => {
         try {
-          if (!document.documentElement.contains(container)) return;
-          attemptedOutgoingDomContainers.add(container);
-          const result = await saveOutgoingUserMessageFromDom(container);
-          if (result?.ok && !result.skipped) outgoingDomSaveArmedAt = 0;
-        } catch (error) {
-          showToast(error.message || 'Could not auto-save your prompt.', true);
-        } finally {
-          pendingOutgoingDomContainers.delete(container);
-        }
-      }, config.userMessageDomSaveDelayMs);
-    }
-
-    function shouldIgnoreEnter(event) {
-      return (
-        event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing
-      );
-    }
-
-    function queueOutgoingPromptSave(rawText, trigger = 'submit') {
-      const text = normalizeText(rawText) || recentComposerSnapshotText();
-      const saveTarget = currentLocalChatTarget();
-
-      if (text) removeEmptyChatOnlyButtons();
-      if (text && isCompactionProtocolText(text)) {
-        resetComposerSnapshot();
-        return;
-      }
-
-      if (!isAutoSendEnabled()) return;
-
-      if (text) {
-        outgoingDomSaveArmedAt = 0;
-        armAssistantAutoSave(text, saveTarget);
-      } else {
-        armOutgoingDomSave('', trigger, saveTarget);
-        return;
-      }
-
-      const provider = providerInfo();
-      if (wasOutgoingUserAutoSaved(provider.key, text)) return;
-
-      const now = Date.now();
-      const pendingAt = pendingOutgoingAutoSaves.get(text) || 0;
-      if (pendingAt && now - pendingAt < config.outgoingAutoSaveDedupMs) return;
-      if (lastOutgoingAutoSave.text === text && now - lastOutgoingAutoSave.at < config.outgoingAutoSaveDedupMs) return;
-
-      pendingOutgoingAutoSaves.set(text, now);
-
-      setTimeout(async () => {
-        const provider = providerInfo();
-
-        try {
+          await ready;
           if (!isAutoSendEnabled()) return;
-          const response = await sendLocalChatMessage({
-            provider: provider.name,
-            providerKey: provider.key,
-            sender: 'me',
-            text,
-            source: 'auto-submit',
-            trigger,
-            ...(saveTarget || {}),
-            idempotencyKey: buildSaveIdempotencyKey('auto-submit', provider.key, 'me', text, saveTarget?.sessionId)
-          });
-
-          rememberOutgoingSave(text);
-          rememberOutgoingUserAutoSaved(provider.key, text);
-          outgoingDomSaveArmedAt = 0;
+          const response = await sendAutosave(payload);
+          if (response?.sessionId === exchange.target?.sessionId) exchange.promptMessageId = response?.message?.id;
           showToast(`Saved your prompt → ${response.sessionTitle || 'active session'}`);
         } catch (error) {
           showToast(error.message || 'Could not auto-save your prompt.', true);
         } finally {
-          setTimeout(() => pendingOutgoingAutoSaves.delete(text), config.outgoingAutoSaveDedupMs);
+          savesInProgress--;
         }
-      }, config.outgoingAutoSaveDelayMs);
+      });
+    }
+
+    function scheduleOutgoingDomSaveIfNeeded() {
+      const fresh = deps.takeFreshSubmission?.();
+      if (fresh && isAutoSendEnabled() && restoredExchange) {
+        restoredExchange.confirmedRestoration = true;
+        queueUserTextSave(restoredExchange, fresh.text, 'auto-submit', 'fresh-chat');
+        restoredExchange = null;
+      }
+      if (!isAutoSendEnabled()) return;
+      const pending = domExchanges.filter(
+        (exchange) =>
+          !exchange.domMatched && !exchange.domPending && exchangeIsActive(exchange, config.outgoingDomSaveArmWindowMs)
+      );
+      if (!pending.length) return;
+
+      const candidates = autosaveTurns().filter((turn) => inferSender(turn) === 'me');
+      for (const exchange of pending) {
+        const container = candidates[exchange.userIndex];
+        if (!container || exchange.baseline.has(container)) continue;
+        const text = normalizeText(extractMessageTextFallback(container, 'me'));
+        if (
+          !text ||
+          isCompactionProtocolText(text) ||
+          shouldSkipExtractedMessageText(text, 'me', 'dom-user-message-preview')
+        )
+          continue;
+        if (exchange.text && text !== exchange.text) continue;
+
+        if (exchange.promptSave) {
+          exchange.domMatched = true;
+          exchange.renderedPrompt = text;
+          continue;
+        }
+        exchange.domPending = true;
+        setTimeout(() => {
+          exchange.domPending = false;
+          if (!isAutoSendEnabled() || !exchangeIsActive(exchange, config.outgoingDomSaveArmWindowMs)) return;
+          const current = autosaveTurns().filter((turn) => inferSender(turn) === 'me')[exchange.userIndex];
+          const rendered =
+            current && !exchange.baseline.has(current) && normalizeText(extractMessageTextFallback(current, 'me'));
+          if (
+            !rendered ||
+            isCompactionProtocolText(rendered) ||
+            shouldSkipExtractedMessageText(rendered, 'me', 'auto-submit-dom-fallback') ||
+            (exchange.text && rendered !== exchange.text)
+          )
+            return;
+          exchange.domMatched = true;
+          exchange.renderedPrompt = rendered;
+          queueUserTextSave(exchange, rendered, 'auto-submit-dom-fallback', 'dom-user-message');
+        }, config.userMessageDomSaveDelayMs);
+      }
+    }
+
+    function shouldIgnoreEnter(event) {
+      return (
+        event.key !== 'Enter' ||
+        event.repeat ||
+        event.shiftKey ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.isComposing
+      );
+    }
+
+    function composerDraftText(composer, input = null) {
+      if (!composer) return '';
+      const freshText = deps.freshComposerText?.(input);
+      return normalizeText(freshText ?? textFromComposer(composer, input) ?? '');
+    }
+
+    function createSubmissionConfirmation({ event, composer, input }) {
+      const draftBefore = composerDraftText(composer, input);
+      const inputRevision = composerInputRevision;
+      // Use a task so provider listeners and their microtasks can finish first.
+      // Sample once, while the composer change can still be tied to this send.
+      return sleep(0)
+        .then(() => {
+          if (inputRevision !== composerInputRevision) return false;
+          return !event.defaultPrevented || Boolean(composer && composerDraftText(composer, input) !== draftBefore);
+        })
+        .catch(() => false);
+    }
+
+    function noteProviderSendActivation(trigger, event = null, { text = '', composer = null, input = null } = {}) {
+      if (!normalizeText(text) || event?.defaultPrevented) return false;
+      const confirmation = event ? createSubmissionConfirmation({ event, composer, input }) : null;
+      const exchange = outgoingExchange;
+      if (event?.isTrusted && exchange?.text === normalizeText(text) && !exchange.scope) {
+        exchange.scope = deps.captureAutomationScope?.();
+      }
+      return Boolean(deps.noteProviderSubmission?.({ trigger, ...(confirmation ? { confirmation } : {}) }));
+    }
+
+    function queueOutgoingPromptSave(rawText, trigger = 'submit', event = null, capture = null) {
+      const restored = deps.captureFreshSubmission?.(rawText, event);
+      if (restored?.skip || event?.defaultPrevented) {
+        resetComposerSnapshot();
+        return false;
+      }
+
+      const draft = normalizeText(rawText);
+      const previous = outgoingExchange;
+      if (restored) {
+        resetComposerSnapshot();
+        if (isAutoSendEnabled()) restoredExchange = armAssistantAutoSave('fresh-chat', restored.target);
+        return Boolean(draft) && !isCompactionProtocolText(draft);
+      }
+
+      const capturedDraft = draft || capture?.text;
+      const confirmedPointerExchange = capture?.exchange === previous && Boolean(previous);
+      const hasNewGesture =
+        previous?.activated &&
+        previous.domMatched &&
+        !confirmedPointerExchange &&
+        (trigger === 'enter' || event?.type === 'click');
+      const sameDraft =
+        !hasNewGesture &&
+        exchangeIsActive(previous, config.outgoingDomSaveArmWindowMs) &&
+        previous.draftRevision === draftRevision &&
+        (!capturedDraft || capturedDraft === previous.text);
+      const text = capturedDraft || (sameDraft ? previous.text : recentComposerSnapshotText());
+      if (text) removeEmptyChatOnlyButtons();
+      if (text && isCompactionProtocolText(text)) {
+        resetComposerSnapshot();
+        return false;
+      }
+      if (!isAutoSendEnabled()) return Boolean(text);
+
+      const exchange = sameDraft ? previous : capture?.exchange || createExchange(null);
+      if (!sameDraft) {
+        const target = currentLocalChatTarget();
+        exchange.target = target ? { ...target } : null;
+        outgoingExchange = exchange;
+        exchange.text = text;
+        const last = domExchanges.at(-1);
+        if (last?.activated && exchangeIsActive(last, config.outgoingDomSaveArmWindowMs) && !last.domMatched) {
+          exchange.userIndex = Math.max(exchange.userIndex, last.userIndex + 1);
+        }
+        domExchanges.push(exchange);
+        if (domExchanges.length > 64) domExchanges.shift();
+      }
+
+      if (capture) {
+        capture.exchange = exchange;
+        capture.confirmed = true;
+      }
+      exchange.activated = true;
+      queueUserTextSave(exchange, text, 'auto-submit', trigger);
+      resetComposerSnapshot();
+      return Boolean(text);
     }
 
     function handleOutgoingEnter(event) {
       if (shouldIgnoreEnter(event)) return;
+      discardPointerCapture();
 
       const input = findComposerInputFromTarget(event.target);
       if (!input) return;
@@ -645,31 +712,112 @@
       const sendButton = findSendButtonNear(input);
       if (sendButton && isDisabledControl(sendButton)) return;
 
-      const text = textFromComposer(composer, input) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'enter');
+      const text = deps.freshComposerText?.(input) ?? textFromComposer(composer, input);
+      if (queueOutgoingPromptSave(text, 'enter', event)) {
+        noteProviderSendActivation('enter', event, { text: text || outgoingExchange?.text, composer, input });
+      }
+    }
+
+    function discardPointerCapture() {
+      if (!pointerCapture) return;
+      pointerCapture = null;
+      resetComposerSnapshot();
+    }
+
+    function sendButtonFromEvent(event) {
+      const target = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : event.target?.parentElement;
+      return target?.closest?.('button, [role="button"]');
+    }
+
+    function handlePointerEnd(event) {
+      if (!pointerCapture || pointerCapture.pointerId !== event.pointerId) return;
+      if (event.type === 'pointercancel' || sendButtonFromEvent(event) !== pointerCapture.button) {
+        discardPointerCapture();
+      } else {
+        pointerCapture.pointerEvent = event;
+      }
+    }
+
+    function matchingPointerCapture(button, composer, draft, event) {
+      const capture = pointerCapture;
+      if (!capture) return null;
+      const text = normalizeText(draft);
+      // A form can submit inside a provider's pointer handler, before the click.
+      // A later submit on the same button cannot establish that relationship.
+      const duringPointerDispatch = capture.pointerEvent.eventPhase !== 0;
+      if (
+        capture.button !== button ||
+        capture.composer !== composer ||
+        capture.draftRevision !== draftRevision ||
+        (event.type === 'click' && capture.pointerId !== event.pointerId && !duringPointerDispatch) ||
+        (event.type === 'submit' && !capture.confirmed && !duringPointerDispatch) ||
+        (text && text !== capture.text) ||
+        (capture.exchange && !exchangeIsActive(capture.exchange, config.outgoingDomSaveArmWindowMs))
+      )
+        return null;
+      return capture;
     }
 
     function handleOutgoingSubmitButton(event) {
-      if (event.type === 'pointerdown' && event.button !== undefined && event.button !== 0) return;
+      const pointer = event.type === 'pointerdown';
+      if (pointer) discardPointerCapture();
+      const button = sendButtonFromEvent(event);
+      const isSend = isSendButton(button) && !isDisabledControl(button);
+      const composer = isSend ? findComposerContainerNear(button) : null;
+      const text = composer ? (deps.freshComposerText?.() ?? textFromComposer(composer)) : '';
 
-      const target = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : event.target?.parentElement;
-      const button = target?.closest?.('button, [role="button"]');
-      if (!isSendButton(button)) return;
+      if (pointer) {
+        if (!composer || (event.button ?? 0) !== 0 || event.defaultPrevented) return;
+        if (deps.captureFreshSubmission?.(text, event)?.skip) {
+          resetComposerSnapshot();
+          return;
+        }
+        const draft = normalizeText(text) || recentComposerSnapshotText();
+        if (!draft || isCompactionProtocolText(draft)) return;
+        // Keep the draft and its transcript position separate until a send claims them.
+        const exchange = isAutoSendEnabled() ? createExchange(null) : null;
+        if (exchange) exchange.text = draft;
+        pointerCapture = {
+          button,
+          composer,
+          pointerId: event.pointerId,
+          pointerEvent: event,
+          text: draft,
+          draftRevision,
+          exchange
+        };
+        return;
+      }
 
-      const composer = findComposerContainerNear(button);
+      const capture = matchingPointerCapture(button, composer, text, event);
+      discardPointerCapture();
       if (!composer) return;
-
-      const text = textFromComposer(composer) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'send-button');
+      const input = findComposerInputFromTarget(button);
+      if (queueOutgoingPromptSave(text, 'send-button', event, capture)) {
+        noteProviderSendActivation('send-button', event, {
+          text: text || capture?.text || outgoingExchange?.text,
+          composer,
+          input
+        });
+      }
     }
 
     function handleOutgoingFormSubmit(event) {
       const form = event.target?.nodeType === Node.ELEMENT_NODE ? event.target : null;
-      if (!form?.matches?.('form')) return;
+      if (!form?.matches?.('form') || (!findComposerContainerNear(form) && form !== findComposerContainer())) return;
 
-      const text =
-        textFromComposer(form, findComposerInputFromTarget(document.activeElement)) || recentComposerSnapshotText();
-      queueOutgoingPromptSave(text, 'form-submit');
+      const input = findComposerInputFromTarget(document.activeElement);
+      const text = deps.freshComposerText?.() ?? textFromComposer(form, input);
+      const composer = findComposerContainerNear(form) || form;
+      const capture = matchingPointerCapture(event.submitter, composer, text, event);
+      if (!capture) discardPointerCapture();
+      if (queueOutgoingPromptSave(text, 'form-submit', event, capture)) {
+        noteProviderSendActivation('form-submit', event, {
+          text: text || capture?.text || outgoingExchange?.text,
+          composer: form,
+          input
+        });
+      }
     }
 
     function installOutgoingPromptAutoSave() {
@@ -680,14 +828,21 @@
       document.addEventListener('keyup', handleComposerSnapshotEvent, true);
       document.addEventListener('keydown', handleOutgoingEnter, true);
       document.addEventListener('pointerdown', handleOutgoingSubmitButton, true);
+      document.addEventListener('pointerup', handlePointerEnd, true);
+      document.addEventListener('pointercancel', handlePointerEnd, true);
+      document.defaultView?.addEventListener('blur', discardPointerCapture);
       document.addEventListener('click', handleOutgoingSubmitButton, true);
       document.addEventListener('submit', handleOutgoingFormSubmit, true);
     }
 
-    function clearTransientState(options = {}) {
-      assistantAutoSaveBudget = 0;
-      outgoingDomSaveArmedAt = 0;
-      if (options.clearAssistantTarget) assistantAutoSaveTarget = null;
+    function clearTransientState() {
+      if (outgoingExchange) outgoingExchange.cancelled = true;
+      for (const exchange of domExchanges) exchange.cancelled = true;
+      domExchanges.length = 0;
+      outgoingExchange = null;
+      restoredExchange = null;
+      discardPointerCapture();
+      resetComposerSnapshot();
     }
 
     function markAssistantContainerReadyForTest(container) {
@@ -701,33 +856,29 @@
     }
 
     function resetForTest() {
-      assistantAutoSaveTarget = null;
-      assistantAutoSaveArmId = 0;
-      lastAssistantAutoSaveArm = { key: '', at: 0 };
-      assistantAutoSaveArmedAt = 0;
-      assistantAutoSaveBudget = 0;
-      autoSavedAssistantFingerprints.clear();
-      lastOutgoingAutoSave = { text: '', at: 0 };
-      pendingOutgoingAutoSaves.clear();
-      autoSavedOutgoingUserFingerprints.clear();
-      outgoingDomSaveArmedAt = 0;
-      lastComposerSnapshot = { text: '', at: 0 };
+      clearTransientState();
+      archiveWriteTail = Promise.resolve();
+      draftRevision = 0;
+      lastEditedDraft = '';
+      composerInputRevision = 0;
       outgoingAutoSaveInstalled = false;
     }
 
     return {
       buildSaveIdempotencyKey,
-      messageFingerprint,
+      hasSaveInProgress: () => savesInProgress > 0,
       armAssistantAutoSave,
       clearTransientState,
       isAssistantMessageReadyForButton,
       waitForAssistantMessageCompletion,
       saveContainer,
       scheduleAssistantAutoSave,
+      findRenderedAssistantExchanges,
       rememberComposerSnapshot,
       recentComposerSnapshotText,
       resetComposerSnapshot,
       queueOutgoingPromptSave,
+      noteProviderSendActivation,
       scheduleOutgoingDomSaveIfNeeded,
       installOutgoingPromptAutoSave,
       hasVisibleGenerationStopControl,

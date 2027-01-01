@@ -25,18 +25,38 @@
         "providers/gemini.js",
         "content-providers.js",
         "content-dom.js",
-        "content-diagnostics.js",
+        "compaction-preferences.js",
+        "compaction-prompt-v2.js",
         "content-compaction.js",
+        "content-diagnostics.js",
         "content-message-save.js",
         "content-autosave.js",
+        "content-automation.js",
+        "content-context-meter.js",
+        "content-compaction-preferences.js",
         "content-sidebar.js",
+        "content-history-retrieval.js",
         "content-composer.js",
         "content-runtime.js",
         "content-compaction-workflow.js",
+        "fresh-chat-handoff.js",
+        "content-fresh-chat.js",
         "content.js"
       ],
       "css": ["content.css"],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["compaction-preferences-dialog.html", "history-retrieval-dialog.html"],
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
+        "https://chat.deepseek.com/*",
+        "https://gemini.google.com/*"
+      ]
     }
   ],
   "icons": {

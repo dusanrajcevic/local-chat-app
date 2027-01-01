@@ -373,7 +373,9 @@ test('background folder/session/list/export helpers call the expected API endpoi
 
   const exportData = await background.loadLocalChatExport({ sessionId });
   assert.equal(exportData.sessionId, sessionId);
-  assert.equal(exportData.sessionTitle, 'Activated');
+  assert.equal(exportData.sessionTitle, 'Exported');
+  assert.equal(exportData.expectedSessionId, sessionId);
+  assert.equal(calls.filter((c) => c.pathname === '/api/active-session' && c.options.method === 'PUT').length, 1);
   assert.equal(exportData.text, 'Export text');
 
   const noActivateExport = await background.loadLocalChatExport({ sessionId, activate: false });
@@ -582,4 +584,55 @@ test('runtime routing exposes the compaction bridge to content scripts', async (
 
   assert.equal(response.ok, true);
   assert.equal(response.sessionId, 'chat_1700000000000_88888888');
+});
+
+test('paired V2 bridge sends only the planned fields and reports incompatible servers', async () => {
+  installChromeStorage();
+  const sessionId = 'chat_1700000000000_77777777';
+  const requestId = 'handoff:req:bridge-001';
+  const providerKey = 'gemini';
+  const planId = 'plan:bridge-001';
+  const memory = { objective: 'New summary' };
+  const payload = { sessionId, requestId, providerKey, planId, memory };
+  const route = (type) => new Promise((resolve) => background.handleRuntimeMessage({ type, payload }, {}, resolve));
+  const calls = [];
+  global.fetch = async (url, options) => {
+    if (url.endsWith('/health')) return jsonResponse({ ok: true });
+    calls.push([
+      new URL(url).pathname,
+      options.method,
+      options.headers['X-Local-Chat-Token'],
+      JSON.parse(options.body)
+    ]);
+    return jsonResponse({ protocolVersion: 2, id: 'child' });
+  };
+  assert.equal((await route('PLAN_LOCAL_CHAT_COMPACTION')).plan.protocolVersion, 2);
+  assert.equal((await route('NEXT_LOCAL_CHAT_COMPACTION')).plan.protocolVersion, 2);
+  assert.equal((await route('UPSERT_LOCAL_CHAT_COMPACTION')).sessionId, 'child');
+  const path = `/api/sessions/${sessionId}/compaction`;
+  assert.deepEqual(calls, [
+    [path + '/plan', 'POST', 'test-token', { requestId, providerKey, requireActive: true }],
+    [path + '/next', 'POST', 'test-token', { requestId, providerKey, planId, memory }],
+    [path, 'PUT', 'test-token', { requestId, providerKey, planId, memory }]
+  ]);
+  global.fetch = async () => jsonResponse({}, 404);
+  assert.match((await route('PLAN_LOCAL_CHAT_COMPACTION')).error, /update/i);
+});
+
+test('a 409 invalidated export of B leaves A active and makes no activation request', async () => {
+  installChromeStorage();
+  let active = 'chat_a';
+  const writes = [];
+  global.fetch = async (url, options = {}) => {
+    if (options.method === 'PUT') {
+      active = JSON.parse(options.body).sessionId;
+      writes.push(active);
+    }
+    if (url.endsWith('/chat_b/export'))
+      return jsonResponse({ error: 'Invalidated', code: 'compaction_invalidated' }, 409);
+    return jsonResponse({ ok: true, sessionId: active });
+  };
+  await assert.rejects(background.loadLocalChatExport({ sessionId: 'chat_b' }), { status: 409 });
+  assert.equal(active, 'chat_a');
+  assert.deepEqual(writes, []);
 });

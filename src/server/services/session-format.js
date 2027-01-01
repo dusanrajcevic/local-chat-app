@@ -28,8 +28,21 @@ function summarizeSession(session, fileDate, trashed = false) {
     compactedSessionId: kind === 'normal' ? session.compactedSessionId || null : null,
     parentSessionId: kind === 'compacted' ? session.parentSessionId || null : null,
     messageCount: Array.isArray(session.messages) ? session.messages.length : 0,
+    ...(kind === 'normal' && session.pinnedMemory?.revision ? { pinRevision: session.pinnedMemory.revision } : {}),
     trashed
   };
 }
 
-module.exports = { botNameForSession, sessionKind, compactedTitleFor, summarizeSession };
+function withSharedPinRevision(summary, parent) {
+  if (
+    summary.kind === 'compacted' &&
+    parent?.kind === 'normal' &&
+    parent.id === summary.parentSessionId &&
+    parent.compactedSessionId === summary.id &&
+    parent.pinRevision
+  )
+    return { ...summary, pinRevision: parent.pinRevision };
+  return summary;
+}
+
+module.exports = { botNameForSession, sessionKind, compactedTitleFor, summarizeSession, withSharedPinRevision };

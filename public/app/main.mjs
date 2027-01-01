@@ -6,6 +6,9 @@ import { createRenderer } from './render.mjs';
 import { createModalController } from './modals.mjs';
 import { createClipboardController } from './clipboard.mjs';
 import { createControllers } from './controllers.mjs';
+import { wireCheckpointHistory } from './controllers/checkpoint-history.mjs';
+import { openHistorySource, wireHistoryRetrieval } from './controllers/history-retrieval.mjs';
+import { wirePinnedMemory } from './controllers/pinned-memory.mjs';
 import { wireEvents } from './events.mjs';
 import { createMessageNavigator } from './message-navigator.mjs';
 
@@ -37,6 +40,9 @@ export function createRuntime({
     navigatorElement: el.messageNavigator,
     raf: win.requestAnimationFrame?.bind(win)
   });
+  const announceStatus = (message) => {
+    if (el.appStatus) el.appStatus.textContent = String(message || '');
+  };
   const view = createRenderer({
     state,
     el,
@@ -46,17 +52,16 @@ export function createRuntime({
     formatDate,
     getBotName,
     nextMessageSender,
-    messageNavigator
+    messageNavigator,
+    announceStatus
   });
   const modal = createModalController({ state, el, doc, raf: win.requestAnimationFrame?.bind(win) });
-  const announceStatus = (message) => {
-    if (el.appStatus) el.appStatus.textContent = String(message || '');
-  };
   const clipboard = createClipboardController({
     state,
     el,
     doc,
     win,
+    api,
     navigatorRef: win.navigator,
     exportService,
     getBotName,
@@ -76,6 +81,17 @@ export function createRuntime({
     copyTextToClipboard: clipboard.copyTextToClipboard
   });
 
+  wirePinnedMemory({ doc, state, api, announceStatus, copyText: clipboard.copyTextToClipboard });
+  wireCheckpointHistory({ doc, state, api, openSession: controllers.openSession, announceStatus });
+  wireHistoryRetrieval({
+    doc,
+    win,
+    state,
+    api,
+    copyText: clipboard.copyTextToClipboard,
+    announceStatus,
+    openSession: controllers.openSession
+  });
   wireEvents({ state, el, view, modal, controllers, clipboard, doc });
   return { state, el, api, view, modal, clipboard, controllers, messageNavigator };
 }
@@ -83,5 +99,14 @@ export function createRuntime({
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const runtime = createRuntime();
   window.LocalChatAppRuntime = runtime;
-  runtime.controllers.boot().catch((err) => window.alert(err.message));
+  runtime.controllers
+    .boot({
+      openInitialSession: () =>
+        openHistorySource({
+          doc: document,
+          win: window,
+          openSession: runtime.controllers.openSession
+        })
+    })
+    .catch((err) => window.alert(err.message));
 }

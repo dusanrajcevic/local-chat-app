@@ -11,6 +11,27 @@
   return {
     key: 'chatgpt',
     name: 'ChatGPT',
+    freshChatPaths: Object.freeze({
+      'chatgpt.com': '/?temporary-chat=true',
+      'chat.openai.com': '/?temporary-chat=true'
+    }),
+    conversationIdentity(locationLike) {
+      let url;
+      try {
+        url = new URL(locationLike?.href || '');
+      } catch {
+        return null;
+      }
+      const temporary = url.searchParams.get('temporary-chat') === 'true';
+      const conversation = /^\/c\/([^/]+)\/?$/.exec(url.pathname);
+      if (conversation) {
+        return { kind: temporary ? 'temporary' : 'conversation', id: conversation[1] };
+      }
+      if (url.pathname === '/' || url.pathname === '') {
+        return { kind: temporary ? 'temporary-new' : 'new', id: 'new' };
+      }
+      return null;
+    },
     hostIncludes: ['chatgpt.com', 'chat.openai.com'],
     turnContainerSelectors: [
       '[data-testid^="conversation-turn"]',

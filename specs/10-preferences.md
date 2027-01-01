@@ -12,6 +12,23 @@ Add accessible settings for Balanced, Programming, Research, Detailed, Aggressiv
 2. Keep guidance separate from source text and required protocol instructions. Limit its length. Never allow it to alter the envelope, remove pins, override safety checks or cause extra provider actions. Include guidance overhead in planning.
 3. Preview scope, destination, estimated sizes and message coverage. Persist only explicitly saved choices locally. Freeze settings per run. Explain that changes to older summarized material require rebuild. Keep dialog focus, cancel and restore-default behavior predictable.
 
+## Effective targets
+
+| Preset      | Summary tokens | Recent-history tokens |
+| ----------- | -------------: | --------------------: |
+| Balanced    |          3,000 |                 8,000 |
+| Programming |          3,000 |                 8,000 |
+| Research    |          3,000 |                 8,000 |
+| Detailed    |          4,000 |                16,000 |
+| Aggressive  |          2,000 |                 2,000 |
+| Custom      |    2,000–4,000 |              0–16,000 |
+
+Programming and Research provide domain-specific priorities. Aggressive also prioritizes essential information. The recent-history target preserves whole exchanges, including the newest exchange even if it runs over target. The output target is reserved separately within the request limit. The continuation estimate includes formatted recent exchanges and pins.
+
+Saved defaults apply to the extension browser profile. One-run focus stays scoped to the selected local and provider conversation and is limited to 2,000 UTF-16 code units. Focus is serialized in an escaped JSON block, counted in the exact prompt estimate and excluded from saved defaults, session records and diagnostics. See the [extension guide](../browser-extension/README.md#compaction-settings) and [API contract](../docs/API.md#compaction-contracts-v2).
+
+The preferences dialog isolates unsent input and previews in an extension-origin frame. Preview and initial execution share a generated request ID so its serialized overhead matches at exact budget boundaries. Preview creates no server plan.
+
 ## Acceptance
 
 - Test all presets and custom input, including marker text, long guidance, incompatible budgets, cancellation and mid-run changes. Check settings isolation and default behavior after upgrade.
