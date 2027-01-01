@@ -25,19 +25,18 @@ test.afterEach(() => {
   delete global.HTMLElement;
 });
 
-test('content autosave builds stable sanitized idempotency keys', () => {
+test('content autosave builds stable keys per exchange and sender', () => {
   const controller = autosave.createAutosaveController({
     normalizeText: contentDom.normalizeText,
-    hashText: contentDom.hashText,
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' })
   });
 
-  const keyA = controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', 'me', '  Hello world  ', 'chat_1');
-  const keyB = controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', 'me', 'Hello world', 'chat_1');
-
-  assert.equal(keyA, keyB);
-  assert.match(keyA, /^lc-auto-submit-chatgpt-me-chat_1-11-/);
-  assert.doesNotMatch(keyA, /\s/);
+  const key = (id, sender = 'me') => controller.buildSaveIdempotencyKey('auto-submit', 'chatgpt', sender, id, 'chat_1');
+  assert.equal(key('submission-1'), key('submission-1'));
+  assert.notEqual(key('submission-1'), key('submission-2'));
+  assert.notEqual(key('submission-1'), key('submission-1', 'bot'));
+  assert.match(key('submission-1'), /^lc-auto-submit-chatgpt-me-chat_1-v2-submission-1$/);
+  assert.doesNotMatch(key('submission 1'), /\s/);
 });
 
 test('an in-flight assistant autosave keeps its original target and idempotency key when another send arms', async () => {
@@ -49,7 +48,6 @@ test('an in-flight assistant autosave keeps its original target and idempotency 
 
   const controller = autosave.createAutosaveController({
     normalizeText: contentDom.normalizeText,
-    hashText: contentDom.hashText,
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
     currentLocalChatTarget: () => ({ sessionId: 'chat_active', sessionTitle: 'Active' }),
     inferSender: () => 'bot',
@@ -81,12 +79,11 @@ test('an in-flight assistant autosave keeps its original target and idempotency 
   assert.match(payloads[0].idempotencyKey, /^lc-auto-assistant-complete-chatgpt-bot-chat_1700000000000_target-/);
 });
 
-test('content autosave queues outgoing prompts once within the dedupe window', async () => {
+test('content autosave coalesces multiple event paths for the same draft', async () => {
   const payloads = [];
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'Claude', key: 'claude' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -98,8 +95,7 @@ test('content autosave queues outgoing prompts once within the dedupe window', a
       removeEmptyChatOnlyButtons: () => {}
     },
     {
-      outgoingAutoSaveDelayMs: 1,
-      outgoingAutoSaveDedupMs: 50
+      outgoingAutoSaveDelayMs: 1
     }
   );
 
@@ -122,7 +118,6 @@ test('content autosave separates early prompt capture from first-submission evid
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       isAutoSendEnabled: () => false,
       captureFreshSubmission: () => restored,
@@ -133,7 +128,7 @@ test('content autosave separates early prompt capture from first-submission evid
       currentLocalChatTarget: () => null,
       removeEmptyChatOnlyButtons: () => {}
     },
-    { outgoingAutoSaveDelayMs: 1, outgoingAutoSaveDedupMs: 1 }
+    { outgoingAutoSaveDelayMs: 1 }
   );
 
   controller.queueOutgoingPromptSave('  First message  ', 'enter');
@@ -158,7 +153,6 @@ test('content autosave requires provider acceptance when a send event is cancell
   const composer = { id: 'composer' };
   const controller = autosave.createAutosaveController({
     normalizeText: contentDom.normalizeText,
-    hashText: contentDom.hashText,
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
     isAutoSendEnabled: () => false,
     textFromComposer: (container, preferredInput) =>
@@ -250,7 +244,6 @@ test('content autosave keeps its response slot when a transient Claude render di
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'Claude', key: 'claude' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -321,7 +314,6 @@ test('content autosave does not let a pre-arm assistant consume a later response
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,
@@ -390,7 +382,6 @@ test('content autosave ignores provider action-bar assistants that existed when 
   const controller = autosave.createAutosaveController(
     {
       normalizeText: contentDom.normalizeText,
-      hashText: contentDom.hashText,
       providerInfo: () => ({ name: 'DeepSeek', key: 'deepseek' }),
       currentLocalChatTarget: () => ({ sessionId: 'chat_target', sessionTitle: 'Target' }),
       isAutoSendEnabled: () => true,

@@ -23,7 +23,7 @@ Run `npm run verify`. Record each gate, platform, fixture versus live coverage, 
 
 ```bash
 node --test test/compaction-persistence.test.js test/history-retrieval.test.js test/pinned-memory.test.js
-node --test test/extension-automation*.test.js test/extension-fresh-chat-handoff.test.js test/content-{dom-fixtures,sidebar,autosave,runtime}.test.js
+node --test test/autosave-archive-integrity.test.js test/extension-automation*.test.js test/extension-fresh-chat-handoff.test.js test/content-{dom-fixtures,sidebar,autosave,runtime}.test.js
 npm run test:compaction-e2e
 npm test
 TMPDIR=/private/tmp npm run verify
@@ -51,7 +51,11 @@ The long fixture submitted one 28,679-byte request (7,170 estimated input tokens
 
 ## Verification result
 
-On macOS arm64, ESLint, repository and spec formatting, and syntax checks passed. The Node suite passed 705 tests, the Playwright web smoke passed three tests, the unpacked Chromium extension passed six tests, and the packaged Electron smoke passed one test. No gate skipped a test. Provider coverage used deterministic fixtures and disposable local data.
+On macOS arm64, ESLint, repository and spec formatting, and syntax checks passed. The Node suite passed 712 tests, the Playwright web smoke passed three tests, the unpacked Chromium extension passed seven tests, and the packaged Electron smoke passed one test. No gate skipped a test. Provider coverage used deterministic fixtures and disposable local data.
+
+### Archive integrity correction
+
+`test/autosave-archive-integrity.test.js` runs real autosave controllers against disposable archive storage. It checks rapid repeated drafts, equal replies in one or multiple sessions, target capture, replacement DOM nodes, repeated text after two V2 compactions, stable retries after a lost response, and a new identical submission after deletion. The paired Chromium fixture submits the same prompt before and after V2 compaction and verifies distinct prompt and reply IDs, the original coverage boundary, and an ordered child suffix matching the canonical archive.
 
 ## Manual quality rubric for authorized live providers
 

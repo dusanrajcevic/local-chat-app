@@ -764,7 +764,9 @@
       if (!shouldExposeLocalChatUi()) return;
 
       refreshAuxiliaryUi(Boolean(options.forceAuxiliaryUi));
-      autosaveController()?.scheduleOutgoingDomSaveIfNeeded?.();
+      const autosave = autosaveController();
+      autosave?.scheduleOutgoingDomSaveIfNeeded?.();
+      const exchangeForAssistant = autosave?.findRenderedAssistantExchanges?.();
 
       const targets = collectMessageSaveTargets();
       const validCopyButtons = new Set(targets.map((target) => target.copyButton));
@@ -793,11 +795,16 @@
         const actionBar = keepProviderActionBarVisible(copyButton);
         const providerCompletionSignal = Boolean(actionBar && currentProviderAdapter().actionBarCompletionSignal);
 
-        if (sender === 'bot' && isNewestAssistant && !hasNewerUserTurn) {
-          autosaveController()?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {
-            assumeNewest: true,
-            providerCompletionSignal
-          });
+        if (sender === 'bot') {
+          const exchange = exchangeForAssistant?.(container);
+          const newest = isNewestAssistant && !hasNewerUserTurn;
+          if (exchange || newest) {
+            autosave?.scheduleAssistantAutoSave?.(container, saveButton, copyButton, {
+              assumeNewest: newest,
+              providerCompletionSignal,
+              ...(exchange ? { exchange } : {})
+            });
+          }
         }
       }
     }

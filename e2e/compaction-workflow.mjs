@@ -1382,3 +1382,49 @@ test('short archives preserve both messages without a provider compaction reques
     });
   });
 });
+
+test('the unpacked extension preserves a repeated prompt and reply across compaction', { timeout: 45000 }, async () => {
+  await withCompactionFixture(async ({ context, baseUrl }) => {
+    const post = (url, body, method = 'POST') => apiJson(baseUrl, url, { method, body: JSON.stringify(body) });
+    const parent = await post('/api/sessions', { title: 'Repeated autosave fixture', aiName: 'ChatGPT' });
+    const endpoint = '/api/sessions/' + parent.id;
+    await post('/api/active-session', { sessionId: parent.id }, 'PUT');
+
+    const page = await context.newPage();
+    await page.goto(PROVIDER_URL);
+    const failures = monitorBrowserFailures(page);
+    await page.locator(`[data-local-sidebar-session-id="${parent.id}"] .local-chat-sidebar-chat.active`).waitFor();
+    const send = async (count) => {
+      await page.locator('#prompt-textarea').fill('Continue');
+      await page.locator('#send-button').click();
+      return pollUntil(
+        () => apiJson(baseUrl, endpoint),
+        ({ messages }) => messages.length >= count,
+        { label: 'repeated prompt and reply autosave', timeoutMs: 12000 }
+      );
+    };
+    const first = (await send(2)).messages;
+    for (const sender of ['me', 'bot']) {
+      await post(endpoint + '/messages', { sender, text: 'Intervening archive context. '.repeat(650) });
+    }
+    const before = (await apiJson(baseUrl, endpoint)).messages;
+    await page.locator('[data-local-sidebar-compact]').click();
+    await waitForCompactionPhase(page, 'complete');
+    const { compactedSessionId } = await apiJson(baseUrl, endpoint);
+    const childPath = '/api/sessions/' + compactedSessionId;
+    const compacted = await apiJson(baseUrl, childPath);
+    const covered = compacted.compaction.snapshot.coveredMessageCount;
+    assert.equal(covered, 2);
+    await activateSourceSession(baseUrl, page, parent.id);
+    const { messages } = await send(before.length + 2);
+    assert.deepEqual(messages.slice(0, before.length), before);
+    const repeated = messages.slice(before.length);
+    assert.deepEqual(
+      repeated.map(({ text }) => text),
+      first.map(({ text }) => text)
+    );
+    assert.equal(new Set([...first, ...repeated].map(({ id }) => id)).size, 4);
+    assert.deepEqual((await apiJson(baseUrl, childPath)).messages, messages.slice(covered));
+    assert.deepEqual(failures, []);
+  });
+});

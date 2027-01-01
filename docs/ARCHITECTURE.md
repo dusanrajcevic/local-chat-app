@@ -84,7 +84,7 @@ The extension is split into:
 - `background-fresh-chat.js` and `fresh-chat-handoff.js`: expiring worker-local transfer bindings and revision checks for fresh provider destinations;
 - `content-fresh-chat.js`: fresh composer review flow, manual fallback, and first-submission capture coordinated with autosave;
 - `content-message-save.js`: selected-text preference, provider clipboard capture/restoration, DOM fallback, and visible-message-container filtering for manual/autosave extraction;
-- `content-autosave.js`: autosave state, assistant-readiness tracking, idempotency-key generation, prompt-capture scheduling, and outgoing/assistant save dedupe;
+- `content-autosave.js`: submission identity, captured archive targets, assistant-readiness tracking, ordered archive writes, and idempotent retries;
 - `content-context-meter.js`: shared context settings validation, per-provider/model window resolution, threshold evaluation, conversation identity hashing, dismissal tracking, and metadata-only observed-usage persistence;
 - `content-sidebar.js`: local sidebar replacement, provider-sidebar hiding/restoration, folder/session rendering, refresh, session-selection behavior, compact context meter with expandable details, settings UI, dismissible compaction suggestions without duplicate primary actions, debounced revision-bound estimate refresh, send-evidence-gated new-chat baseline migration, and revalidated asynchronous observed-state updates;
 - `content-composer.js`: composer detection, transcript insertion, attachment checks, verified insertion and conditional session activation, Load past conversations modal/search behavior, draft protection, context-budget measurement/dialog, and top active-folder controls;
@@ -93,6 +93,8 @@ The extension is split into:
 - `popup.*`: loopback local API URL and pairing-code configuration.
 
 The content-script runtime remains the largest maintenance risk because provider UIs change often. Reduced DOM fixtures cover provider extraction and Save local injection behavior, mutation tests vary neutral wrappers and presentation-oriented attributes, and the popup can request a privacy-preserving live adapter diagnostic report from the active provider tab. Provider-specific selectors and sender/container preferences now live in `providers/*.js`, `content-dom.js` keeps shared extraction and markdown conversion testable, `content-message-save.js` isolates clipboard/manual extraction behavior, `content-autosave.js` isolates autosave timing/dedupe state, `content-sidebar.js` isolates local sidebar replacement and the context meter, `content-context-meter.js` holds shared estimate/settings logic, `content-composer.js` isolates composer loading plus modal/search behavior, and `content-runtime.js` isolates app availability, auto-send toggle coordination, and Save local injection from the bootstrap coordinator.
+
+Autosave assigns one document-local exchange ID when a new draft or rendered submission is captured. Pointer, keyboard, form and DOM routes share that exchange until a new draft or provider turn identifies the next send. Provider turn positions and the pre-submit transcript help associate delayed or replaced DOM nodes with the original exchange. Prompt and reply use separate keys derived from the exchange ID. Autosave keeps the chosen local target and request payload across extraction and an uncertain transport retry. The server still binds every key to its payload and retains deleted-message tombstones. Archives created with earlier keys remain readable.
 
 ### Electron shell
 
