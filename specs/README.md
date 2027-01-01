@@ -1,6 +1,6 @@
 # Rolling chat compaction implementation plan
 
-These are proposed changes. The [current behavior](../README.md#compacted-conversations) is the starting point. The goal is to resume long conversations using bounded working context while preserving the complete local archive.
+This plan records the [rolling compaction upgrade](../README.md#compacted-conversations). The goal is to resume long conversations using bounded working context while preserving the complete local archive.
 
 ## Agent instructions
 
@@ -22,7 +22,7 @@ Give an agent this prompt to execute one step.
 - [x] [10 — Add compaction presets and custom guidance](10-preferences.md)
 - [x] [11 — Offer opt-in automatic compaction](11-automation.md)
 - [x] [12 — Retrieve relevant history on demand](12-retrieval.md)
-- [ ] [13 — Verify the complete upgrade](13-verification.md)
+- [x] [13 — Verify the complete upgrade](13-verification.md)
 
 Steps 01–06 deliver the core workflow. Step 07 adds estimates, step 08 adds recovery, steps 09–10 add user controls, and steps 11–12 add optional automation and retrieval. Step 13 tests the combined system. Do not enable unfinished behavior between steps.
 

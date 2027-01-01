@@ -299,6 +299,7 @@
       const { name, key } = providerInfo();
 
       const exchange = isAuto && senderExchange();
+      const armedTarget = assistantAutoSaveTarget;
       savesInProgress++;
       button.disabled = true;
       button.textContent = isAuto ? 'Auto-saving…' : 'Saving…';
@@ -334,7 +335,7 @@
           return { ok: true, skipped: true, reason: 'duplicate' };
         }
 
-        const target = isAuto ? assistantAutoSaveTarget : currentLocalChatTarget();
+        const target = isAuto ? armedTarget : currentLocalChatTarget();
         const response = await sendLocalChatMessage({
           provider: name,
           providerKey: key,

@@ -40,9 +40,10 @@ test('content autosave builds stable sanitized idempotency keys', () => {
   assert.doesNotMatch(keyA, /\s/);
 });
 
-test('content autosave saveContainer uses the armed target and auto-save idempotency key', async () => {
+test('an in-flight assistant autosave keeps its original target and idempotency key when another send arms', async () => {
   installDom();
   const payloads = [];
+  const extraction = Promise.withResolvers();
   const container = document.querySelector('#msg');
   const button = document.querySelector('#save');
 
@@ -52,7 +53,7 @@ test('content autosave saveContainer uses the armed target and auto-save idempot
     providerInfo: () => ({ name: 'ChatGPT', key: 'chatgpt' }),
     currentLocalChatTarget: () => ({ sessionId: 'chat_active', sessionTitle: 'Active' }),
     inferSender: () => 'bot',
-    extractMessageText: async () => 'Assistant answer',
+    extractMessageText: () => extraction.promise,
     cleanExtractedMessageText: contentDom.cleanExtractedMessageText,
     shouldSkipExtractedMessageText: () => false,
     sendLocalChatMessage: async (payload) => {
@@ -67,9 +68,11 @@ test('content autosave saveContainer uses the armed target and auto-save idempot
     sessionTitle: 'Pinned target'
   });
 
-  const result = await controller.saveContainer(container, button, null, { auto: true });
+  const saving = controller.saveContainer(container, button, null, { auto: true });
+  controller.armAssistantAutoSave('Different question', { sessionId: 'chat_new_target', sessionTitle: 'New target' });
+  extraction.resolve('Assistant answer');
 
-  assert.equal(result.ok, true);
+  assert.equal((await saving).ok, true);
   assert.equal(payloads.length, 1);
   assert.equal(payloads[0].sessionId, 'chat_1700000000000_target');
   assert.equal(payloads[0].sessionTitle, 'Pinned target');

@@ -1930,3 +1930,148 @@ test('a pre-budgeted two-batch automatic plan validates and commits through the 
   assert.equal(child.data.compaction.sourceMessageCount, first.coverageEnd);
   assert.equal(child.data.messages.length, 32 - first.coverageEnd);
 });
+
+test('a recovered archive redaction invalidates reviewed evidence and purges derived copies through trash and rebuild', async () => {
+  const { randomUUID } = require('node:crypto');
+  const marker = 'Spec13-redacted-42c9';
+  const pinText = 'Spec13-linked-pin-537d';
+  const note = 'Independent synthetic note';
+  const parent = await createParent('Spec 13 recovered archive');
+  const removedSource = await addApiMessage(parent.id, marker);
+  const removedPin = await addApiMessage(parent.id, pinText, { sender: 'bot' });
+  const remaining = [];
+  for (let index = 0; index < 14; index++) {
+    remaining.push(
+      await addApiMessage(parent.id, `Spec13-retained-${index} ` + 'Synthetic detail. '.repeat(400), {
+        sender: index % 2 ? 'bot' : 'me'
+      })
+    );
+  }
+  const { session: legacy } = await service.upsertCompactedSession(parent.id, {
+    requestId: 'compact:req:spec13-redaction-legacy',
+    compactedMessage: `Legacy memory records ${marker} and ${pinText}.`
+  });
+  const childId = legacy.id;
+  const parentUrl = '/api/sessions/' + parent.id;
+  const childUrl = '/api/sessions/' + childId;
+  await rewriteSessionFile(childId, (child) => {
+    child.messages = [{ ...remaining.at(-1), text: 'Divergent legacy reply' }];
+  });
+  const pins = await service.mutatePinnedMemory(parent.id, { action: 'link', messageId: removedPin.id });
+  await service.mutatePinnedMemory(childId, { action: 'create', text: note, revision: pins.revision });
+  const regenerate = async (objective) => {
+    const planned = (await plan(childId, { rebuildFromParent: true })).data;
+    assert.equal(planned.previousMemory, null);
+    assert.equal(planned.nextBatch.startIndex, 0);
+    assert.equal(planned.nextBatch.endNumber, planned.coverageEnd);
+    const saved = await commit(planned, planned.requestId, memoryFor(objective), { sessionId: childId });
+    assert.equal(saved.res.status, 200, JSON.stringify(saved.data));
+    assert.equal(saved.data.id, childId);
+    return planned.coverageEnd;
+  };
+  const assertPair = async (expected, covered) => {
+    const archive = (await readActiveSession(parent.id)).session;
+    const child = (await readActiveSession(childId)).session;
+    assert.equal(archive.compactedSessionId, childId);
+    assert.equal(child.parentSessionId, parent.id);
+    assert.deepEqual(archive.messages, expected);
+    if (covered === null) {
+      assert.ok(child.compaction.invalidatedAt);
+    } else {
+      assert.equal(child.compaction.sourceMessageCount, covered);
+      assert.equal(child.compaction.throughMessageId, expected[covered - 1].id);
+      assert.deepEqual(child.messages, expected.slice(covered));
+    }
+    return child;
+  };
+  const search = async (query) => {
+    const result = await json('/api/search-chats?q=' + encodeURIComponent(query));
+    assert.equal(result.res.status, 200);
+    return result.data.results;
+  };
+  const initial = [removedSource, removedPin, ...remaining];
+  const firstCoverage = await regenerate(`First memory about ${marker}`);
+  await assertPair(initial, firstCoverage);
+  const secondCoverage = await regenerate(`Second memory about ${marker} and ${pinText}`);
+  await assertPair(initial, secondCoverage);
+  const history = historyEndpoint(childId);
+  const { revisions } = (await json(history)).data;
+  assert.ok(revisions.length >= 1);
+  const checkpointUrl = history + '/' + revisions[0].id;
+  const preview = (await json(checkpointUrl)).data;
+  assert.match(preview.text, new RegExp(marker));
+  const restored = await json(checkpointUrl, restoreBody('handoff:req:spec13-restored', preview.currentRevision));
+  assert.equal(restored.res.status, 200, JSON.stringify(restored.data));
+  await assertPair(initial, firstCoverage);
+
+  const retrieve = (action, fields = {}) =>
+    json(childUrl + '/history-retrieval', {
+      method: 'POST',
+      body: JSON.stringify({ action, scopeId, transfer: 'local-copy', ...fields })
+    });
+  const scopeId = randomUUID();
+  const selection = await retrieve('search', { query: `"${marker}"` });
+  assert.equal(selection.res.status, 200);
+  assert.deepEqual(
+    selection.data.results.map(({ id }) => id),
+    [removedSource.id]
+  );
+  const selections = selection.data.results.map(({ token }) => token);
+  const evidence = await retrieve('preview', { selections });
+  assert.equal(evidence.res.status, 200, JSON.stringify(evidence.data));
+  assert.match(evidence.data.text, new RegExp(marker));
+  assert.match(evidence.data.text, new RegExp(pinText));
+  assert.ok((await search(marker)).some(({ id }) => id === parent.id));
+
+  const backupDir = path.join(tempDataDir, '.compaction-conflicts');
+  const backup = (await fs.readdir(backupDir)).find((entry) => entry.startsWith(childId));
+  assert.ok(backup);
+  const backupPath = path.join(backupDir, backup);
+  assert.match(await fs.readFile(backupPath, 'utf8'), new RegExp(marker));
+
+  await interrupt('delete-session-message:after-parent-write', () =>
+    service.deleteMessage(parent.id, removedSource.id)
+  );
+  await coordinator.recoverPendingMutation();
+  const recovered = await assertPair(initial.slice(1), null);
+  await coordinator.recoverPendingMutation();
+  assert.deepEqual(await assertPair(initial.slice(1), null), recovered);
+  assert.deepEqual(await search(marker), []);
+  assert.equal((await json(childUrl + '/export')).res.status, 409);
+  assert.equal((await retrieve('validate', { selections, handoff: evidence.data.revision })).res.status, 409);
+  assert.equal((await json(checkpointUrl)).res.status, 409);
+  assert.doesNotMatch(await fs.readFile(backupPath, 'utf8'), new RegExp(marker));
+
+  const deleted = await json(parentUrl + '/messages/' + removedPin.id, { method: 'DELETE' });
+  assert.equal(deleted.res.status, 200);
+  assert.deepEqual(
+    (await service.getPinnedMemory(childId)).pins.map(({ text }) => text),
+    [note]
+  );
+  assert.deepEqual(await search(pinText), []);
+  assert.doesNotMatch(await fs.readFile(backupPath, 'utf8'), new RegExp(pinText));
+  await assertPair(remaining, null);
+
+  const covered = await regenerate('Rebuilt from the surviving original messages');
+  await assertPair(remaining, covered);
+  const continuation = (await json(childUrl + '/export')).data.text;
+  assert.match(continuation, new RegExp(note));
+  assert.doesNotMatch(continuation, new RegExp(`${marker}|${pinText}`));
+  assert.deepEqual((await retrieve('search', { query: `"${marker}"` })).data.results, []);
+
+  assert.equal((await json(parentUrl, { method: 'DELETE' })).res.status, 200);
+  const trashed = (await json('/api/trash')).data.filter(({ id }) => id === parent.id || id === childId);
+  assert.equal(trashed.length, 2);
+  assert.deepEqual(await search('Spec13-retained-13'), []);
+  assert.doesNotMatch(JSON.stringify(await assertPair(remaining, covered)), new RegExp(`${marker}|${pinText}`));
+  const restore = () => json('/api/trash/' + parent.id + '/restore', { method: 'POST', body: '{}' });
+  assert.equal((await restore()).res.status, 200);
+  await assertPair(remaining, covered);
+  assert.ok((await search('Spec13-retained-13')).some(({ id }) => id === parent.id));
+  assert.equal((await json(parentUrl, { method: 'DELETE' })).res.status, 200);
+  assert.equal((await json('/api/trash/' + parent.id, { method: 'DELETE' })).res.status, 200);
+  assert.equal(await findSessionFile(parent.id, true), null);
+  assert.equal(await findSessionFile(childId, true), null);
+  await assert.rejects(fs.access(backupPath), { code: 'ENOENT' });
+  assert.deepEqual(await search('Spec13-retained-13'), []);
+});

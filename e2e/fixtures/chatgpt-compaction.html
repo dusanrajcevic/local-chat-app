@@ -140,7 +140,7 @@
         }
         let turn = 2;
         let mode = 'valid';
-        let lastHandoffRequest = '';
+        const handoffRequests = [];
         let generatingHandoff = false;
 
         const REQUEST_START = '<<<LOCAL_CHAT_HANDOFF_REQUEST_V2>>>';
@@ -186,7 +186,14 @@
           return String(text || '').match(/(?:handoff|compact):req:[a-zA-Z0-9._:-]+/)?.[0] || '';
         }
 
-        function validResponse(requestId) {
+        function validResponse(requestId, request) {
+          const block = (name) =>
+            JSON.parse(request.split(`<<<LOCAL_CHAT_${name}_V2>>>\n`)[1].split('\n<<<END_LOCAL_CHAT_')[0]);
+          const prior = block('PREVIOUS_MEMORY');
+          const messages = block('MESSAGE_BATCH');
+          const decision = messages.flatMap(({ text }) => text.match(/^Fixture decision: (.+)$/gm) || []).at(-1);
+          const decisions = decision ? [decision] : prior?.decisions || [];
+
           return [
             RESPONSE_START,
             JSON.stringify({
@@ -195,7 +202,7 @@
               requestId,
               memory: {
                 constraints: [],
-                decisions: [],
+                decisions,
                 facts: [],
                 completed: [],
                 openIssues: [],
@@ -236,7 +243,7 @@
           }
 
           if (text.includes(REQUEST_START)) {
-            lastHandoffRequest = text;
+            handoffRequests.push(text);
             const requestId = requestIdFrom(text);
             if (mode === 'hold') return;
             if (!text.includes('<<<LOCAL_CHAT_MESSAGE_BATCH_V2>>>')) throw new Error('Missing message batch.');
@@ -245,7 +252,7 @@
                 ? malformedResponse(requestId)
                 : mode === 'plain'
                   ? plainResponse()
-                  : validResponse(requestId);
+                  : validResponse(requestId, text);
 
             if (mode === 'valid') {
               generatingHandoff = true;
@@ -288,7 +295,16 @@
             return mode;
           },
           lastHandoffRequest() {
-            return lastHandoffRequest;
+            return handoffRequests.at(-1) || '';
+          },
+          handoffRequests() {
+            return [...handoffRequests];
+          },
+          releaseHandoff() {
+            if (mode !== 'hold') throw new Error('No held fixture response.');
+            const request = handoffRequests.at(-1);
+            mode = 'valid';
+            appendTurn('bot', validResponse(requestIdFrom(request), request));
           },
           isGeneratingHandoff() {
             return generatingHandoff;

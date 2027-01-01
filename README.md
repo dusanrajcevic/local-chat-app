@@ -100,7 +100,7 @@ The extension communicates with the local API only through its background worker
 
 ## Compacted conversations
 
-See the [rolling compaction implementation plan](specs/README.md) for proposed improvements and their acceptance tests.
+See the [rolling compaction implementation plan](specs/README.md) for the upgrade steps and their acceptance tests.
 
 Long conversations can be compacted from the Local Chat sidebar on a supported AI provider.
 
@@ -133,6 +133,8 @@ Use **Find historical evidence** on a compacted chat or its original archive in 
 Use **Pin / unpin** in a message's actions or open **Pinned memory** to add a standalone note. Expand a pin to read its exact text. Use the panel to edit notes, move pins, remove them, or preview and copy the continuation. The original archive and its compacted view share pins through compaction, memory restores, and rebuilds. Linked pins follow message edits and disappear when their messages are deleted.
 
 The extension previews the full continuation when it includes pins. Load past and Compact & Continue check for changes before inserting the text. Review the continuation and send it yourself. If it exceeds the budget, remove pins or adjust the context window and reply reserve in extension settings. The full archive export contains the original conversation.
+
+Trashing the original archive moves its attached compacted view with it. Restore from Trash to recover the pair. Permanent deletion removes the pair, checkpoints, pins, and related local conflict copies. Removing a linked message drops its pin and invalidates memory that covered it. Standalone notes are independently authored and can be edited or removed in Pinned memory. Content previously sent to a provider remains subject to that provider’s history and retention controls.
 
 ## Security model
 
@@ -171,6 +173,8 @@ npm run benchmark:index -- 1000
 ```
 
 `npm run test:smoke` and `npm run test:compaction-e2e` require Playwright Chromium and fail when the browser is unavailable, so `npm run verify` cannot silently pass without browser coverage. The compaction E2E test loads the real Manifest V3 extension into an isolated Chromium profile, pairs it with an isolated Local Chat server, and exercises compact, protocol suppression, continuation mirroring, compacted export/rendering, lifecycle restore, malformed-response handling, and cancellation. In CI, Chromium is installed with `npx playwright install --with-deps chromium` and the full verification command runs under `xvfb-run` so the packaged Linux Electron window has a display. Locally, the web smoke test can also use a system Chromium via `PLAYWRIGHT_CHROMIUM_EXECUTABLE`; the extension E2E uses Playwright Chromium so the unpacked extension can be loaded consistently. Use `npm run test:smoke:optional` only for lightweight local checks where a missing Playwright browser is allowed to skip the smoke test. The required web smoke flow also checks accessible control names, ARIA references/state, dialog focus containment/restoration, chat-search focus/close behavior, message-action hover transitions, and dynamic UI accessibility after session/trash operations. `npm run test:electron-smoke` builds an unpacked production package, launches its real executable through Playwright Electron automation, verifies `app.isPackaged`, ASAR loading, BrowserWindow hardening, local-server/security headers, blocked navigation/window creation, and graceful port release on quit.
+
+For the rolling compaction regression and its short, long and multi-batch synthetic measurements, run `npm run test:compaction-e2e`. The command prints serialized request bytes, estimated input tokens, reserved output, and archive and continuation estimates. Use `TMPDIR=/private/tmp npm run verify` for the complete verification on macOS. The fixture suite uses disposable local storage and synthetic provider responses. The measurements describe local context sizes. See the [acceptance scenario and manual quality rubric](specs/13-verification.md) for coverage and future authorized live checks.
 
 ## Build desktop packages
 

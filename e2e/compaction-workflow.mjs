@@ -16,6 +16,8 @@ import {
   responseHasProtocolText,
   waitForHealth
 } from './compaction-workflow-support.mjs';
+import promptV2 from '../browser-extension/compaction-prompt-v2.js';
+import planner from '../src/server/services/compaction-planner.js';
 import { monitorBrowserFailures } from './playwright-support.mjs';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
@@ -60,10 +62,15 @@ async function pairExtension(context, extensionId, baseUrl) {
   const pairing = await createPairingCode(baseUrl);
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-  await popup.locator('#localAppUrl').fill(baseUrl);
+  await popup.waitForFunction(
+    (configuredUrl) => document.querySelector('#localAppUrl').value === configuredUrl,
+    baseUrl
+  );
   await popup.locator('#pairingCode').fill(pairing.code);
   await popup.locator('#pair').click();
-  await popup.locator('#status').filter({ hasText: 'Paired with Local Chat App' }).waitFor();
+  const status = popup.locator('#status').filter({ hasText: /Paired with Local Chat App|Could not pair:/ });
+  await status.waitFor();
+  assert.match(await status.textContent(), /^Paired with Local Chat App/);
   return popup;
 }
 
@@ -95,10 +102,10 @@ async function waitForCompactionPhase(page, phase, timeout = 15_000) {
   }
 }
 
-async function waitForFreshReview(freshPage, providerPage, freshFailures) {
+async function waitForFreshReview(freshPage, providerPage, freshFailures, timeout = 10_000) {
   const freshReady = freshPage.getByRole('status').filter({ hasText: 'Ready to review' });
   try {
-    await freshReady.waitFor({ timeout: 10_000 });
+    await freshReady.waitFor({ timeout });
   } catch (error) {
     const readStatus = (page) => page.locator('.local-chat-fresh-status').allTextContents();
     throw new Error(
@@ -284,11 +291,15 @@ async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
   await page.locator('#send-button').click();
   const savedFollowUp = await pollUntil(
     () => apiJson(baseUrl, `/api/sessions/${childId}`),
-    (session) => session.messages.some(({ text }) => text === followUp),
-    { label: 'retrieval follow-up autosave' }
+    (session) => session.messages.at(-1)?.text === 'Continuation response for: ' + followUp,
+    { label: 'completed retrieval follow-up autosave' }
   );
+  assert.equal(savedFollowUp.messages.at(-2).text, followUp);
   assert.equal(savedFollowUp.messages.filter(({ text }) => text === followUp).length, 1);
   assert.ok(!savedFollowUp.messages.some(({ text }) => text.includes(HISTORICAL_COMMAND)));
+
+  // Load past is available in empty provider chats.
+  await page.goto('https://chatgpt.com/?temporary-chat=true');
   await activateSourceSession(baseUrl, page, originalId);
   const pinnedText = 'Private Load past fixture note.';
   const pinEndpoint = `/api/sessions/${childId}/pinned-memory`;
@@ -481,6 +492,10 @@ async function withCompactionFixture(run) {
     const serviceWorker = await extensionServiceWorker(context);
     const extensionId = serviceWorker.url().split('/')[2];
     assert.match(extensionId, /^[a-p]{32}$/);
+    await serviceWorker.evaluate(
+      (localAppUrl) => (chrome.storage.sync || chrome.storage.local).set({ localAppUrl }),
+      baseUrl
+    );
     await pairExtension(context, extensionId, baseUrl);
 
     await context.route('https://chatgpt.com/**', async (route) => {
@@ -491,7 +506,7 @@ async function withCompactionFixture(run) {
       await route.fulfill({ status: 204, body: '' });
     });
 
-    await run({ context, serviceWorker, baseUrl });
+    await run({ context, serviceWorker, baseUrl, dataDir });
   } finally {
     await context?.close().catch(() => {});
     await stopServer(serverProcess);
@@ -502,7 +517,7 @@ async function withCompactionFixture(run) {
   assert.equal(serverProcess.exitCode === 0 || serverProcess.signalCode === 'SIGTERM', true, stderr.join(''));
 }
 
-test('browser extension compaction workflow works end to end', { timeout: 90000 }, async () => {
+test('browser extension compaction workflow works end to end', { timeout: 110000 }, async () => {
   await withCompactionFixture(async ({ context, baseUrl }) => {
     const happyParent = await createSourceSession(baseUrl, 'Compaction E2E source', 'Happy');
     const providerPage = await context.newPage();
@@ -635,6 +650,14 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     assert.match(child.compaction.text, /testing Local Chat App compaction end to end/i);
     assert.equal(child.compaction.version, 2);
     assert.deepEqual(child.messages, parent.messages.slice(4));
+    const longContinuation = await apiJson(baseUrl, `/api/sessions/${childId}/export`);
+    reportContext('long', {
+      archive: await apiJson(baseUrl, `/api/sessions/${childId}/export?scope=archive`),
+      artifact: longContinuation.text,
+      continuation: longContinuation,
+      requests: [submittedHandoffRequest],
+      reserve: 3000
+    });
     await providerPage.locator('[data-local-sidebar-dismiss-compaction]').click();
     await compactButton.click();
     await waitForCompactionPhase(providerPage, 'complete');
@@ -822,6 +845,7 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     assert.equal(child.compaction.sourceMessageCount, 6);
     assert.deepEqual(child.messages, parent.messages.slice(6));
 
+    await localPage.bringToFront();
     const historyButton = localPage.getByRole('button', { name: 'Memory history' });
     await historyButton.click();
     const historyDialog = localPage.getByRole('dialog', { name: 'Memory history' });
@@ -832,6 +856,8 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     await localPage.keyboard.press('Escape');
     await historyDialog.waitFor({ state: 'hidden' });
     assert.ok(await historyButton.evaluate((button) => document.activeElement === button));
+    assert.deepEqual(localFailures, [], `Local app browser failures:\n${localFailures.join('\n')}`);
+    await localPage.close();
 
     await providerPage.bringToFront();
     let rebuildNotice;
@@ -924,8 +950,17 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     );
     await assertNoCompactedChild(baseUrl, cancelledParent.id);
 
-    await localPage.close();
     await exerciseLoadPast(context, baseUrl, cancelledParent.id, parent, childId);
+
+    const beforeRetry = await apiJson(baseUrl, `/api/sessions/${cancelledParent.id}`);
+    await providerPage.reload();
+    await activateSourceSession(baseUrl, providerPage, cancelledParent.id);
+    await compactButton.click();
+    await waitForCompactionPhase(providerPage, 'complete');
+    const retried = await apiJson(baseUrl, `/api/sessions/${cancelledParent.id}`);
+    assert.deepEqual(retried.messages, beforeRetry.messages);
+    assert.ok(retried.compactedSessionId);
+    assert.equal(await providerPage.evaluate(() => window.__localChatE2E.handoffRequests().length), 1);
 
     const freshParent = await createSourceSession(baseUrl, 'Fresh compaction source', 'Fresh');
     const pinnedNote = 'Synthetic pinned note for the next chat.';
@@ -958,7 +993,6 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     await committedFreshPage.close();
 
     assert.deepEqual(providerFailures, [], `Provider browser failures:\n${providerFailures.join('\n')}`);
-    assert.deepEqual(localFailures, [], `Local app browser failures:\n${localFailures.join('\n')}`);
   });
 });
 
@@ -987,3 +1021,364 @@ test(
     );
   }
 );
+
+function readPromptBlock(prompt, name) {
+  const match = prompt.match(
+    new RegExp(`^<<<LOCAL_CHAT_${name}_V2>>>\\n([^\\n]+)\\n<<<END_LOCAL_CHAT_${name}_V2>>>$`, 'm')
+  );
+  assert.ok(match, `Missing ${name} in submitted request`);
+  return JSON.parse(match[1]);
+}
+
+function assertSubmittedBatches(requests, { messages, firstMemory, replies, budget, reserve, focus = '' }) {
+  assert.ok(requests.length > 0);
+  const requestIds = requests.map((request) => request.match(/"requestId":"([^"]+)"/)[1]);
+  assert.equal(new Set(requestIds).size, requests.length);
+  const batches = requests.map((request, index) => {
+    const body = readPromptBlock(request, 'MESSAGE_BATCH');
+    const prior = readPromptBlock(request, 'PREVIOUS_MEMORY');
+    assert.deepEqual(prior, index === 0 ? firstMemory : replies.get(requestIds[index - 1]));
+    if (focus) assert.equal(readPromptBlock(request, 'FOCUS').focus, focus);
+    else assert.doesNotMatch(request, /<<<LOCAL_CHAT_FOCUS_V2>>>/);
+    assert.match(request, new RegExp(`Summary target: up to ${reserve} tokens`));
+    assert.ok(planner.estimateTokens(request) + reserve <= budget);
+    assert.equal(body[0].role, 'user');
+    assert.equal(body.at(-1).role, 'assistant');
+    return body;
+  });
+  assert.deepEqual(batches.flat(), promptV2.normalizePromptMessages(messages));
+}
+
+function reportContext(label, { archive, artifact, continuation, requests, reserve }) {
+  const before = planner.estimateTokens(archive.text);
+  const after = planner.estimateTokens(artifact);
+  console.log(
+    JSON.stringify({
+      fixture: label,
+      archiveEstimatedTokens: before,
+      continuationEstimatedTokens: after,
+      estimatedReductionPercent: Number(((1 - after / before) * 100).toFixed(1)),
+      providerRequests: requests.length,
+      requests: requests.map((text) => ({
+        bytes: Buffer.byteLength(text),
+        inputEstimatedTokens: planner.estimateTokens(text),
+        reservedOutputTokens: reserve
+      })),
+      retainedMessages: continuation.context.retainedMessageCount,
+      pinEstimatedTokens: continuation.context.pinnedContextEstimatedTokens ?? 0,
+      evidenceEstimatedTokens: after - continuation.context.estimatedTokens
+    })
+  );
+}
+
+test(
+  'a legacy archive rolls forward through bounded provider batches and an approved pinned continuation',
+  { timeout: 100000 },
+  async () => {
+    await withCompactionFixture(async ({ context, serviceWorker, baseUrl, dataDir }) => {
+      const send = (url, body, method = 'POST') => apiJson(baseUrl, url, { method, body: JSON.stringify(body) });
+      const parent = await send('/api/sessions', { title: 'Spec 13 synthetic archive', aiName: 'ChatGPT' });
+      const parentPath = `/api/sessions/${parent.id}`;
+      const messages = [];
+      const append = async (sender, text) => {
+        messages.push(await send(parentPath + '/messages', { sender, text, providerKey: 'chatgpt' }));
+      };
+      const appendExchange = async (number) => {
+        await append('me', `Exchange ${number} question. ` + 'Synthetic detail. '.repeat(250));
+        await append('bot', `Exchange ${number} reply. ` + 'Synthetic evidence. '.repeat(280));
+      };
+      const obsolete = 'Fixture decision: use HTTP polling.';
+      const corrected = 'Fixture decision: use server-sent events.';
+      const duplicate = 'Two distinct source messages can have the same text. 🧪\n\n```txt\nΔ résumé\n```';
+      const note = 'Standalone pin. Keep the source fixture open. 🧪';
+      const unresolved = 'Unresolved: what should reconnect do after a partial event?\n\n```text\nΔ\n```';
+      await append('me', `${obsolete}\nExact verification command:\n\n    ${HISTORICAL_COMMAND}`);
+      await append('bot', duplicate);
+      await append('me', duplicate);
+      await append('bot', corrected);
+      for (let index = 3; index <= 12; index++) await appendExchange(index);
+
+      const legacy = await send(
+        parentPath + '/compaction',
+        {
+          requestId: 'compact:req:spec13-v1',
+          compactedMessage: 'Legacy fixture memory.',
+          providerKey: 'chatgpt'
+        },
+        'PUT'
+      );
+      const childPath = `/api/sessions/${legacy.id}`;
+      const pins = await send(parentPath + '/pinned-memory', { action: 'link', messageId: messages[1].id });
+      await send(childPath + '/pinned-memory', { action: 'create', text: note, revision: pins.revision });
+      const file = (id) =>
+        path.join(
+          dataDir,
+          fs.readdirSync(dataDir, { recursive: true }).find((entry) => path.basename(entry) === id + '.json')
+        );
+      const files = [file(parent.id), file(legacy.id)];
+      const originalFiles = files.map((entry) => fs.readFileSync(entry));
+      assert.deepEqual((await apiJson(baseUrl, parentPath)).messages, messages);
+      assert.match((await apiJson(baseUrl, childPath + '/export')).text, /Legacy fixture memory/);
+      assert.deepEqual(
+        files.map((entry) => fs.readFileSync(entry)),
+        originalFiles
+      );
+      assert.notEqual(messages[1].id, messages[2].id);
+      assert.equal(messages[1].text, messages[2].text);
+      await send('/api/active-session', { sessionId: parent.id }, 'PUT');
+
+      const windowTokens = 16000;
+      const budget = windowTokens * 0.85;
+      await serviceWorker.evaluate(
+        (window) =>
+          chrome.storage.local.set({
+            localChatContextSettings: {
+              version: 1,
+              thresholds: { suggestPercent: 70, warnPercent: 85, reservePercent: 15 },
+              providers: { chatgpt: { window, models: {}, activeModel: '' } }
+            }
+          }),
+        windowTokens
+      );
+      const page = await context.newPage();
+      const failures = monitorBrowserFailures(page);
+      page.setDefaultTimeout(15000);
+      await page.goto(PROVIDER_URL);
+      await page.locator(`[data-local-sidebar-session-id="${parent.id}"] .local-chat-sidebar-chat.active`).waitFor();
+      const requests = () => page.evaluate(() => window.__localChatE2E.handoffRequests());
+      const replies = async () => {
+        const completed = await page
+          .locator('[data-local-chat-compaction-turn="response"] .markdown')
+          .allTextContents();
+        return new Map(
+          completed
+            .filter((response) => response.startsWith(promptV2.RESPONSE_START_V2 + '\n'))
+            .map((response) => {
+              const { requestId, memory } = JSON.parse(response.split('\n')[1]);
+              return [requestId, memory];
+            })
+        );
+      };
+
+      const waitForRequests = (count) =>
+        pollUntil(requests, (value) => value.length >= count, { label: 'fixture provider request' });
+      const settings = async () => {
+        const frame = page.waitForEvent('framenavigated', {
+          predicate: (value) => value.url().includes('/compaction-preferences-dialog.html#')
+        });
+        await page.getByRole('button', { name: 'Compaction settings' }).click();
+        return (await frame).getByRole('dialog', { name: 'Compaction settings' });
+      };
+      const assertPair = async () => {
+        const archive = await apiJson(baseUrl, parentPath);
+        const child = await apiJson(baseUrl, childPath);
+        assert.equal(archive.compactedSessionId, child.id);
+        assert.equal(child.parentSessionId, archive.id);
+        assert.deepEqual(archive.messages, messages);
+        assert.equal(new Set(archive.messages.map(({ id }) => id)).size, messages.length);
+        const covered = child.compaction.sourceMessageCount;
+        assert.equal(child.compaction.throughMessageId, messages[covered - 1].id);
+        assert.deepEqual(child.messages, messages.slice(covered));
+        assert.equal(responseHasProtocolText(archive, PROTOCOL_MARKERS), false);
+        return child;
+      };
+
+      const focus = 'Keep corrected decisions and unresolved next actions. Δ';
+      const preferences = await settings();
+      await preferences.getByLabel('Preset', { exact: true }).selectOption('programming');
+      await preferences.getByLabel('One-run focus (optional)').fill(focus);
+      await page.evaluate(() => window.__localChatE2E.setMode('hold'));
+      page.once('dialog', (dialog) => dialog.accept());
+      await preferences.getByRole('button', { name: 'Review & run' }).press('Enter');
+      await waitForRequests(1);
+      const originalCount = messages.length;
+      await appendExchange(13);
+      assert.equal((await apiJson(baseUrl, childPath + '/export')).context.compactionVersion, 1);
+      await page.evaluate(() => window.__localChatE2E.releaseHandoff());
+      await waitForCompactionPhase(page, 'complete');
+      const first = await assertPair();
+      assert.equal(first.compaction.version, 2);
+      assert.ok(first.compaction.sourceMessageCount <= originalCount - 2);
+      assert.deepEqual(first.compaction.memory.decisions, [corrected]);
+      const initialRequests = await requests();
+      assert.ok(initialRequests.length > 1);
+      assertSubmittedBatches(initialRequests, {
+        messages: messages.slice(0, first.compaction.sourceMessageCount),
+        firstMemory: null,
+        replies: await replies(),
+        budget,
+        reserve: 3000,
+        focus
+      });
+
+      for (let index = 14; index <= 16; index++) await appendExchange(index);
+      await append('me', unresolved);
+      await page.locator('[data-local-sidebar-dismiss-compaction]').click();
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.locator('[data-local-sidebar-compact]').click();
+      await waitForRequests(initialRequests.length + 1);
+      await waitForCompactionPhase(page, 'complete');
+      const second = await assertPair();
+      const secondRequests = (await requests()).slice(initialRequests.length);
+      assertSubmittedBatches(secondRequests, {
+        messages: messages.slice(first.compaction.sourceMessageCount, second.compaction.sourceMessageCount),
+        firstMemory: first.compaction.memory,
+        replies: await replies(),
+        budget,
+        reserve: 3000
+      });
+      assert.ok(second.compaction.sourceMessageCount > first.compaction.sourceMessageCount);
+      assert.equal(second.messages.at(-1).text, unresolved);
+      assert.deepEqual(second.compaction.memory.decisions, [corrected]);
+
+      const source = page.locator('#prompt-textarea');
+      const draft = 'Source draft stays in the original provider chat.';
+      await source.fill(draft);
+      const transfer = await settings();
+      await transfer.getByLabel('Run action').selectOption('fresh-history');
+      const historyFrame = page.waitForEvent('framenavigated', {
+        predicate: (frame) => frame.url().includes('/history-retrieval-dialog.html#')
+      });
+      page.once('dialog', (dialog) => dialog.accept());
+      await transfer.getByRole('button', { name: 'Review & run' }).press('Enter');
+      const history = await historyFrame;
+      const artifact = await reviewHistoricalCommand(history);
+      const sections = ['Pinned context:', 'Compacted context (', 'Quoted historical evidence', 'Retained history ('];
+      let afterSection = -1;
+      for (const section of sections) {
+        const index = artifact.indexOf(section);
+        assert.ok(index > afterSection, `Incorrect position of ${section}`);
+        afterSection = index;
+      }
+      const memory = artifact.slice(artifact.indexOf(sections[1]), artifact.indexOf(sections[2]));
+      assert.ok(memory.includes(corrected));
+      assert.ok(!memory.includes(obsolete));
+      assert.ok(artifact.includes(unresolved));
+      assert.equal(artifact.split(note).length - 1, 1);
+      assert.equal(artifact.split(duplicate).length - 1, 1);
+      assert.doesNotMatch(artifact, /Keep corrected decisions/);
+      const continuation = await apiJson(baseUrl, childPath + '/export');
+      assert.ok(!continuation.text.includes(HISTORICAL_COMMAND));
+      assert.ok(planner.estimateTokens(artifact) <= budget);
+      reportContext('multi-batch', {
+        archive: await apiJson(baseUrl, childPath + '/export?scope=archive'),
+        artifact,
+        continuation,
+        requests: [...initialRequests, ...secondRequests],
+        reserve: 3000
+      });
+
+      const [fresh] = await Promise.all([
+        context.waitForEvent('page', { timeout: 10_000 }).catch(async (error) => {
+          const status = await page.locator('.local-chat-fresh-status, #local-chat-save-toast').allTextContents();
+          throw new Error(`Historical continuation did not open. ${status.join(' ')}`, { cause: error });
+        }),
+        history.getByRole('button', { name: 'Continue', exact: true }).click()
+      ]);
+      const freshFailures = monitorBrowserFailures(fresh);
+      await waitForFreshReview(fresh, page, freshFailures, 30_000);
+      const composer = fresh.locator('#prompt-textarea');
+      assert.equal(await composer.inputValue(), artifact);
+      assert.equal(await fresh.locator('[data-message-author-role]').count(), 0);
+      assert.equal(page.url(), PROVIDER_URL);
+      assert.equal(await source.inputValue(), draft);
+      const beforeSend = messages.length;
+      const instruction = 'Propose a reconnect test for the partial event.';
+      await composer.fill(`${artifact}\n\n${instruction}`);
+      await fresh.locator('#send-button').click();
+      const saved = await pollUntil(
+        () => apiJson(baseUrl, parentPath),
+        (archive) => archive.messages.length >= beforeSend + 2,
+        { label: 'approved continuation autosave' }
+      );
+      assert.deepEqual(saved.messages.slice(0, beforeSend), messages);
+      assert.deepEqual(
+        saved.messages.slice(beforeSend).map(({ sender, text }) => [sender, text]),
+        [
+          ['me', instruction],
+          ['bot', `Continuation response for: ${instruction}`]
+        ]
+      );
+      messages.push(...saved.messages.slice(beforeSend));
+      await assertPair();
+      assert.deepEqual(await requests(), [...initialRequests, ...secondRequests]);
+      assert.deepEqual(freshFailures, []);
+      await fresh.close();
+
+      const nextLoad = await context.newPage();
+      await nextLoad.goto('https://chatgpt.com/?temporary-chat=true');
+      await nextLoad.getByRole('button', { name: 'Load past conversations' }).click();
+      const loadDialog = nextLoad.locator('#local-chat-load-past-modal');
+      const historyOption = loadDialog.getByLabel('Find historical evidence before loading');
+      assert.equal(await historyOption.isChecked(), false);
+      await loadDialog.locator(`[data-local-chat-session-id="${legacy.id}"]`).click();
+      await nextLoad.locator('[data-local-chat-pin-preview]').waitFor({ state: 'attached' });
+      await nextLoad.keyboard.press('Tab');
+      await nextLoad.keyboard.press('Enter');
+      await loadDialog.waitFor({ state: 'detached' });
+      const nextText = await nextLoad.locator('#prompt-textarea').inputValue();
+      assert.equal(nextText, (await apiJson(baseUrl, childPath + '/export')).text);
+      assert.ok(!nextText.includes(HISTORICAL_COMMAND));
+      assert.ok(!nextText.includes(focus));
+      assert.equal(await nextLoad.locator('[data-message-author-role]').count(), 0);
+      await nextLoad.close();
+      await page.bringToFront();
+
+      // Mutate a planned prefix only after the provider has received it, while the reply is held.
+      await source.fill('');
+      await page.locator('[data-local-sidebar-dismiss-compaction]').click();
+      await page.evaluate(() => window.__localChatE2E.setMode('hold'));
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.getByRole('button', { name: 'Rebuild from original archive' }).click();
+      await waitForRequests(initialRequests.length + secondRequests.length + 1);
+      const firstMessage = messages[0];
+      messages[0] = await send(
+        parentPath + '/messages/' + firstMessage.id,
+        { text: `Edited source.\n${HISTORICAL_COMMAND}` },
+        'PATCH'
+      );
+      const invalidated = await apiJson(baseUrl, childPath);
+      assert.ok(invalidated.compaction.invalidatedAt);
+      const replanNotice = page.waitForEvent('dialog');
+      page.once('dialog', (dialog) => dialog.dismiss());
+      await page.evaluate(() => window.__localChatE2E.releaseHandoff());
+      assert.match((await replanNotice).message(), /The archive changed. A new plan is ready/);
+      await waitForCompactionPhase(page, 'cancelled');
+      assert.equal((await requests()).length, initialRequests.length + secondRequests.length + 1);
+      assert.deepEqual(await apiJson(baseUrl, childPath), invalidated);
+      assert.deepEqual((await apiJson(baseUrl, parentPath)).messages, messages);
+      assert.deepEqual(failures, []);
+    });
+  }
+);
+
+test('short archives preserve both messages without a provider compaction request', { timeout: 20000 }, async () => {
+  await withCompactionFixture(async ({ context, baseUrl }) => {
+    const post = (url, body, method = 'POST') => apiJson(baseUrl, url, { method, body: JSON.stringify(body) });
+    const parent = await post('/api/sessions', { title: 'Short synthetic archive', aiName: 'ChatGPT' });
+    const endpoint = '/api/sessions/' + parent.id;
+    const question = await post(endpoint + '/messages', { sender: 'me', text: 'Should reconnect use the event ID?' });
+    const reply = await post(endpoint + '/messages', {
+      sender: 'bot',
+      text: 'Yes. Persist the last complete event ID.'
+    });
+    await post('/api/active-session', { sessionId: parent.id }, 'PUT');
+    const provider = await context.newPage();
+    await provider.goto(PROVIDER_URL);
+    await provider.locator('[data-local-sidebar-compact]').click();
+    await waitForCompactionPhase(provider, 'complete');
+    assert.match(await provider.locator('[data-local-compaction-phase]').textContent(), /nothing was sent/i);
+    await assertNoCompactedChild(baseUrl, parent.id);
+    assert.deepEqual((await apiJson(baseUrl, endpoint)).messages, [question, reply]);
+    const sent = await provider.evaluate(() => window.__localChatE2E.handoffRequests());
+    assert.deepEqual(sent, []);
+    const continuation = await apiJson(baseUrl, endpoint + '/export');
+    reportContext('short', {
+      archive: await apiJson(baseUrl, endpoint + '/export?scope=archive'),
+      artifact: continuation.text,
+      continuation,
+      requests: sent,
+      reserve: 0
+    });
+  });
+});
