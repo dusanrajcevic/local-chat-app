@@ -1,5 +1,6 @@
 const {
   MAX_REQUEST_TOKENS,
+  AUTOMATIC_RESPONSE_FRAMING_TOKENS,
   resolvePreferences,
   normalizeProviderBudget
 } = require('../../../browser-extension/compaction-preferences');
@@ -16,7 +17,8 @@ const {
 } = require('./compaction-state');
 const { CHECKPOINT_LIMIT, RETENTION_NOTICE } = require('./compaction-checkpoints');
 const { createCompactionPlan } = require('./compaction-plan-store');
-const { planCompaction } = require('./compaction-planner');
+const { planCompaction, estimateTokens } = require('./compaction-planner');
+const { buildCompactionPromptV2 } = require('../../../browser-extension/compaction-prompt-v2');
 const { assertActiveSession } = require('../storage/state-store');
 const {
   validateCompactionBatch,
@@ -40,6 +42,61 @@ function compactionPlanningOptions(preferences, budget) {
   } catch (error) {
     throw appError(400, error.message);
   }
+}
+
+const FOLLOW_UP_REQUEST_ID = `handoff:req:${'0'.repeat(36)}`;
+const AUTOMATIC_CAPACITY_WARNING = {
+  code: 'automatic_capacity',
+  message: 'Estimated provider space cannot fit the full automatic Compact run.',
+  suggestion: 'Review a manual plan or use Load past conversations in a fresh provider chat.'
+};
+
+function planAutomaticCompaction(messages, { requestId, settings, boundary, observed, budget }) {
+  const framing = AUTOMATIC_RESPONSE_FRAMING_TOKENS;
+  const remaining = budget - observed;
+  const inputTokenLimit = Math.min(remaining, MAX_REQUEST_TOKENS) - framing;
+  const config = {
+    retainTokens: settings.retainTokens,
+    summaryTargetTokens: settings.summaryTargetTokens,
+    inputTokenLimit: Math.max(1, inputTokenLimit)
+  };
+  const result = planCompaction(messages, { requestId, settings, boundary, config });
+  const insufficient = () => ({
+    ...result,
+    status: 'noop',
+    reason: AUTOMATIC_CAPACITY_WARNING.code,
+    warning: AUTOMATIC_CAPACITY_WARNING,
+    batch: null,
+    automaticCapacity: null
+  });
+  if (result.status !== 'ready') return result.warning ? insufficient() : result;
+  const firstTokens = result.estimates.promptTokens + result.estimates.outputTargetTokens + framing;
+  const following = messages.slice(result.batch.endNumber, result.retainedRange.startIndex);
+  let followUpTokens = 0;
+  if (following.length) {
+    // An accepted memory is at most summaryTargetTokens in compact JSON. The
+    // request serializer can expand each byte to six bytes when escaping <>&.
+    const followUpPrompt = buildCompactionPromptV2({
+      requestId: FOLLOW_UP_REQUEST_ID,
+      settings,
+      previousMemory: null,
+      messages: following,
+      summaryTargetTokens: settings.summaryTargetTokens
+    });
+    followUpTokens =
+      estimateTokens(followUpPrompt) + 6 * settings.summaryTargetTokens + settings.summaryTargetTokens + framing;
+  }
+  if (firstTokens + followUpTokens > remaining || followUpTokens > MAX_REQUEST_TOKENS) {
+    return insufficient();
+  }
+  return {
+    ...result,
+    automaticCapacity: {
+      requestCount: followUpTokens ? 2 : 1,
+      totalTokens: firstTokens + followUpTokens,
+      followUpTokens
+    }
+  };
 }
 
 function cloneMessages(messages) {
@@ -84,11 +141,20 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
 
     const planning = compactionPlanningOptions(options.preferences, options.providerBudget);
     const requestId = options.requestId ?? `handoff:req:${randomUUID()}`;
-    const result = planCompaction(messages, {
-      requestId,
-      ...planning,
-      boundary
-    });
+    const result =
+      options.automaticObservedTokens === undefined
+        ? planCompaction(messages, { requestId, ...planning, boundary })
+        : planAutomaticCompaction(messages, {
+            requestId,
+            settings: planning.settings,
+            boundary,
+            observed: options.automaticObservedTokens,
+            budget: planning.providerBudget
+          });
+    if (result.automaticCapacity) {
+      planning.automaticCapacity = result.automaticCapacity;
+      planning.config.inputTokenLimit = result.estimates.inputTokenLimit;
+    }
 
     const workingContext = measureWorkingContext(child?.id === sessionId ? child : parent, parent);
     const beforeTokens = workingContext.estimatedTokens;
@@ -106,7 +172,9 @@ async function createCompactionPlanForSession(sessionId, options = {}) {
       continuationBudget,
       start: result.batch?.startIndex + 1 || null,
       end: result.status === 'ready' ? result.retainedRange.startIndex : null,
-      requestCount: result.batch ? Math.ceil(result.estimates.eligibleMessages / result.batch.messages.length) : 0
+      requestCount:
+        result.automaticCapacity?.requestCount ??
+        (result.batch ? Math.ceil(result.estimates.eligibleMessages / result.batch.messages.length) : 0)
     };
     if (options.previewOnly) {
       return {
@@ -210,7 +278,8 @@ function readyBatch(plan, result) {
     summaryTargetTokens: plan.summaryTargetTokens,
     settings: plan.planning?.settings,
     providerBudget: plan.planning?.providerBudget,
-    rebuildRequired: plan.rebuildRequired
+    rebuildRequired: plan.rebuildRequired,
+    ...(plan.planning?.automaticCapacity ? { automaticCapacity: plan.planning.automaticCapacity } : {})
   };
 }
 
@@ -220,6 +289,7 @@ async function checkAutomaticCompactionBatch(sessionId, request) {
     const plan = await validateCompactionBatch(pair, request, { preflight: true });
     await assertActiveSession(sessionId);
     if (plan.activeSessionId !== sessionId) throw appError(409, 'The planned session changed.');
+    if (!plan.planning?.automaticCapacity) throw appError(409, 'An automatic provider capacity plan is required.');
     return { ok: true };
   });
 }
@@ -251,6 +321,16 @@ async function nextCompactionBatch(sessionId, request) {
       });
     }
 
+    const automaticCapacity = plan.planning.automaticCapacity;
+    if (
+      automaticCapacity &&
+      (batch.endNumber !== plan.coverageEnd ||
+        result.estimates.promptTokens + result.estimates.outputTargetTokens + AUTOMATIC_RESPONSE_FRAMING_TOKENS >
+          automaticCapacity.followUpTokens)
+    ) {
+      throw appError(409, AUTOMATIC_CAPACITY_WARNING.message, { code: AUTOMATIC_CAPACITY_WARNING.code });
+    }
+
     // Stage only the boundary and the new request. The validated memory travels
     // straight back in the next prompt input and never touches the live child.
     plan.snapshot = createCompactionSnapshot({
@@ -267,6 +347,7 @@ async function nextCompactionBatch(sessionId, request) {
 
 module.exports = {
   compactionPlanningOptions,
+  planAutomaticCompaction,
   createCompactionPlanForSession,
   checkAutomaticCompactionBatch,
   nextCompactionBatch

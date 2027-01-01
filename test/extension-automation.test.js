@@ -8,6 +8,7 @@ function fixture() {
   let now = 1000;
   let stored;
   let next = 0;
+  let failWrite = false;
   const scope = { key: 'chatgpt:thread:parent', conversation: 'chatgpt:thread', parent: 'parent', sessionId: 'parent' };
   const tab = { tabId: 1, documentId: 'doc1' };
   const other = { tabId: 2, documentId: 'doc2' };
@@ -15,6 +16,7 @@ function fixture() {
     createCoordinator({
       read: async () => structuredClone(stored),
       write: async (data) => {
+        if (failWrite) throw new Error('Synthetic storage failure');
         stored = structuredClone(data);
       },
       now: () => now,
@@ -40,6 +42,9 @@ function fixture() {
     sample,
     advance: (ms) => {
       now += ms;
+    },
+    setWriteFailure: (value) => {
+      failWrite = value;
     },
     corrupt: (value) => {
       stored = value;
@@ -150,4 +155,45 @@ test('a manual lease consumes a racing crossing without postponing an automatic 
   assert.equal((await worker.handle('observe', scope, tab, { sample: sample(4, 100) })).runId, undefined);
   await worker.handle('finish', scope, other, { runId: manual.runId, outcome: 'complete' });
   assert.equal((await worker.handle('observe', scope, tab, { sample: sample(6, 110) })).runId, undefined);
+});
+
+test('A to B to A settings invalidate affected consent across restarts without disturbing other scopes', async () => {
+  const { create, scope, tab, other, sample } = fixture();
+  const independent = { ...scope, key: 'claude:thread:parent', conversation: 'claude:thread' };
+  const consent = { config: 'window:threshold', baselineDigest: '2' };
+  let worker = create();
+  for (const target of [scope, independent]) {
+    await worker.handle('observe', target, tab, { sample: sample(2, 80) });
+    await worker.handle('enable', target, tab, consent);
+  }
+  await worker.changeSettings(
+    async () => (key) => (key === scope.key ? 'changed' : consent.config),
+    async () => {}
+  );
+  worker = create();
+  await worker.changeSettings(
+    async () => () => consent.config,
+    async () => {}
+  );
+  assert.equal((await worker.handle('status', independent, other)).enabled, true);
+  assert.equal((await worker.handle('status', scope, other)).enabled, false);
+  await worker.handle('observe', scope, other, { sample: sample(4, 90) });
+  assert.equal((await worker.handle('observe', scope, tab, { sample: sample(6, 110) })).runId, undefined);
+  await worker.handle('enable', scope, tab, { ...consent, baselineDigest: '6' });
+  assert.equal((await worker.handle('observe', scope, tab, { sample: sample(8, 120) })).runId, undefined);
+});
+
+test('a failed Disable write still blocks permits in the running worker until the user saves Disable again', async () => {
+  const { create, scope, tab, other, sample, setWriteFailure } = fixture();
+  const worker = create();
+  await worker.handle('observe', scope, tab, { sample: sample(2, 90) });
+  await worker.handle('enable', scope, tab, { config: 'window:threshold', baselineDigest: '2' });
+  const { runId } = await worker.handle('observe', scope, tab, { sample: sample(4, 105) });
+  setWriteFailure(true);
+  await assert.rejects(worker.handle('disable', scope, other), /storage failure/);
+  assert.equal((await worker.handle('dispatch', scope, tab, { runId, batch: 1, automatic: true })).ok, false);
+  assert.equal((await worker.handle('status', scope, tab)).status, 'disable-failed');
+  setWriteFailure(false);
+  await worker.handle('disable', scope, other);
+  assert.equal((await create().handle('status', scope, tab)).enabled, false);
 });

@@ -615,6 +615,7 @@ if (typeof module !== 'undefined' && module.exports) {
       freshChatController.isRunning() ||
       composerController.isLoadInProgress() ||
       Boolean(document.getElementById(LOAD_PAST_MODAL_ID)) ||
+      Boolean(document.getElementById('local-chat-context-settings-modal')) ||
       Boolean(document.getElementById('local-chat-compaction-preferences-modal')),
     autosaveEnabled: isAutoSendEnabled,
     saveInProgress: autosaveController.hasSaveInProgress,
@@ -671,9 +672,8 @@ if (typeof module !== 'undefined' && module.exports) {
   window.addEventListener('popstate', () => automationController.cancel());
   window.navigation?.addEventListener('currententrychange', () => automationController.cancel());
   chrome.runtime.onMessage.addListener((message) => {
-    if (message?.type === 'LOCAL_CHAT_AUTOMATION_DISABLED') automationController.disabled(message.payload?.key);
+    if (message?.type === 'LOCAL_CHAT_AUTOMATION_REVOKED') automationController.disabled(message.payload?.keys);
     if (['LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED', 'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED'].includes(message?.type)) {
-      automationController.cancel(false);
       void automationController.settings().catch(() => {});
     }
   });

@@ -280,22 +280,25 @@ async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
   await page.close();
 }
 
-async function exerciseAutomaticCompact(context, worker, baseUrl, { cancel = false } = {}) {
+async function exerciseAutomaticCompact(context, worker, baseUrl, { cancel = false, late = false } = {}) {
   const parent = await createSourceSession(baseUrl, 'Automatic compact fixture');
   const pin = 'Synthetic private pin excluded from the automatic provider request.';
   await apiJson(baseUrl, `/api/sessions/${parent.id}/pinned-memory`, {
     method: 'POST',
     body: JSON.stringify({ action: 'create', text: pin, revision: 0 })
   });
-  await worker.evaluate(() =>
-    chrome.storage.local.set({
-      localChatCompactionPreferences: { version: 1, preset: 'balanced' },
-      localChatContextSettings: {
-        version: 1,
-        thresholds: { suggestPercent: 15, warnPercent: 85, reservePercent: 15 },
-        providers: { chatgpt: { window: 60000, models: {}, activeModel: '' } }
-      }
-    })
+  await worker.evaluate(
+    (late) =>
+      chrome.storage.local.set({
+        localChatCompactionPreferences: { version: 1, preset: 'balanced' },
+        localChatContextSettings: {
+          version: 1,
+          thresholds: { suggestPercent: 70, warnPercent: 85, reservePercent: 15 },
+          ...(late ? { automationPercent: 70 } : {}),
+          providers: { chatgpt: { window: late ? 32000 : 60000, models: {}, activeModel: '' } }
+        }
+      }),
+    late
   );
   const page = await context.newPage();
   const failures = monitorBrowserFailures(page);
@@ -332,14 +335,23 @@ async function exerciseAutomaticCompact(context, worker, baseUrl, { cancel = fal
   await page.getByRole('button', { name: 'Compaction settings' }).click();
   const dialog = (await frameReady).getByRole('dialog', { name: 'Compaction settings' });
   await dialog.locator('summary').filter({ hasText: 'Automatic Compact' }).click();
+  await dialog.getByText(new RegExp(`The trigger is ${late ? 70 : 35}%`)).waitFor();
   await dialog.getByRole('button', { name: 'Enable automatic Compact', exact: true }).click();
   await dialog.getByText('Enabled for this conversation.', { exact: true }).waitFor();
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 
   const before = context.pages().length;
-  await input.fill('Second verified exchange. ' + 'Synthetic project notes. '.repeat(800));
+  await input.fill('Second verified exchange. ' + 'Synthetic project notes. '.repeat(late ? 1840 : 1740));
   await page.locator('#send-button').click();
   const automationStatus = page.locator('[data-local-sidebar-automation] [role="status"]');
+  if (late) {
+    await automationStatus.filter({ hasText: /Estimated provider space cannot fit the full run/ }).waitFor();
+    assert.equal(await page.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
+    await assertNoCompactedChild(baseUrl, parent.id);
+    assert.deepEqual(failures, []);
+    await page.close();
+    return;
+  }
   await automationStatus.filter({ hasText: /^Automatic Compact to ChatGPT in 10 seconds/ }).waitFor();
   assert.equal(await page.locator('[data-local-sidebar-automation-cancel]:not([hidden])').isVisible(), true);
   assert.equal(await page.evaluate(() => window.__localChatE2E.lastHandoffRequest()), '');
@@ -858,6 +870,16 @@ test(
   async () => {
     await withCompactionFixture(({ context, serviceWorker, baseUrl }) =>
       exerciseAutomaticCompact(context, serviceWorker, baseUrl, { cancel: true })
+    );
+  }
+);
+
+test(
+  'a 70 percent crossing with inadequate remaining context pauses before any provider request',
+  { timeout: 45000 },
+  async () => {
+    await withCompactionFixture(({ context, serviceWorker, baseUrl }) =>
+      exerciseAutomaticCompact(context, serviceWorker, baseUrl, { late: true })
     );
   }
 );

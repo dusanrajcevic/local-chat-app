@@ -20,6 +20,7 @@
     }
     return true;
   }
+  const DEFAULT_AUTOMATION_PERCENT = 35;
   const DEFAULT_THRESHOLDS = Object.freeze({
     suggestPercent: 70,
     warnPercent: 85,
@@ -134,7 +135,22 @@
         providers[providerKey] = normalizeProviderConfig(value, providerKey);
       }
     }
-    return { version: SETTINGS_VERSION, thresholds, providers };
+    if (
+      input.automationPercent !== undefined &&
+      (!Number.isInteger(input.automationPercent) || input.automationPercent < 1 || input.automationPercent > 99)
+    ) {
+      throw new RangeError('Automatic Compact threshold must be a whole number between 1 and 99.');
+    }
+    return {
+      version: SETTINGS_VERSION,
+      thresholds,
+      providers,
+      ...(input.automationPercent !== undefined ? { automationPercent: input.automationPercent } : {})
+    };
+  }
+
+  function getAutomationPercent(settings) {
+    return settings?.automationPercent ?? DEFAULT_AUTOMATION_PERCENT;
   }
 
   function tryNormalizeContextSettings(input) {
@@ -510,6 +526,7 @@
     formatCompactTokens,
     formatEstimatedTokens,
     normalizeContextSettings,
+    getAutomationPercent,
     normalizeObservedRecord,
     parseStoredContextSettings,
     resolveContextWindow,

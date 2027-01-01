@@ -1784,6 +1784,8 @@
               <input id="localChatContextReservePercent" class="local-chat-modal-input" type="number" min="0" max="50" step="1" inputmode="numeric" value="${settings.thresholds.reservePercent}" />
             </div>
           </div>
+          <label for="localChatAutomationPercent">Automatic Compact at % (requires opt-in)</label>
+          <input id="localChatAutomationPercent" class="local-chat-modal-input" type="number" min="1" max="99" step="1" inputmode="numeric" value="${LocalChatContextMeter.getAutomationPercent(settings)}" />
           <div class="local-chat-modal-error" data-local-chat-context-settings-error role="alert"></div>
           <div class="local-chat-modal-actions">
             <button type="button" class="local-chat-modal-button" data-local-chat-dialog-cancel>Cancel</button>
@@ -1835,6 +1837,7 @@
               warnPercent: readOptionalNumber('localChatContextWarnPercent'),
               reservePercent: readOptionalNumber('localChatContextReservePercent')
             };
+            next.automationPercent = readOptionalNumber('localChatAutomationPercent') ?? undefined;
             const validated = LocalChatContextMeter.normalizeContextSettings(next);
             const response = await contextBackgroundMessage('SET_LOCAL_CHAT_CONTEXT_SETTINGS', {
               settings: validated
@@ -1908,11 +1911,24 @@
               : 'Automatic Compact · Compacting',
         paused: 'Automatic Compact paused. Review this conversation and use manual Compact to recover.',
         cancelled: 'Automatic Compact cancelled before sending.',
+        'disable-failed': 'Automatic Compact stopped in this tab. Retry Disable to save it across tabs.',
         complete: 'Automatic Compact completed. Local memory saved.'
       };
       let label =
         state.enabled || (state.status === 'paused' && state.pausedAutomatic) ? labels[state.status] || '' : '';
-      if (state.enabled && state.currentConfig !== state.config && !running && state.status !== 'paused') {
+      if (state.settingsChanged && !state.enabled)
+        label = 'Automatic Compact is off. Review changed settings to enable it again.';
+      if (state.status === 'disable-failed') label = labels[state.status];
+      if (state.pauseReason === 'automatic_capacity' && state.status === 'paused' && !state.settingsChanged) {
+        label =
+          'Automatic Compact paused. Estimated provider space cannot fit the full run. Review a manual plan or use Load past in a fresh chat.';
+      }
+      if (
+        state.enabled &&
+        state.currentConfig !== state.config &&
+        !running &&
+        !['paused', 'disable-failed'].includes(state.status)
+      ) {
         label = 'Automatic Compact paused. Review updated defaults in Compaction settings.';
       }
       if (countdown) {
@@ -1927,7 +1943,8 @@
       if (announcement.textContent !== label) announcement.textContent = label;
       mount.querySelector('[data-automation-seconds]').textContent = countdown ? `${state.seconds}s` : '';
       mount.querySelector('[data-local-sidebar-automation-cancel]').hidden = !running || !state.runId;
-      mount.querySelector('[data-local-sidebar-automation-disable]').hidden = !state.enabled;
+      mount.querySelector('[data-local-sidebar-automation-disable]').hidden =
+        !state.enabled && state.status !== 'disable-failed';
     }
 
     function focusRestorePlan(element) {
@@ -2832,7 +2849,7 @@
           Promise.resolve(automationSettings('disable'))
             .then((result) => {
               if (!result?.ok)
-                showToast('Could not disable automatic Compact. Open Compaction settings and retry.', true);
+                showToast(result?.error || 'Could not save Disable. Retry from Compaction settings.', true);
             })
             .catch(() => showToast('Could not disable automatic Compact.', true));
         return;

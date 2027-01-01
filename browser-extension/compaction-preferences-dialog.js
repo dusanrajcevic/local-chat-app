@@ -98,8 +98,12 @@
       const disable = find('[data-action="automation-disable"]');
       const recover = find('[data-action="automation-recover"]');
       automationConfig = state?.currentConfig;
-      enable.hidden = !state?.ok || !automationConfig || (state.enabled && state.config === automationConfig);
-      disable.hidden = !state?.enabled;
+      enable.hidden =
+        !state?.ok ||
+        !automationConfig ||
+        state.status === 'disable-failed' ||
+        (state.enabled && state.config === automationConfig);
+      disable.hidden = !state?.enabled && state?.status !== 'disable-failed';
       recover.hidden = !state?.enabled || state.status !== 'paused';
       if (!state?.ok) {
         disclosure.textContent = 'Open an identifiable provider conversation with an active Local Chat session.';
@@ -112,16 +116,20 @@
         (automationConfig
           ? `The trigger is ${state.threshold}% of the configured window. Saved preset: ${shared.PRESETS[preset.preset].label}, ${preset.summaryTargetTokens} summary tokens and ${preset.retainTokens} recent tokens. `
           : 'Set a provider or model window in Context settings to enable. ') +
-        'A run can make multiple requests and consume provider usage or rate limits. Cancel during the 10-second sidebar countdown or disable here or in the sidebar. A dispatched request cannot be recalled.';
+        'A run can make up to two requests if both fit alongside the existing chat. Requests can consume provider usage or rate limits. Cancel during the 10-second sidebar countdown or disable here or in the sidebar. A dispatched request cannot be recalled.';
       label.textContent =
-        state.status === 'paused'
-          ? 'Paused. Review the provider chat and local memory. Resume watching to allow a future crossing.' +
-            (state.dispatched ? ' A request may already be in the provider chat.' : '')
-          : state.enabled
-            ? state.config === automationConfig
-              ? 'Enabled for this conversation.'
-              : 'Settings changed. Review and enable again.'
-            : 'Off';
+        state.status === 'disable-failed'
+          ? 'Automatic Compact stopped in this tab. Retry Disable to save it across tabs.'
+          : state.status === 'paused'
+            ? 'Paused. Review the provider chat and local memory. Resume watching to allow a future crossing.' +
+              (state.dispatched ? ' A request may already be in the provider chat.' : '')
+            : state.enabled
+              ? state.config === automationConfig
+                ? 'Enabled for this conversation.'
+                : 'Settings changed. Review and enable again.'
+              : state.settingsChanged
+                ? 'Off. Review changed settings and enable again.'
+                : 'Off';
     }
 
     function clearPreview() {
@@ -144,7 +152,8 @@
           if (!event.isTrusted) return;
           saving = true;
           const response = await send(command, { config: automationConfig });
-          if (!response?.ok) throw new Error('Could not update automatic Compact for this conversation.');
+          if (!response?.ok)
+            throw new Error(response?.error || 'Could not update automatic Compact for this conversation.');
           await refreshAutomation();
           return;
         }

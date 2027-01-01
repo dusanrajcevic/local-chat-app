@@ -10,6 +10,7 @@
   const MAX_SUMMARY_TOKENS = 4000;
   const MAX_RETAIN_TOKENS = 16000;
   const MAX_REQUEST_TOKENS = 128000;
+  const AUTOMATIC_RESPONSE_FRAMING_TOKENS = 256;
   const DEFAULTS = { summaryTargetTokens: 3000, retainTokens: 8000 };
 
   function preset(label, description, values = {}, priority = '') {
@@ -140,6 +141,7 @@
     MAX_SUMMARY_TOKENS,
     MAX_RETAIN_TOKENS,
     MAX_REQUEST_TOKENS,
+    AUTOMATIC_RESPONSE_FRAMING_TOKENS,
     normalizeFocus,
     normalizePreferences,
     resolvePreferences,

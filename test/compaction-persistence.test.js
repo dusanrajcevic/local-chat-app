@@ -1859,7 +1859,14 @@ test('automatic preflight requires the active session and exact newest saved exc
   const { parent, messages } = await createLongParent('Automatic preflight fixture', 12);
   await json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId: parent.id }) });
   const requestId = 'compact:req:auto-preflight';
-  const { data: ready } = await plan(parent.id, { requestId, providerKey: 'chatgpt', requireActive: true });
+  const { data: ready } = await plan(parent.id, {
+    requestId,
+    providerKey: 'chatgpt',
+    requireActive: true,
+    preferences: { preset: 'balanced' },
+    providerBudget: 50000,
+    automaticObservedTokens: 12000
+  });
   assert.equal(ready.status, 'ready');
   const body = {
     planId: ready.planId,
@@ -1882,4 +1889,44 @@ test('automatic preflight requires the active session and exact newest saved exc
   await addApiMessage(parent.id, 'Append after preflight');
   assert.equal((await check()).res.status, 409);
   assert.equal((await json(`/api/sessions/${parent.id}`)).data.compactedSessionId, null);
+});
+
+test('a pre-budgeted two-batch automatic plan validates and commits through the existing V2 API', async () => {
+  const parent = await createParent('Automatic two-batch fixture');
+  for (let i = 0; i < 32; i++) {
+    await addApiMessage(parent.id, i + ' ' + 'Synthetic context. '.repeat(900), { sender: i % 2 ? 'bot' : 'me' });
+  }
+  await json('/api/active-session', { method: 'PUT', body: JSON.stringify({ sessionId: parent.id }) });
+  const requestId = 'compact:req:automatic-two-batch';
+  const { data: first } = await plan(parent.id, {
+    requestId,
+    providerKey: 'chatgpt',
+    requireActive: true,
+    preferences: { preset: 'balanced' },
+    providerBudget: 170000,
+    automaticObservedTokens: 10000
+  });
+  assert.equal(first.status, 'ready');
+  assert.equal(first.automaticCapacity.requestCount, 2);
+  assert.ok(first.automaticCapacity.totalTokens <= 160000);
+  const { data: next, res } = await json(`/api/sessions/${parent.id}/compaction/next`, {
+    method: 'POST',
+    body: JSON.stringify({
+      requestId,
+      planId: first.planId,
+      providerKey: 'chatgpt',
+      memory: memoryFor('First validated automatic batch')
+    })
+  });
+  assert.equal(res.status, 200);
+  assert.equal(next.nextBatch.endNumber, first.coverageEnd);
+  assert.deepEqual(next.automaticCapacity, first.automaticCapacity);
+  assert.equal((await json(`/api/sessions/${parent.id}`)).data.compactedSessionId, null);
+  const committed = await commit(next, next.requestId, memoryFor('Both automatic batches committed'), {
+    sessionId: parent.id
+  });
+  assert.equal(committed.res.status, 201);
+  const child = await json(`/api/sessions/${committed.data.id}`);
+  assert.equal(child.data.compaction.sourceMessageCount, first.coverageEnd);
+  assert.equal(child.data.messages.length, 32 - first.coverageEnd);
 });

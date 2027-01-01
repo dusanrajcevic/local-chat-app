@@ -516,6 +516,7 @@ async function planLocalChatCompaction(payload = {}, advance = false) {
     rebuildFromParent,
     preferences,
     providerBudget,
+    automaticObservedTokens,
     previewOnly
   } = payload;
   if (!sessionId || !providerKey || !requestId) throw new Error('Missing compaction plan inputs.');
@@ -534,6 +535,7 @@ async function planLocalChatCompaction(payload = {}, advance = false) {
               requireActive: true,
               preferences,
               providerBudget,
+              automaticObservedTokens,
               previewOnly,
               ...(rebuildFromParent === true ? { rebuildFromParent } : {})
             })
@@ -591,7 +593,7 @@ function assertKnownSettingsKeys(value, allowedKeys, label) {
 }
 
 function validateContextSettingsForStorage(raw) {
-  assertKnownSettingsKeys(raw, ['version', 'thresholds', 'providers'], 'settings');
+  assertKnownSettingsKeys(raw, ['version', 'thresholds', 'providers', 'automationPercent'], 'settings');
   if (raw.thresholds !== undefined) {
     assertKnownSettingsKeys(raw.thresholds, ['suggestPercent', 'warnPercent', 'reservePercent'], 'threshold');
   }
@@ -646,7 +648,7 @@ async function setLocalChatContextSettings(payload = {}, sender = {}) {
   await initializeStorageSecurity();
   const senderTabId = registerContextSettingsTab(sender);
   const settings = validateContextSettingsForStorage(payload.settings);
-  await chrome.storage.local.set({ [CONTEXT_SETTINGS_STORAGE_KEY]: settings });
+  await saveAutomationSettings({ [CONTEXT_SETTINGS_STORAGE_KEY]: settings });
   await broadcastContextSettings(settings, senderTabId);
   return { ok: true, settings };
 }
@@ -661,7 +663,7 @@ async function getCompactionPreferences(sender = {}) {
 async function setCompactionPreferences(payload, sender) {
   await initializeStorageSecurity();
   const preferences = compactionPreferences.normalizePreferences(payload.preferences);
-  await chrome.storage.local.set({ [COMPACTION_PREFERENCES_KEY]: { version: 1, ...preferences } });
+  await saveAutomationSettings({ [COMPACTION_PREFERENCES_KEY]: { version: 1, ...preferences } });
   await broadcastContextSettings(
     preferences,
     registerContextSettingsTab(sender),
@@ -680,7 +682,63 @@ const automation = automationModule.createCoordinator({
   write: (data) => chrome.storage.local.set({ [AUTOMATION_STORAGE_KEY]: data })
 });
 
+function automationConfigFor(basis, rawSettings, preferences) {
+  const settings = contextMeter.parseStoredContextSettings(rawSettings);
+  const { window, model } = contextMeter.resolveContextWindow(settings, basis?.providerKey, basis?.model);
+  const threshold = contextMeter.getAutomationPercent(settings);
+  const { reservePercent } = settings.thresholds;
+  return {
+    window,
+    threshold,
+    budget: window ? Math.floor((window * (100 - reservePercent)) / 100) : null,
+    config: window ? JSON.stringify([window, model, threshold, reservePercent, preferences]) : ''
+  };
+}
+
+async function broadcastAutomationRevocation(keys) {
+  if (!keys.length || !chrome.tabs?.query || !chrome.tabs?.sendMessage) return;
+  const tabs = await chrome.tabs.query({}).catch(() => []);
+  await Promise.allSettled(
+    tabs.map((tab) =>
+      chrome.tabs.sendMessage(tab.id, {
+        type: 'LOCAL_CHAT_AUTOMATION_REVOKED',
+        payload: { keys }
+      })
+    )
+  );
+}
+
+async function saveAutomationSettings(changes) {
+  if (!chrome.storage.local.setAccessLevel) return chrome.storage.local.set(changes);
+  const revoked = await automation.changeSettings(
+    async () => {
+      const values = {
+        ...(await chrome.storage.local.get([CONTEXT_SETTINGS_STORAGE_KEY, COMPACTION_PREFERENCES_KEY])),
+        ...changes
+      };
+      const preferences = compactionPreferences.parseStoredPreferences(values[COMPACTION_PREFERENCES_KEY]);
+      return (_key, basis) => automationConfigFor(basis, values[CONTEXT_SETTINGS_STORAGE_KEY], preferences).config;
+    },
+    () => chrome.storage.local.set(changes)
+  );
+  await broadcastAutomationRevocation(revoked);
+}
+
+const AUTOMATION_TAB_COMMANDS = new Set([
+  'status',
+  'enable',
+  'disable',
+  'recover',
+  'manual',
+  'observe',
+  'renew',
+  'dispatch',
+  'commit',
+  'finish'
+]);
+
 async function automationMessage(command, payload, sender) {
+  if (!AUTOMATION_TAB_COMMANDS.has(command)) throw new Error('Unknown automation command.');
   const tabId = tabIdFromSender(sender);
   const documentId = sender.documentId;
   if (tabId === null || sender.frameId !== 0 || !documentId || !sender.url)
@@ -712,14 +770,17 @@ async function automationMessage(command, payload, sender) {
   if (command === 'manual' || command === 'finish' || (['renew', 'dispatch'].includes(command) && !payload.automatic))
     return { ...(await automation.handle(command, scope, owner, payload)), parent, key: scope.key };
   if (!concrete || identity.key !== payload.identity) throw new Error('Open the matching provider conversation.');
+  if (command === 'disable') {
+    const result = await automation.handle(command, scope, owner);
+    await broadcastAutomationRevocation([scope.key]);
+    return { ...result, parent, key: scope.key };
+  }
 
   const { settings } = await getLocalChatContextSettings({}, sender);
   const { preferences } = await getCompactionPreferences(sender);
-  const { window, model } = contextMeter.resolveContextWindow(settings, identity.providerKey, payload.model);
-  const { suggestPercent, reservePercent } = settings.thresholds;
-  const config = window ? JSON.stringify([window, model, suggestPercent, reservePercent, preferences]) : '';
-  const limit = window ? Math.ceil((window * suggestPercent) / 100) : null;
-  const budget = window ? Math.floor((window * (100 - reservePercent)) / 100) : null;
+  const basis = { providerKey: identity.providerKey, model: typeof payload.model === 'string' ? payload.model : '' };
+  const { window, config, threshold, budget } = automationConfigFor(basis, settings, preferences);
+  const limit = window ? Math.ceil((window * threshold) / 100) : null;
   const automatic = ['enable', 'observe', 'dispatch', 'renew', 'commit'].includes(command);
   const focused = async () =>
     (await chrome.tabs.query({ active: true, lastFocusedWindow: true })).some((tab) => tab.id === tabId);
@@ -732,47 +793,30 @@ async function automationMessage(command, payload, sender) {
   ) {
     throw new Error('The automatic compaction plan changed.');
   }
+  async function resolveConfig() {
+    const current = await getLocalChatContextSettings({}, sender);
+    const saved = await getCompactionPreferences(sender);
+    return automationConfigFor(basis, current.settings, saved.preferences).config;
+  }
+
   const result = await automation.handle(command, scope, owner, {
     ...payload,
     config,
+    basis,
+    resolveConfig,
     eligible: payload.eligible === true && Boolean(window) && (command !== 'observe' || (await focused())),
     ...(command === 'observe'
       ? { sample: { ...payload.sample, config, limit: limit ?? Number.MAX_SAFE_INTEGER } }
       : {}),
-    ...(['dispatch', 'commit'].includes(command)
-      ? {
-          validate: async () => {
-            const current = await getLocalChatContextSettings({}, sender);
-            const saved = await getCompactionPreferences(sender);
-            const resolved = contextMeter.resolveContextWindow(current.settings, identity.providerKey, payload.model);
-            const signature = JSON.stringify([
-              resolved.window,
-              resolved.model,
-              current.settings.thresholds.suggestPercent,
-              current.settings.thresholds.reservePercent,
-              saved.preferences
-            ]);
-            return signature === config && (await focused());
-          }
-        }
+    ...(['dispatch', 'commit', 'renew'].includes(command)
+      ? { validate: async () => (await resolveConfig()) === config && (await focused()) }
       : {})
   });
-  if (command === 'disable') {
-    const tabs = await chrome.tabs.query({});
-    await Promise.allSettled(
-      tabs.map((tab) =>
-        chrome.tabs.sendMessage(tab.id, {
-          type: 'LOCAL_CHAT_AUTOMATION_DISABLED',
-          payload: { key: scope.key }
-        })
-      )
-    );
-  }
   return {
     ...result,
     currentConfig: config,
     budget,
-    threshold: suggestPercent,
+    threshold,
     window,
     preferences,
     parent,

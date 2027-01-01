@@ -120,6 +120,22 @@ async function planSessionCompaction(sessionId, body = {}) {
   options.previewOnly = body.previewOnly;
   options.preferences = body.preferences;
   options.providerBudget = body.providerBudget;
+  if (body.automaticObservedTokens !== undefined) {
+    if (
+      !Number.isSafeInteger(body.automaticObservedTokens) ||
+      body.automaticObservedTokens < 1 ||
+      !Number.isSafeInteger(body.providerBudget) ||
+      body.preferences === undefined ||
+      !options.activeSessionId ||
+      options.rebuildFromParent
+    ) {
+      throw appError(
+        400,
+        'Automatic planning requires observed usage, a provider budget, saved preferences and the active session.'
+      );
+    }
+    options.automaticObservedTokens = body.automaticObservedTokens;
+  }
   return createCompactionPlanForSession(safeSessionId, options);
 }
 
@@ -136,7 +152,9 @@ async function checkSessionCompaction(sessionId, body) {
 
 async function advanceSessionCompaction(sessionId, body) {
   const safeSessionId = validateId(sessionId, SESSION_ID_PATTERN, 'Session ID');
-  if (['preferences', 'providerBudget', 'previewOnly'].some((key) => Object.hasOwn(body, key))) {
+  if (
+    ['preferences', 'providerBudget', 'previewOnly', 'automaticObservedTokens'].some((key) => Object.hasOwn(body, key))
+  ) {
     throw appError(400, 'Compaction settings are fixed for this plan. Start a new plan to change them.');
   }
   const request = normalizeCompactionRequest(body);

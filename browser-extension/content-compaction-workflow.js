@@ -296,7 +296,11 @@
         expected.before = new Set(messageContainers());
         if (deadline !== undefined && Date.now() >= deadline) throw new Error('The provider dispatch permit expired.');
         clicked = true;
-        sendButton.click();
+        try {
+          sendButton.click();
+        } finally {
+          run.automatic?.markDispatched?.();
+        }
       } finally {
         run.automatic?.trackUndo(null);
         if (!clicked) undo?.();
@@ -387,12 +391,13 @@
         providerKey,
         requestId,
         ...(run.settings ? { preferences: run.settings, providerBudget: run.providerBudget } : {}),
-        ...(run.rebuild ? { rebuildFromParent: true } : {})
+        ...(run.rebuild ? { rebuildFromParent: true } : {}),
+        ...(run.automatic?.observedTokens ? { automaticObservedTokens: run.automatic.observedTokens } : {})
       });
       checkRun(run);
       validatePlan(plan, expected, run);
       if (plan.status === 'noop') {
-        if (plan.warning) throw new Error(plan.warning.message);
+        if (plan.warning) throw Object.assign(new Error(plan.warning.message), { code: plan.warning.code });
         const detail = 'No older exchanges are eligible. Nothing was sent.';
         await releaseManualLease(run, 'complete');
         setState('complete', { ...expected, detail });
@@ -418,7 +423,8 @@
       if (run.rebuild && (start !== 0 || plan.previousMemory !== null)) {
         throw new Error('The rebuild plan must start at the first archive message with empty memory.');
       }
-      const estimate = Math.ceil((plan.coverageEnd - start) / plan.nextBatch.messages.length);
+      const estimate =
+        plan.automaticCapacity?.requestCount ?? Math.ceil((plan.coverageEnd - start) / plan.nextBatch.messages.length);
       const preview = run.settings ? preferences.describePreview(plan, providerInfo().name, run.sessionTitle) : '';
       if (run.automatic) {
         setState('countdown', expected);

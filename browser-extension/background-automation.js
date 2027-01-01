@@ -31,7 +31,7 @@
 
   function consentConfig(record) {
     const consent = record?.consent;
-    return consent?.version === 1 &&
+    return consent?.version === 2 &&
       consent.enabled === true &&
       Number.isSafeInteger(consent.at) &&
       consent.at > 0 &&
@@ -43,8 +43,14 @@
 
   function createCoordinator({ read, write, now = Date.now, newId = () => crypto.randomUUID() }) {
     let queue = Promise.resolve();
+    const pendingDisables = new Set();
+
+    function changeSettings(loadConfig, save) {
+      return handle('change-settings', null, null, { loadConfig, save });
+    }
 
     function handle(command, scope, owner, input = {}) {
+      if (command === 'disable') pendingDisables.add(scope.key);
       const operation = queue.then(async () => {
         const stored = await read();
         const data =
@@ -58,7 +64,7 @@
           throw new Error('Compaction coordination metadata is invalid.');
         }
         let changed = false;
-        function expire(status) {
+        function expire(status, dispatched = Boolean(data.lease?.batch), pauseReason = null) {
           const lease = data.lease;
           if (!lease) return;
           const record = data.records[lease.key];
@@ -67,7 +73,8 @@
               ...(record && typeof record === 'object' ? record : {}),
               status,
               pausedAutomatic: Boolean(lease.automatic),
-              dispatched: Boolean(lease.batch),
+              dispatched,
+              pauseReason,
               conversation: lease.conversation
             };
           }
@@ -75,6 +82,33 @@
           changed = true;
         }
         if (data.lease && data.lease.expiresAt <= now()) expire('paused');
+        function invalidate(key, record) {
+          record.consent = null;
+          record.armed = false;
+          record.settingsChanged = true;
+          if (data.lease?.key === key && data.lease.automatic) {
+            data.lease.revoked = true;
+            record.status = data.lease.batch ? 'paused' : 'cancelled';
+          } else if (record.status !== 'paused') {
+            record.status = 'off';
+          }
+          changed = true;
+        }
+        if (command === 'change-settings') {
+          const resolveConfig = await input.loadConfig();
+          const revokedKeys = [];
+          for (const [key, record] of Object.entries(data.records)) {
+            const config = consentConfig(record);
+            if (config && resolveConfig(key, record.consent.basis) !== config) {
+              invalidate(key, record);
+              revokedKeys.push(key);
+            }
+          }
+          // A settings write can fail after revocation. Old consent stays revoked.
+          if (changed) await write(data);
+          await input.save();
+          return revokedKeys;
+        }
         if (command === 'close') {
           if (data.lease?.tabId === owner.tabId) expire('paused');
           if (changed) await write(data);
@@ -82,7 +116,13 @@
         }
         const entry = Object.hasOwn(data.records, scope.key) ? data.records[scope.key] : null;
         const record = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
-        const enabled = consentConfig(record) !== null;
+        const suppliedConfig = input.sample?.config ?? input.config;
+        const currentConfig = input.resolveConfig ? await input.resolveConfig() : suppliedConfig;
+        const originalConfig = consentConfig(record);
+        if (originalConfig && typeof currentConfig === 'string' && currentConfig !== originalConfig) {
+          invalidate(scope.key, record);
+        }
+        const enabled = consentConfig(record) !== null && !pendingDisables.has(scope.key);
         const lease = data.lease;
         const owns =
           lease &&
@@ -114,12 +154,18 @@
 
         switch (command) {
           case 'enable':
-            if (typeof input.config !== 'string' || !input.config || (lease && lease.key === scope.key)) {
+            if (
+              !input.config ||
+              currentConfig !== input.config ||
+              pendingDisables.has(scope.key) ||
+              (lease && lease.key === scope.key)
+            ) {
               result.ok = false;
               break;
             }
             update({
-              consent: { version: 1, enabled: true, config: input.config, at: now() },
+              consent: { version: 2, enabled: true, config: input.config, at: now(), basis: input.basis },
+              settingsChanged: false,
               status: record.status === 'paused' ? 'paused' : 'waiting',
               armed:
                 validSample(record.sample) &&
@@ -129,7 +175,7 @@
             });
             break;
           case 'disable':
-            update({ consent: null });
+            update({ consent: null, settingsChanged: false, armed: false });
             if (lease?.automatic && lease.key === scope.key) {
               lease.revoked = true;
               update({ status: lease.batch ? 'paused' : 'cancelled', dispatched: Boolean(lease.batch) });
@@ -146,7 +192,7 @@
           case 'observe': {
             const sample = input.sample;
             const previous = record.sample;
-            if (!validSample(sample)) break;
+            if (!validSample(sample) || currentConfig !== sample.config) break;
             if (previous?.digest === sample.digest && previous.count === sample.count) break;
             const continued =
               validSample(previous) &&
@@ -198,6 +244,10 @@
               result.ok = false;
               break;
             }
+            if (lease.automatic && pendingDisables.has(scope.key)) {
+              result.ok = false;
+              break;
+            }
             lease.expiresAt = now() + LEASE_MS;
             if (command === 'dispatch') {
               lease.batch = input.batch;
@@ -208,14 +258,18 @@
             break;
           case 'finish':
             if (!owns) result.ok = false;
-            else
+            else {
+              const dispatched = lease.automatic && input.dispatched === false ? false : Boolean(lease.batch);
               expire(
                 input.outcome === 'complete'
                   ? 'complete'
-                  : input.outcome === 'cancelled' && !lease.batch
+                  : input.outcome === 'cancelled' && !dispatched
                     ? 'cancelled'
-                    : 'paused'
+                    : 'paused',
+                dispatched,
+                input.pauseReason === 'automatic_capacity' ? input.pauseReason : null
               );
+            }
             break;
           case 'status':
             break;
@@ -223,20 +277,27 @@
             result.ok = false;
         }
         if (changed) await write(data);
+        if (command === 'disable') pendingDisables.delete(scope.key);
+        const awaitingDisable = pendingDisables.has(scope.key);
+        if (awaitingDisable && lease?.automatic && ['renew', 'commit', 'dispatch'].includes(command)) {
+          result = { ok: false };
+        }
         const updated = data.records[scope.key];
         return {
           ...result,
-          enabled: consentConfig(updated) !== null,
+          enabled: !awaitingDisable && consentConfig(updated) !== null,
           config: consentConfig(updated),
-          status: updated?.status || 'off',
+          status: awaitingDisable ? 'disable-failed' : updated?.status || 'off',
           dispatched: Boolean(updated?.dispatched),
-          pausedAutomatic: Boolean(updated?.pausedAutomatic)
+          pausedAutomatic: Boolean(updated?.pausedAutomatic),
+          settingsChanged: Boolean(updated?.settingsChanged),
+          pauseReason: updated?.pauseReason ?? null
         };
       });
       queue = operation.catch(() => {});
       return operation;
     }
-    return { handle };
+    return { handle, changeSettings };
   }
 
   return { createCoordinator, LEASE_MS };

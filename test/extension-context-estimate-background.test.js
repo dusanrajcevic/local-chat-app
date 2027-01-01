@@ -11,6 +11,8 @@ function createStorageArea(initial = {}) {
       async get(keys) {
         if (keys === undefined || keys === null) return { ...data };
         if (typeof keys === 'string') return data[keys] === undefined ? {} : { [keys]: data[keys] };
+        if (Array.isArray(keys))
+          return Object.fromEntries(keys.filter((key) => key in data).map((key) => [key, data[key]]));
         const result = { ...keys };
         for (const key of Object.keys(keys)) {
           if (data[key] !== undefined) result[key] = data[key];
@@ -284,4 +286,90 @@ test('compaction defaults are explicit and private to extension-local storage', 
   );
   await background.setCompactionPreferences({ preferences: { preset: 'balanced' } }, {});
   assert.deepEqual(local.data[key], { version: 1, preset: 'balanced' });
+});
+
+test('protected settings writes revoke only changed automatic scopes, even when values return to A', async () => {
+  const { local } = installChromeStorage();
+  const revoked = [];
+  chrome.tabs = {
+    query: async () => [{ id: 1 }, { id: 2 }],
+    async sendMessage(tabId, message) {
+      if (message.type === 'LOCAL_CHAT_AUTOMATION_REVOKED') revoked.push([tabId, message.payload.keys]);
+    }
+  };
+  const sessionId = 'chat_1700000000000_77777777';
+  global.fetch = async (url) => {
+    assert.equal(new URL(url).pathname, '/api/active-session');
+    return jsonResponse({ sessionId, session: { id: sessionId, kind: 'normal' } });
+  };
+  const settings = {
+    automationPercent: 35,
+    thresholds: { suggestPercent: 70, warnPercent: 85, reservePercent: 15 },
+    providers: { chatgpt: { window: 32000, models: { m: 60000 }, activeModel: '' }, claude: { window: 128000 } }
+  };
+  const send = async (provider, command, fields = {}) => {
+    const chatgpt = provider === 'chatgpt';
+    const page = chatgpt ? 'https://chatgpt.com/c/chat' : 'https://claude.ai/chat/chat';
+    const sender = { tab: { id: chatgpt ? 1 : 2 }, documentId: provider, frameId: 0, url: page };
+    return new Promise((resolve) =>
+      background.handleRuntimeMessage(
+        {
+          type: 'LOCAL_CHAT_AUTOMATION',
+          command,
+          payload: { page, sessionId, identity: `${provider}:conversation:chat`, ...fields }
+        },
+        sender,
+        resolve
+      )
+    );
+  };
+  await background.setLocalChatContextSettings({ settings });
+  async function enable(provider, fields) {
+    const { currentConfig } = await send(provider, 'status', fields);
+    assert.equal((await send(provider, 'enable', { ...fields, config: currentConfig })).enabled, true);
+  }
+  await enable('chatgpt');
+  await enable('claude');
+  await background.setLocalChatContextSettings({
+    settings: { ...settings, thresholds: { ...settings.thresholds, suggestPercent: 65 } }
+  });
+  assert.equal((await send('chatgpt', 'status')).enabled, true);
+  assert.equal(revoked.length, 0);
+  for (const mutation of [
+    { ...settings, providers: { ...settings.providers, chatgpt: { window: 64000, models: { m: 60000 } } } },
+    {
+      ...settings,
+      providers: { ...settings.providers, chatgpt: { window: 32000, models: { m: 60000 }, activeModel: 'm' } }
+    }
+  ]) {
+    await background.setLocalChatContextSettings({ settings: mutation }, { tab: { id: 2 } });
+    await background.setLocalChatContextSettings({ settings });
+    assert.equal((await send('chatgpt', 'status')).enabled, false);
+    assert.equal((await send('claude', 'status')).enabled, true);
+    await enable('chatgpt');
+  }
+  await enable('chatgpt', { model: 'm' });
+  await background.setLocalChatContextSettings({
+    settings: { ...settings, providers: { ...settings.providers, chatgpt: { window: 32000, models: { m: 64000 } } } }
+  });
+  await background.setLocalChatContextSettings({ settings });
+  assert.equal((await send('chatgpt', 'status', { model: 'm' })).enabled, false);
+  assert.equal((await send('claude', 'status')).enabled, true);
+  for (const mutation of [
+    { ...settings, automationPercent: 30 },
+    { ...settings, thresholds: { ...settings.thresholds, reservePercent: 10 } }
+  ]) {
+    await enable('chatgpt');
+    await enable('claude');
+    await background.setLocalChatContextSettings({ settings: mutation });
+    await background.setLocalChatContextSettings({ settings });
+    assert.equal((await send('chatgpt', 'status')).enabled, false);
+    assert.equal((await send('claude', 'status')).enabled, false);
+  }
+  await enable('chatgpt');
+  await background.setCompactionPreferences({ preferences: { preset: 'research' } });
+  await background.setCompactionPreferences({ preferences: { preset: 'balanced' } });
+  assert.equal((await send('chatgpt', 'status')).enabled, false);
+  assert.ok(revoked.some(([tabId, keys]) => tabId === 2 && keys.some((key) => key.includes('chatgpt'))));
+  assert.ok(Object.values(local.data.localChatCompactionAutomation.records).every((record) => !record.consent));
 });

@@ -5,6 +5,11 @@
 })(globalThis, function automationContent() {
   'use strict';
 
+  const preferences =
+    typeof module !== 'undefined' && module.exports
+      ? require('./compaction-preferences')
+      : globalThis.LocalChatCompactionPreferences;
+  const { AUTOMATIC_RESPONSE_FRAMING_TOKENS } = preferences;
   const COUNTDOWN_MS = 10000;
   const RENEW_MS = 4000;
   const encoder = new TextEncoder();
@@ -23,6 +28,7 @@
     let pending = null;
     let activationRevision = 0;
     let refreshRevision = 0;
+    const disableRequests = new Map();
 
     function scope() {
       const identity = deps.identity();
@@ -63,10 +69,23 @@
       return view.scope && isSameScope(view.scope) ? view : {};
     }
 
+    function scopeKey(current) {
+      return JSON.stringify([current.identity, current.parent]);
+    }
+
     async function settings(command = 'status', details = {}) {
       const current = scope();
       if (!current || !['conversation', 'temporary'].includes(deps.identity()?.kind)) return { ok: false };
       const revision = ++refreshRevision;
+      const key = scopeKey(current);
+      if (command === 'disable') {
+        if (disableRequests.get(key) === 'pending') return { ok: false, error: 'Disable is already being saved.' };
+        disableRequests.set(key, 'pending');
+        activationRevision++;
+        if (pending && scopeKey(pending.scope) === key) cancel();
+      } else if (command === 'enable' && disableRequests.has(key)) {
+        return { ok: false, error: 'Finish disabling automatic Compact before enabling it again.' };
+      }
       if (command === 'enable') {
         const observed = readTurns();
         if (observed) {
@@ -74,7 +93,22 @@
           if (!isSameScope(current)) return { ok: false };
         }
       }
-      const result = await request(command, current, details);
+      let result;
+      try {
+        result = await request(command, current, details);
+      } catch (error) {
+        if (command !== 'disable') throw error;
+      }
+      if (command === 'disable') {
+        if (result?.ok) disableRequests.delete(key);
+        else disableRequests.set(key, 'failed');
+      }
+      if (disableRequests.get(key) === 'failed') {
+        const error = 'Automatic Compact stopped in this tab. Disable could not be saved across tabs. Retry Disable.';
+        if (!pending && isSameScope(current)) setView(current, { ...status(), status: 'disable-failed' });
+        if (command === 'disable') return { ok: false, error };
+        if (result?.ok) return { ...result, status: 'disable-failed' };
+      }
       if (revision === refreshRevision && result?.ok && !pending) setView(current, result);
       return result;
     }
@@ -152,14 +186,19 @@
       if (pending === run) pending = null;
       let result;
       try {
-        result = await request('finish', run.scope, { ...run.lease, outcome });
+        result = await request('finish', run.scope, {
+          ...run.lease,
+          outcome,
+          dispatched: Boolean(run.clicked),
+          pauseReason: run.pauseReason
+        });
       } catch {}
       if (!pending)
         setView(
           run.scope,
           result?.ok
             ? { ...run.lease, ...result, runId: undefined }
-            : { ...run.lease, status: 'paused', pausedAutomatic: true }
+            : { ...run.lease, status: 'paused', pausedAutomatic: true, pauseReason: run.pauseReason }
         );
       void settings().catch(() => {});
     }
@@ -192,7 +231,7 @@
       let eligible = false;
       try {
         checkLocal(run);
-        eligible = !deps.workflow().isRunning();
+        eligible = !disableRequests.has(scopeKey(current)) && !deps.workflow().isRunning();
       } catch {}
       const lease = await request('observe', current, {
         eligible,
@@ -209,7 +248,8 @@
       });
       if (!lease?.runId) return;
       run.lease = lease;
-      if (pending) return finish(run, 'cancelled');
+      if (pending || run.revision !== activationRevision || disableRequests.has(scopeKey(current)))
+        return finish(run, 'cancelled');
       pending = run;
       run.heartbeat = setInterval(() => {
         if (!pending || pending !== run || run.renewing) return;
@@ -227,10 +267,30 @@
       }, RENEW_MS);
 
       function checkCapacity(plan, prompt) {
-        const used = checkLocal(run, prompt);
+        const used = Math.max(checkLocal(run, prompt), run.usedFloor ?? 0);
         const estimate = Math.max(plan.estimates?.promptTokens ?? NaN, prompt ? tokensFor(prompt) : 0);
-        if (!Number.isFinite(estimate) || used + estimate + plan.summaryTargetTokens > lease.budget)
-          throw new Error('The provider window has insufficient estimated room for this request and its output.');
+        const capacity = plan.automaticCapacity;
+        const requestTokens = estimate + plan.summaryTargetTokens + AUTOMATIC_RESPONSE_FRAMING_TOKENS;
+        const futureTokens = run.batch ? 0 : capacity?.followUpTokens;
+        const bound = run.batch ? capacity?.followUpTokens : capacity?.totalTokens - futureTokens;
+        if (
+          !Number.isSafeInteger(requestTokens) ||
+          requestTokens <= 0 ||
+          !Number.isSafeInteger(lease.budget) ||
+          !Number.isSafeInteger(bound) ||
+          !Number.isSafeInteger(futureTokens) ||
+          futureTokens < 0 ||
+          requestTokens > bound ||
+          used + requestTokens + futureTokens > lease.budget
+        ) {
+          throw Object.assign(
+            new Error('The provider window has insufficient estimated room for the full compaction run.'),
+            {
+              code: 'automatic_capacity'
+            }
+          );
+        }
+        return used + requestTokens;
       }
 
       let outcome = 'paused';
@@ -240,6 +300,7 @@
           preferences: lease.preferences,
           automatic: {
             budget: lease.budget,
+            observedTokens: observed.tokens,
             parent: lease.parent,
             trackUndo(undo) {
               run.undo = undo;
@@ -287,11 +348,15 @@
                 throw new Error('Automatic compaction could not revalidate the plan or lease.');
               }
               if (command === 'dispatch') {
-                checkCapacity(plan, prompt);
+                run.nextUsedFloor = checkCapacity(plan, prompt);
                 run.batch++;
-                setView(current, { ...lease, status: 'running', dispatched: true });
               } else checkLocal(run);
               return result.deadline;
+            },
+            markDispatched() {
+              run.clicked = true;
+              run.usedFloor = run.nextUsedFloor;
+              setView(current, { ...lease, status: 'running', dispatched: true });
             },
             captureComposer() {
               run.composer = deps.checkComposer();
@@ -300,6 +365,9 @@
         });
         if (result?.ok && !result.noop) outcome = 'complete';
         else if (result?.cancelled && run.userCancelled) outcome = 'cancelled';
+      } catch (error) {
+        if (error.code === 'automatic_capacity') run.pauseReason = error.code;
+        throw error;
       } finally {
         await finish(run, outcome);
       }
@@ -319,8 +387,8 @@
       deps.workflow().cancelCompaction();
     }
 
-    function disabled(key) {
-      if (pending?.lease.key === key) cancel(true);
+    function disabled(keys) {
+      if (pending && (Array.isArray(keys) ? keys : [keys]).includes(pending.lease.key)) cancel();
       void settings().catch(() => {});
     }
 

@@ -58,11 +58,13 @@
       document.removeEventListener('keydown', cancelFromPage);
       channel.port1.close();
       channel.port2.close();
+      host.close?.();
       host.remove();
       window.removeEventListener('popstate', checkScope);
       window.removeEventListener('pagehide', close);
       window.navigation?.removeEventListener('currententrychange', checkScope);
-      (previousFocus?.isConnected ? previousFocus : focusFallback())?.focus();
+      // Sidebar refreshes can replace the opener while the dialog is active.
+      (focusFallback() || (previousFocus?.isConnected ? previousFocus : null))?.focus({ preventScroll: true });
     }
 
     function cancelFromPage(event) {
