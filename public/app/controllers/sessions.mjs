@@ -5,6 +5,7 @@ function createSessionController({
   modal,
   stateUtils,
   active,
+  win,
   refreshAll,
   alertUser,
   confirmUser,
@@ -13,11 +14,20 @@ function createSessionController({
   const getBotName = stateUtils.getBotName;
 
   async function openSession(sessionId, options = {}) {
-    const { markActive = true } = options;
+    const { markActive = true, inspectArchive = false } = options;
+    const session = await api(`/api/sessions/${sessionId}`);
+    if (inspectArchive && (session.trashed || session.kind !== 'normal'))
+      throw new Error('The original archive is unavailable.');
     if (state.currentSession?.id !== sessionId) state.nextSenderOverride = null;
-    state.currentSession = await api(`/api/sessions/${sessionId}`);
+    state.currentSession = session;
     if (markActive && !state.currentSession.trashed) await active.markActiveSession(sessionId);
-    active.rememberOpenSession(sessionId);
+    state.historySourceSessionId = inspectArchive ? sessionId : null;
+    if (!inspectArchive) {
+      if (new URLSearchParams(win?.location?.hash?.slice(1)).has('archive')) {
+        win.history.replaceState(null, '', win.location.pathname + win.location.search);
+      }
+      active.rememberOpenSession(sessionId);
+    }
     view.renderPinSelect();
     view.renderSessions();
     view.renderMessages();

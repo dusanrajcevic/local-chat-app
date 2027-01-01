@@ -301,7 +301,10 @@ function isCompactionProtocolContainer(container, sender = null, observedText) {
   if (container.closest?.('[data-local-chat-compaction-turn], [data-local-chat-compaction-pending-response]'))
     return true;
   const text = observedText ?? extractMessageTextFallback(container, sender || inferSender(container));
-  return isCompactionProtocolText(text);
+  return (
+    isCompactionProtocolText(text) ||
+    (sender !== 'bot' && globalThis.LocalChatFreshChatContent?.isHistoricalContinuation(text))
+  );
 }
 
 function sendExtensionRuntimeMessage(message) {
@@ -432,7 +435,9 @@ autosaveController = LocalChatContentAutosave.createAutosaveController({
   isCompactionProtocolContainer: (container, sender) =>
     isCompactionProtocolContainer(container, sender) || freshChatController?.isRestoredTurn(container, sender),
   freshComposerText: (input) => freshChatController?.freshComposerText(input),
-  captureFreshSubmission: (text, event) => freshChatController?.captureSubmission(text, event),
+  captureFreshSubmission: (text, event) =>
+    freshChatController?.captureSubmission(text, event) ||
+    (globalThis.LocalChatFreshChatContent?.isHistoricalContinuation(text) ? { skip: true } : null),
   takeFreshSubmission: () => freshChatController?.takeFreshSubmission(),
   captureAutomationScope: () => automationController?.capture(),
   onSavedExchange: (exchange) => automationController?.saved(exchange),
@@ -671,7 +676,11 @@ if (typeof module !== 'undefined' && module.exports) {
   window.addEventListener('pagehide', () => automationController.cancel());
   window.addEventListener('popstate', () => automationController.cancel());
   window.navigation?.addEventListener('currententrychange', () => automationController.cancel());
-  chrome.runtime.onMessage.addListener((message) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === 'FRESH_CHAT_VERIFY_HISTORICAL_SOURCE' && sender.id === chrome.runtime.id) {
+      freshChatController.verifyHistoricalSource(message.revision).then(sendResponse);
+      return true;
+    }
     if (message?.type === 'LOCAL_CHAT_AUTOMATION_REVOKED') automationController.disabled(message.payload?.keys);
     if (['LOCAL_CHAT_CONTEXT_SETTINGS_CHANGED', 'LOCAL_CHAT_COMPACTION_PREFERENCES_CHANGED'].includes(message?.type)) {
       void automationController.settings().catch(() => {});

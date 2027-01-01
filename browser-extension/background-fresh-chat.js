@@ -11,6 +11,8 @@
     tabs,
     getActive,
     getExport,
+    getHistory,
+    verifyHistoricalSource,
     activate,
     timeout = 30_000
   }) {
@@ -48,10 +50,21 @@
     async function prepare(payload, sender) {
       sourceDestination(sender);
       await checkActive(payload.expectedSessionId);
-      const result = await getExport(payload.sessionId, 'prepare');
+      preparations.delete(sender.tab.id);
+      const historical = payload.historical;
+      if (
+        historical &&
+        (historical.sessionId !== payload.sessionId ||
+          historical.activeSessionId !== payload.expectedSessionId ||
+          historical.transfer !== 'fresh')
+      )
+        throw new Error('The historical continuation scope changed.');
+      const result = historical
+        ? await getHistory({ ...historical, action: 'validate' }, sender)
+        : await getExport(payload.sessionId, 'prepare');
       await checkActive(payload.expectedSessionId);
-      if (result.context?.pinnedContextCount) {
-        if (!result.sourceSessionIds?.includes(payload.expectedSessionId)) {
+      if (historical || result.context?.pinnedContextCount) {
+        if (!historical && !result.sourceSessionIds?.includes(payload.expectedSessionId)) {
           throw new Error('Select the original or compacted conversation before transferring its pins.');
         }
         preparations.set(sender.tab.id, {
@@ -60,7 +73,8 @@
           sessionId: payload.sessionId,
           expectedSessionId: payload.expectedSessionId,
           revision: result.revision,
-          expires: Date.now() + timeout
+          expires: Date.now() + timeout,
+          historical
         });
       }
       const { revision, text, context } = result;
@@ -83,9 +97,14 @@
           prepared.revision !== revision ||
           prepared.expires < Date.now())
       )
-        throw new Error('The pinned continuation changed or expired. Review it again.');
+        throw new Error('The prepared continuation changed or expired. Review it again.');
       if (prepared) {
-        await getExport(sessionId, revision);
+        if (prepared.historical) {
+          await verifyHistoricalSource(sender, revision);
+          await getHistory({ ...prepared.historical, action: 'validate' }, sender);
+        } else {
+          await getExport(sessionId, revision);
+        }
         await checkActive(expectedSessionId);
       }
       const { id: tabId } = await tabs.create({ url: 'about:blank', active: true, windowId: sender.tab.windowId });
@@ -98,7 +117,11 @@
           destination,
           expectedSessionId,
           sourceTabId: sender.tab.id,
-          reviewedPins: Boolean(prepared)
+          reviewedPins: Boolean(prepared),
+          historical: prepared?.historical,
+          sourceSender: prepared?.historical ? sender : undefined,
+          sourceDocumentId: sender.documentId,
+          revision
         });
       });
       try {
@@ -107,6 +130,11 @@
         finish(tabId, 'Could not open a fresh provider chat.');
       }
       return outcome;
+    }
+
+    async function validateHistoricalTransfer(transfer) {
+      await verifyHistoricalSource(transfer.sourceSender, transfer.revision);
+      return getHistory({ ...transfer.historical, action: 'validate' }, transfer.sourceSender);
     }
 
     async function receive(type, sender) {
@@ -137,7 +165,9 @@
           if (!claim) return { ok: false };
           transfer.claim = claim;
           await checkActive(transfer.expectedSessionId);
-          const result = await getExport(claim.sessionId, claim.revision);
+          const result = transfer.historical
+            ? await validateHistoricalTransfer(transfer)
+            : await getExport(claim.sessionId, claim.revision);
           if (result.context?.pinnedContextCount && !transfer.reviewedPins) {
             throw new Error('Preview the pinned continuation before transferring it.');
           }
@@ -148,7 +178,9 @@
         if (!transfer.claim) return { ok: false };
         const { sessionId, revision } = transfer.claim;
         await checkActive(transfer.expectedSessionId);
-        const result = await getExport(sessionId, 'prepare');
+        const result = transfer.historical
+          ? await validateHistoricalTransfer(transfer)
+          : await getExport(sessionId, 'prepare');
         if (result.revision !== revision) throw new Error('The continuation changed. Prepare it again.');
         await checkActive(transfer.expectedSessionId);
         if (transfers.get(tabId) !== transfer) return { ok: false };
@@ -166,6 +198,20 @@
       }
     }
 
+    function abortSource(payload, sender) {
+      for (const [tabId, transfer] of transfers) {
+        if (
+          transfer.historical &&
+          transfer.sourceTabId === sender.tab?.id &&
+          transfer.sourceDocumentId === sender.documentId &&
+          sender.frameId === 0 &&
+          transfer.revision === payload?.revision
+        )
+          finish(tabId, 'The source provider conversation changed.');
+      }
+      return { ok: true };
+    }
+
     function close(tabId) {
       preparations.delete(tabId);
       finish(tabId, 'The fresh chat was closed.');
@@ -174,7 +220,7 @@
       }
     }
 
-    return { prepare, open, receive, close };
+    return { prepare, open, receive, close, abortSource };
   }
 
   return { createFreshChatBackground };

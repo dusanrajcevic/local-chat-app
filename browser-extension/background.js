@@ -967,6 +967,49 @@ async function getFreshChatExport(sessionId, handoff) {
   );
 }
 
+async function requestHistory(payload, sender) {
+  const url = new URL(sender.url);
+  const provider = automationProviders?.providerInfoForLocation(url)?.key;
+  if (
+    sender.frameId !== 0 ||
+    url.protocol !== 'https:' ||
+    sender.origin !== url.origin ||
+    !provider ||
+    !['load', 'fresh', 'copy'].includes(payload.transfer)
+  ) {
+    throw new Error('Historical retrieval is unavailable on this page.');
+  }
+  const { localAppUrl } = await getSettings();
+  const sessionId = encodeURIComponent(payload.sessionId);
+  const result = await fetchJson(`${localAppUrl}/api/sessions/${sessionId}/history-retrieval`, {
+    method: 'POST',
+    body: JSON.stringify({
+      ...payload,
+      provider,
+      browserScope: JSON.stringify([sender.tab?.id, sender.documentId, sender.url]).slice(0, 2048)
+    })
+  });
+  return { ok: true, ...result, expectedSessionId: payload.activeSessionId };
+}
+
+async function openHistorySource(payload, sender) {
+  const url = new URL(sender.url);
+  if (
+    sender.frameId !== 0 ||
+    sender.origin !== url.origin ||
+    !automationProviders?.providerInfoForLocation(url)?.key ||
+    !/^chat_\d+_[a-f0-9]{8}$/u.test(payload.parentSessionId) ||
+    !/^msg_\d+_[a-f0-9]{8}$/u.test(payload.messageId)
+  ) {
+    throw new Error('Original message is unavailable.');
+  }
+  const { localAppUrl } = await getSettings();
+  const destination = new URL(localAppUrl);
+  destination.hash = new URLSearchParams({ archive: payload.parentSessionId, message: payload.messageId }).toString();
+  await chrome.tabs.create({ url: destination.href });
+  return { ok: true };
+}
+
 const freshChat = globalThis.LocalChatFreshChatBackground?.createFreshChatBackground({
   registry: globalThis.LocalChatFreshChatHandoff?.createHandoffRegistry({
     isAllowedDestination: (url) => globalThis.LocalChatContentProviders.freshChatDestination(url) === url.href
@@ -975,11 +1018,25 @@ const freshChat = globalThis.LocalChatFreshChatBackground?.createFreshChatBackgr
   tabs: typeof chrome !== 'undefined' ? chrome.tabs : null,
   getActive: async () => getActiveSession((await getSettings()).localAppUrl),
   getExport: getFreshChatExport,
+  getHistory: requestHistory,
+  async verifyHistoricalSource(sender, revision) {
+    const result = await chrome.tabs.sendMessage(
+      sender.tab.id,
+      { type: 'FRESH_CHAT_VERIFY_HISTORICAL_SOURCE', revision },
+      { documentId: sender.documentId }
+    );
+    if (!result?.ok) throw new Error(result?.error || 'The source provider conversation changed.');
+  },
   activate: setActiveLocalChatSession
 });
 
 function handleRuntimeMessage(message, sender, sendResponse) {
   if (!message) return false;
+
+  if (freshChat && message.type === 'FRESH_CHAT_SOURCE_ABORT') {
+    sendResponse(freshChat.abortSource(message.payload, sender));
+    return false;
+  }
 
   if (
     freshChat &&
@@ -1176,6 +1233,14 @@ function handleRuntimeMessage(message, sender, sendResponse) {
   if (message.type === 'GET_LOCAL_CHAT_CONTEXT_ESTIMATE') {
     getLocalChatContextEstimate(message.payload || {})
       .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+
+  if (message.type === 'LOCAL_CHAT_HISTORY' || message.type === 'LOCAL_CHAT_HISTORY_SOURCE') {
+    const operation = message.type === 'LOCAL_CHAT_HISTORY' ? requestHistory : openHistorySource;
+    operation(message.payload || {}, sender)
+      .then(sendResponse)
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }

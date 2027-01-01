@@ -29,3 +29,5 @@ The destination verifies the export before insertion and checks the revision aga
 Verification passed with 187 focused extension tests, 496 Node tests, Playwright smoke, Chromium extension compaction E2E, and packaged Electron smoke. The Chromium fixture covers a new compaction, reuse of committed context, and the next saved exchange. Live provider navigation remains unverified.
 
 When the continuation includes persistent pins, show the exact continuation in the source tab before opening a fresh chat. Bind approval to the source document, destination provider, local session and exact export revision.
+
+[Spec 12](12-retrieval.md) extends the fresh-chat handoff and protected draft to explicitly reviewed historical excerpts even when the continuation contains zero pins.

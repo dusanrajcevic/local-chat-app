@@ -57,6 +57,7 @@ function createControllers({
     modal,
     stateUtils,
     active: activeController,
+    win,
     refreshAll,
     alertUser,
     confirmUser,
@@ -162,9 +163,9 @@ function createControllers({
     return true;
   }
 
-  async function boot() {
+  async function boot({ openInitialSession } = {}) {
     await refreshAll();
-    await activeController.restoreOpenSession();
+    if (!(await openInitialSession?.())) await activeController.restoreOpenSession();
     activeController.startExternalActiveSessionSync();
   }
 

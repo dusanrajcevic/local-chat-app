@@ -6,6 +6,8 @@ const { renderCompactionMemoryMarkdown, validateCompactionMemory } = require('./
 
 const CONTINUATION_ESTIMATOR_ID = 'utf8-bytes-divided-by-4-v1';
 const DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS = 128_000;
+const MAX_RETRIEVAL_TOKENS = 2_000;
+const HISTORY_EVIDENCE_HEADING = 'Quoted historical evidence (may have been corrected or superseded):';
 const CONTINUATION_CONTEXT_END = '===== END PREVIOUS CONVERSATION CONTEXT =====';
 const CONTINUATION_CONTEXT_PROMPT = [
   'Below is the context from a previous conversation. Please use it as background and continue from where we left off.',
@@ -228,6 +230,39 @@ function retrievedExcerptLines(items, botName, options) {
   return lines;
 }
 
+function historicalEvidenceLines(item, index) {
+  const date = item.createdAt || 'Unknown time';
+  return [
+    `[Historical excerpt ${index + 1}] ${item.sender === 'me' ? 'Me' : 'Assistant'} — ${date} · source ${item.id}`,
+    ...(item.omittedBefore ? ['[Earlier source text omitted]'] : []),
+    `> ${item.text.replace(/\r\n|[\r\n\u2028\u2029]/gu, '$&> ')}`,
+    ...(item.omittedAfter ? ['[Later source text omitted]'] : []),
+    ''
+  ];
+}
+
+function allocateHistoricalEvidence(items, base, budgetTokens) {
+  const header = [HISTORY_EVIDENCE_HEADING, ''];
+  const bytes = (lines) => Buffer.byteLength(lines.join('\n')) + 1;
+  const remaining = Math.min(MAX_RETRIEVAL_TOKENS * 4, budgetTokens * 4 - base.byteCount);
+  let used = bytes(header);
+  const lines = [];
+  const included = [];
+  const omitted = [];
+  for (const item of items) {
+    const next = historicalEvidenceLines(item, included.length);
+    if (omitted.length || used + bytes(next) > remaining) {
+      omitted.push(item.id);
+      continue;
+    }
+    used += bytes(next);
+    lines.push(...next);
+    included.push(item.id);
+  }
+  const additionalTokens = included.length ? Math.ceil((base.byteCount + used) / 4) - base.estimatedTokens : 0;
+  return { lines: included.length ? [...header, ...lines] : [], included, omitted, additionalTokens };
+}
+
 function validateParentRelationship(parent, session) {
   if (!parent || !Array.isArray(parent.messages)) {
     throw staleSummaryError(session, 'parent-missing');
@@ -379,10 +414,11 @@ function buildChatExport(session, inputOptions = {}) {
   let compactionVersion = null;
   let retainedMessages;
   const pinStart = bodyLines.length;
+  let evidenceStart;
 
   if (safeSession.kind === 'compacted') {
     const version = safeSession.compaction?.version === 2 ? 2 : 1;
-    const coverage = resolveCompactionCoverage(safeSession, options, version);
+    const coverage = options.verifiedCoverage ?? resolveCompactionCoverage(safeSession, options, version);
     compactionVersion = version;
     coveredMessageCount = coverage.coveredCount;
     retainedMessages = coverage.retainedMessages;
@@ -397,6 +433,7 @@ function buildChatExport(session, inputOptions = {}) {
       bodyLines.push(...retrievedExcerptLines(retrievedItems, botName, options));
     }
 
+    evidenceStart = bodyLines.length;
     if (version === 2) {
       bodyLines.push(retainedHistoryHeading(coveredMessageCount, retainedMessageCount), '');
     } else {
@@ -427,8 +464,19 @@ function buildChatExport(session, inputOptions = {}) {
   const pinLines = serializePinLines(pinnedItems, botName, retainedMessages, coveredMessageCount);
   bodyLines.splice(pinStart, 0, ...pinLines);
   const pinBytes = serializedPinBytes(pinLines);
-  const text = wrapChatExportForContinuation(bodyLines.join('\n').trim());
-  const measurement = measureSerializedContext(text, { budgetTokens });
+  let text = wrapChatExportForContinuation(bodyLines.join('\n').trim());
+  let measurement = measureSerializedContext(text, { budgetTokens });
+  let retrieval;
+  if (evidenceStart !== undefined && options.historicalEvidence?.length) {
+    const { lines, ...allocation } = allocateHistoricalEvidence(options.historicalEvidence, measurement, budgetTokens);
+    retrieval = allocation;
+    if (lines.length) {
+      sections.splice(sections.indexOf('validated-summary') + 1, 0, 'historical-evidence');
+      bodyLines.splice(evidenceStart + pinLines.length, 0, ...lines);
+      text = wrapChatExportForContinuation(bodyLines.join('\n').trim());
+      measurement = measureSerializedContext(text, { budgetTokens });
+    }
+  }
   return {
     text,
     context: {
@@ -446,7 +494,8 @@ function buildChatExport(session, inputOptions = {}) {
             remainingAfterPinsTokens: Math.max(0, budgetTokens - Math.ceil(pinBytes / 4))
           }
         : {}),
-      retrievedExcerptCount: retrievedItems.length,
+      retrievedExcerptCount: retrievedItems.length + (retrieval?.included.length || 0),
+      ...(retrieval ? { retrieval } : {}),
       sections,
       ...measurement
     }
@@ -480,6 +529,7 @@ function buildSessionExportResponse(session, fileDate, trashed = false, options 
           scope: undefined,
           includePins: false,
           pinnedContext: undefined,
+          historicalEvidence: undefined,
           parent: undefined,
           parentFileDate: undefined,
           parentTrashed: undefined
@@ -501,6 +551,7 @@ module.exports = {
   CONTINUATION_ESTIMATOR_ID,
   DEFAULT_CONTINUATION_CONTEXT_BUDGET_TOKENS,
   STALE_SUMMARY_MESSAGE,
+  resolveCompactionCoverage,
   buildChatExport,
   estimatePlannedContinuation,
   measureSerializedContext,

@@ -35,6 +35,7 @@
         "content-context-meter.js",
         "content-compaction-preferences.js",
         "content-sidebar.js",
+        "content-history-retrieval.js",
         "content-composer.js",
         "content-runtime.js",
         "content-compaction-workflow.js",
@@ -48,7 +49,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["compaction-preferences-dialog.html"],
+      "resources": ["compaction-preferences-dialog.html", "history-retrieval-dialog.html"],
       "matches": [
         "https://chatgpt.com/*",
         "https://chat.openai.com/*",

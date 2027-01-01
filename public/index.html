@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Local Chat App</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="/assets/history-retrieval.css" />
   </head>
   <body>
     <div id="appShell" class="app-shell">
@@ -74,6 +75,7 @@
             <button id="renameBotBtn" class="ghost-btn compact" disabled>Set AI name</button>
             <button id="renameSessionBtn" class="ghost-btn compact" disabled>Rename session</button>
             <button id="pinnedMemoryBtn" class="ghost-btn compact" hidden>Pinned memory</button>
+            <button id="historyRetrievalBtn" class="ghost-btn compact" hidden>Find historical evidence</button>
             <button id="checkpointHistoryBtn" class="ghost-btn compact" hidden>Memory history</button>
             <button id="copyChatBtn" class="ghost-btn compact" disabled>Copy entire chat</button>
             <label class="sr-only" for="pinSelect">Pin current session to folder</label>
@@ -219,6 +221,7 @@
 
     <div id="appStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
+    <dialog id="historyRetrievalDialog" class="history-retrieval" aria-label="Find historical evidence"></dialog>
     <dialog id="checkpointHistoryDialog" aria-labelledby="checkpointHistoryTitle">
       <h2 id="checkpointHistoryTitle">Memory history</h2>
       <p id="checkpointRetention"></p>
@@ -235,6 +238,7 @@
       <button id="closeCheckpointHistoryBtn" class="ghost-btn" type="button" autofocus>Close</button>
     </dialog>
 
+    <script src="/assets/history-retrieval-ui.js"></script>
     <script type="module" src="./app/main.mjs"></script>
     <dialog id="pinnedMemoryDialog" aria-labelledby="pinnedMemoryTitle">
       <header class="modal-header">

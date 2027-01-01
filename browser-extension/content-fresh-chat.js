@@ -9,6 +9,7 @@
   const CONTINUATION_HEADER =
     /^===== BEGIN PREVIOUS CONVERSATION CONTEXT =====\nChat title: [^\n]+\nAI name: [^\n]+\nCreated: [^\n]+\nLast updated: [^\n]+$/m;
   const CONTINUATION_END = '\n===== END PREVIOUS CONVERSATION CONTEXT =====\n';
+  const HISTORY_SECTION = /^Quoted historical evidence \(may have been corrected or superseded\):$/m;
   const PIN_SECTION = /^Pinned context:[ \t]*\r?\n[ \t]*\r?\n\[Pinned 1\]/m;
 
   function normalizeContinuationLayout(text) {
@@ -29,7 +30,15 @@
       pinLength = new TextDecoder().decode(bytes.subarray(0, pinnedByteCount)).replace(/\r\n?/g, '\n').length;
     }
     const normalizedPinStart = pinLength ? text.slice(0, pinStart).replace(/\r\n?/g, '\n').length : 0;
-    return { header, pinStart: normalizedPinStart, pinLength };
+    const evidence = text
+      .match(/^Quoted historical evidence \(may have been corrected or superseded\):[\s\S]*?^Retained history \(/m)?.[0]
+      .slice(0, -'Retained history ('.length);
+    return { header, pinStart: normalizedPinStart, pinLength, evidence };
+  }
+
+  function isHistoricalContinuation(text) {
+    const layout = normalizeContinuationLayout(text || '');
+    return HISTORY_SECTION.test(layout) && CONTINUATION_HEADER.test(layout) && `${layout}\n`.includes(CONTINUATION_END);
   }
 
   function createFreshChatController(deps) {
@@ -52,6 +61,7 @@
     let running = false;
     let retry = null;
     let status = null;
+    let sourceHistory = null;
 
     async function request(action, payload) {
       const result = await send({ type: `FRESH_CHAT_${action}`, payload });
@@ -72,7 +82,9 @@
       label.setAttribute('role', 'status');
       label.textContent = `${message} Use Load past conversations in an empty new chat.`;
       status.append(label);
-      const copySessionId = source && (retry?.sessionId || deps.activeSessionId());
+      const fallbackPage = location.href;
+      const fallbackSessionId = source ? deps.activeSessionId() : null;
+      const copySessionId = source && (retry?.sessionId || fallbackSessionId);
       if (copySessionId) {
         const copy = document.createElement('button');
         copy.type = 'button';
@@ -101,7 +113,35 @@
             showToast(error.message, true);
           }
         });
-        status.append(copy);
+        const copyWithHistory = document.createElement('button');
+        copyWithHistory.type = 'button';
+        copyWithHistory.textContent = 'Find history and copy';
+        copyWithHistory.addEventListener('click', async () => {
+          const checkCurrent = () => {
+            if (location.href !== fallbackPage || deps.activeSessionId() !== fallbackSessionId)
+              throw new Error('The source conversation or active local session changed.');
+          };
+          let review;
+          try {
+            checkCurrent();
+            review = await composer.reviewHistoricalContinuation({
+              sessionId: copySessionId,
+              activeSessionId: fallbackSessionId,
+              transfer: 'copy',
+              checkCurrent
+            });
+            if (!review) return;
+            const current = await review.validate();
+            checkCurrent();
+            await navigator.clipboard.writeText(current.text);
+            showToast('Continuation context copied.');
+          } catch (error) {
+            showToast(error.message, true);
+          } finally {
+            void review?.discard();
+          }
+        });
+        status.append(copy, copyWithHistory);
       }
       const dismiss = document.createElement('button');
       dismiss.type = 'button';
@@ -115,6 +155,8 @@
       if (running) return;
       running = true;
       const sourcePage = location.href;
+      let historical;
+      let stopWatching;
       try {
         if (!destinationFor(location)) throw new Error('This provider page does not support opening a fresh chat.');
         if (
@@ -140,18 +182,75 @@
         }
         removeStatus();
         const { sessionId, expectedSessionId } = retry;
-        const prepared = await request('PREPARE', { sessionId, expectedSessionId });
-        const { revision } = prepared;
-        if (prepared.context?.pinnedContextCount && !(await composer.previewPinnedContinuation(prepared))) return;
-        if (sourcePage !== location.href || expectedSessionId !== deps.activeSessionId()) {
-          throw new Error('The source conversation or active local session changed.');
+        const checkCurrent = () => {
+          if (sourcePage !== location.href || expectedSessionId !== deps.activeSessionId()) {
+            throw new Error('The source conversation or active local session changed.');
+          }
+        };
+        if (options.history) {
+          historical = await composer.reviewHistoricalContinuation({
+            sessionId,
+            activeSessionId: expectedSessionId,
+            transfer: 'fresh',
+            checkCurrent
+          });
+          if (!historical) return;
+          await historical.validate();
+          checkCurrent();
         }
+        const prepared = await request('PREPARE', {
+          sessionId,
+          expectedSessionId,
+          ...(historical ? { historical: historical.payload } : {})
+        });
+        const { revision } = prepared;
+        if (
+          !historical &&
+          prepared.context?.pinnedContextCount &&
+          !(await composer.previewPinnedContinuation(prepared))
+        )
+          return;
+        if (historical) {
+          sourceHistory = { revision, checkBudget: historical.checkBudget };
+          const abort = () => request('SOURCE_ABORT', { revision }).catch(() => {});
+          const verifyPage = () => {
+            try {
+              checkCurrent();
+            } catch {
+              abort();
+            }
+          };
+          const timer = setInterval(verifyPage, 200);
+          window.addEventListener('pagehide', abort, { once: true });
+          window.addEventListener('popstate', verifyPage);
+          window.navigation?.addEventListener('currententrychange', verifyPage);
+          stopWatching = () => {
+            clearInterval(timer);
+            window.removeEventListener('pagehide', abort);
+            window.removeEventListener('popstate', verifyPage);
+            window.navigation?.removeEventListener('currententrychange', verifyPage);
+          };
+        }
+        checkCurrent();
         await request('OPEN', { sessionId, expectedSessionId, revision });
         retry = null;
       } catch (error) {
         showFallback(error.message, true);
       } finally {
+        sourceHistory = null;
+        stopWatching?.();
+        void historical?.discard();
         running = false;
+      }
+    }
+
+    async function verifyHistoricalSource(revision) {
+      if (!sourceHistory || sourceHistory.revision !== revision) return { ok: false };
+      try {
+        await sourceHistory.checkBudget();
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: error.message };
       }
     }
 
@@ -191,7 +290,8 @@
           input,
           budgetTokens: result.context?.budgetTokens,
           allowBudgetAdjustment: false,
-          hasPins: Boolean(result.context?.pinnedContextCount),
+          historical: Boolean(result.context?.retrieval),
+          hasPins: Boolean(result.context?.pinnedContextCount || result.context?.retrievedExcerptCount),
           checkCurrent: () => {
             checkFreshPage();
             if (composer.freshComposerInput() !== input) throw new Error('The fresh composer changed.');
@@ -224,7 +324,7 @@
         ready: false,
         initialPage: location.href,
         previousTurns,
-        hasPins: Boolean(result.context?.pinnedContextCount),
+        hasPins: Boolean(result.context?.pinnedContextCount || result.context?.retrievedExcerptCount),
         identity: continuationIdentity(result.text, result.context?.pinnedContextByteCount),
         existingConversation
       };
@@ -244,7 +344,8 @@
       if (text.startsWith(context) && /\s/.test(text.charAt(context.length))) return true;
       if (submitted && text.startsWith(submitted) && /\s/.test(text.charAt(submitted.length))) return true;
 
-      const { header, pinStart, pinLength } = restored.identity;
+      const { header, pinStart, pinLength, evidence } = restored.identity;
+      if (evidence && normalizeContinuationLayout(raw).includes(normalizeContinuationLayout(evidence))) return true;
       if (!header) return false;
       const layout = `\n${normalizeContinuationLayout(raw)}\n`;
       const headerIndex = layout.indexOf(`\n${header}\n`);
@@ -388,6 +489,7 @@
     return {
       start,
       receive,
+      verifyHistoricalSource,
       trackInsertion,
       observeComposerInput,
       freshComposerText,
@@ -399,5 +501,5 @@
     };
   }
 
-  return { createFreshChatController };
+  return { createFreshChatController, isHistoricalContinuation };
 });

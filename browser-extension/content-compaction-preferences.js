@@ -106,7 +106,8 @@
               requestId,
               review: true,
               rebuild,
-              fresh: supportsFresh && data.fresh === true
+              fresh: supportsFresh && data.fresh === true,
+              ...(supportsFresh && data.fresh && data.history ? { history: true } : {})
             });
           }
 

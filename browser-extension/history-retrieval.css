@@ -1,0 +1,37 @@
+body.history-retrieval-frame {
+  color-scheme: light dark;
+  font: 1rem system-ui;
+}
+
+.history-retrieval {
+  width: min(42rem, 90vw);
+  max-height: 85vh;
+}
+
+.history-retrieval :is(pre, section) {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.history-retrieval pre {
+  max-height: 22rem;
+  background: Canvas;
+  color: CanvasText;
+  padding: 0.5rem;
+}
+
+.history-retrieval section {
+  max-height: 35vh;
+  white-space: normal;
+}
+
+.history-retrieval article {
+  border-block-start: 1px solid GrayText;
+  padding-block: 0.5rem;
+}
+
+.history-retrieval :is(button, input) {
+  max-width: 100%;
+  font: inherit;
+}

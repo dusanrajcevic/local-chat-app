@@ -21,7 +21,7 @@ Give an agent this prompt to execute one step.
 - [x] [09 — Add persistent pinned memory](09-pins.md)
 - [x] [10 — Add compaction presets and custom guidance](10-preferences.md)
 - [x] [11 — Offer opt-in automatic compaction](11-automation.md)
-- [ ] [12 — Retrieve relevant history on demand](12-retrieval.md)
+- [x] [12 — Retrieve relevant history on demand](12-retrieval.md)
 - [ ] [13 — Verify the complete upgrade](13-verification.md)
 
 Steps 01–06 deliver the core workflow. Step 07 adds estimates, step 08 adds recovery, steps 09–10 add user controls, and steps 11–12 add optional automation and retrieval. Step 13 tests the combined system. Do not enable unfinished behavior between steps.

@@ -339,6 +339,50 @@ for (const [name, url] of [
     assert.deepEqual(controller.captureSubmission('Private synthetic pin 🧪', click), { skip: true });
     assert.equal(click.defaultPrevented, true);
   });
+  test(`${name} protects restored historical excerpts without pins after a transient clear`, async (t) => {
+    const text = [
+      '===== BEGIN PREVIOUS CONVERSATION CONTEXT =====',
+      'Chat title: Fixture',
+      'AI name: Assistant',
+      'Created: 2020-01-01',
+      'Last updated: 2020-01-02',
+      'Quoted historical evidence (may have been corrected or superseded):',
+      '[Historical excerpt 1] Me',
+      '>     npm run verify -- --history-fixture',
+      'Retained history (2 source messages covered by compacted context; 0 retained):',
+      '===== END PREVIOUS CONVERSATION CONTEXT ====='
+    ].join('\n');
+    let active = 'child';
+    const { controller, addInput } = contentFixture(t, url, {
+      activeSessionId: () => active,
+      async send({ type }) {
+        return type === 'FRESH_CHAT_CLAIM'
+          ? { ok: true, text, session: { id: 'child' }, context: { retrievedExcerptCount: 1, retrieval: {} } }
+          : { ok: true };
+      }
+    });
+    const input = addInput();
+    await controller.receive();
+    assert.equal(input.value, text);
+    input.value = '';
+    controller.observeComposerInput(input);
+    input.value = text.replace('Retained history (2', 'Retained history (3');
+    controller.observeComposerInput(input);
+    active = 'different';
+    const attempt = new window.Event('click', { cancelable: true });
+    assert.deepEqual(controller.captureSubmission(input.value, attempt), { skip: true });
+    assert.equal(attempt.defaultPrevented, true);
+    active = 'child';
+    window.prompt = () => 'New question only';
+    assert.equal(controller.captureSubmission(input.value).text, 'New question only');
+    const first = document.createElement('article');
+    first.dataset.author = 'me';
+    first.textContent = input.value;
+    document.querySelector('main').prepend(first);
+    assert.equal(controller.takeFreshSubmission().text, 'New question only');
+    assert.equal(controller.isRestoredTurn(first, 'me'), true);
+    assert.equal(controller.captureSubmission('Next ordinary question'), null);
+  });
 }
 
 test('destination preserves a draft that appears while the export is pending and offers Load past', async (t) => {
@@ -399,7 +443,9 @@ test('manual fallback offers Copy context and a retry reuses the committed child
   let attempts = 0;
   let compactions = 0;
   let copied;
-  const { controller } = contentFixture(t, 'https://chatgpt.com/c/source', {
+  let active = 'parent';
+  const { controller, notices } = contentFixture(t, 'https://chatgpt.com/c/source', {
+    activeSessionId: () => active,
     workflow: {
       async startCompaction() {
         compactions++;
@@ -427,6 +473,10 @@ test('manual fallback offers Copy context and a retry reuses the committed child
   status.querySelector('button').click();
   await new Promise(setImmediate);
   assert.equal(copied, 'Current committed context');
+  active = 'other-chat';
+  [...status.querySelectorAll('button')].find((button) => button.textContent === 'Find history and copy').click();
+  assert.match(notices.at(-1), /active local session changed/);
+  active = 'parent';
   await controller.start();
   assert.equal(compactions, 1);
   assert.deepEqual(
@@ -611,3 +661,30 @@ for (const existingConversation of [false, true]) {
     );
   });
 }
+
+test('a retrieval-only fresh transfer revalidates against its source before destination claim and readiness', async () => {
+  const checks = [];
+  const historical = { sessionId: 'child', activeSessionId: 'parent', transfer: 'fresh', handoff: revision };
+  const { worker, calls } = workerFixture({
+    async verifyHistoricalSource(boundSender, offeredRevision) {
+      assert.equal(boundSender, sourceSender);
+      assert.equal(offeredRevision, revision);
+    },
+    async getHistory(payload, boundSender) {
+      assert.deepEqual(payload, { ...historical, action: 'validate' });
+      assert.equal(boundSender, sourceSender);
+      checks.push(payload);
+      return { revision, text: 'Reviewed archive excerpt', context: { retrievedExcerptCount: 1 } };
+    }
+  });
+  await worker.prepare({ sessionId: 'child', expectedSessionId: 'parent', historical }, sourceSender);
+  const { outcome } = await openTransfer(worker);
+  assert.equal((await worker.receive('FRESH_CHAT_PROBE', destinationSender)).ok, true);
+  assert.equal((await worker.receive('FRESH_CHAT_CLAIM', destinationSender)).text, 'Reviewed archive excerpt');
+  assert.equal((await worker.receive('FRESH_CHAT_VALIDATE', destinationSender)).ok, true);
+  assert.equal(checks.length, 4);
+  worker.abortSource({ revision }, { ...sourceSender, url: 'https://chatgpt.com/c/navigated' });
+  assert.match((await outcome).error, /source provider conversation changed/);
+  assert.equal((await worker.receive('FRESH_CHAT_READY', destinationSender)).ok, false);
+  assert.ok(!calls.some(([name]) => name === 'activate'));
+});

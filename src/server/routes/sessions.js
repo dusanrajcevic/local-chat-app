@@ -1,3 +1,4 @@
+const { retrieveHistory } = require('../services/history-retrieval');
 const { requireJsonObjectBody } = require('../middleware/request-body');
 const { asyncRoute } = require('./helpers');
 const { searchResponse } = require('../services/search-service');
@@ -189,6 +190,15 @@ function registerSessionRoutes(app) {
           prepareTransfer: req.query.preview === 'true'
         })
       );
+    })
+  );
+
+  app.post(
+    '/api/sessions/:sessionId/history-retrieval',
+    requireJsonObjectBody,
+    asyncRoute(async (req, res) => {
+      const client = req.get('origin') || req.get('x-local-chat-extension-id') || 'local';
+      res.set('Cache-Control', 'no-store').json(await retrieveHistory(req.params.sessionId, req.body, client));
     })
   );
 

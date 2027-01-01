@@ -19,3 +19,5 @@ Make server exports, web/Electron copy and extension Load past agree on the work
 - Run `node --test test/compacted-export.test.js test/compacted-context-render.test.js test/content-composer.test.js`, `npm run test:smoke` and `npm run test:compaction-e2e`.
 
 Spec 09 resolves persistent pins from the canonical archive for continuation exports. Linked pins reference retained message numbers when their text already appears in history. Full archive exports contain the original conversation.
+
+[Spec 12](12-retrieval.md) adds a separately approved section of quoted historical evidence between validated memory and retained history. The shared server export measures it against remaining capacity and preserves the ordinary continuation when no evidence is approved.

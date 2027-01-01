@@ -93,7 +93,13 @@ function createActiveSessionController({
   }
 
   async function syncExternalActiveSession() {
-    if (externalActiveSessionSyncRunning || modal.isEditingMessage() || state.currentSession?.trashed) return;
+    if (
+      externalActiveSessionSyncRunning ||
+      modal.isEditingMessage() ||
+      state.currentSession?.trashed ||
+      (state.historySourceSessionId && state.historySourceSessionId === state.currentSession?.id)
+    )
+      return;
     externalActiveSessionSyncRunning = true;
 
     try {

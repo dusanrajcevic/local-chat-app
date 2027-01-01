@@ -272,7 +272,11 @@
             return;
           }
 
-          const question = fresh ? text.split('===== END PREVIOUS CONVERSATION CONTEXT =====').at(-1).trim() : text;
+          const continuation =
+            fresh || text.includes('Quoted historical evidence (may have been corrected or superseded):');
+          const question = continuation
+            ? text.split('===== END PREVIOUS CONVERSATION CONTEXT =====').at(-1).trim()
+            : text;
           setTimeout(() => appendTurn('bot', `Continuation response for: ${question}`), 80);
         });
 

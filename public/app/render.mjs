@@ -443,6 +443,13 @@ function createRenderer({
 
   function renderMessages() {
     if (el.pinnedMemoryBtn) el.pinnedMemoryBtn.hidden = !state.currentSession || state.currentSession.trashed;
+    const historyButton = el.historyRetrievalBtn;
+    if (historyButton) {
+      historyButton.hidden =
+        !state.currentSession ||
+        Boolean(state.currentSession.trashed) ||
+        !(state.currentSession.kind === 'compacted' || state.currentSession.compactedSessionId);
+    }
     if (el.checkpointHistoryBtn) {
       el.checkpointHistoryBtn.hidden = state.currentSession?.kind !== 'compacted' || state.currentSession.trashed;
     }

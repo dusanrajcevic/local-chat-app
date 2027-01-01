@@ -123,3 +123,13 @@ Open a supported provider chat and choose **Diagnose page** from the extension p
 - Long chats can stress provider pages and the content script.
 - Background-worker URL/header/session behavior is covered by Node tests. Reduced provider DOM fixture tests cover extraction and Save local injection for ChatGPT, Claude, DeepSeek, and Gemini, composer tests cover modal search/rendering and transcript insertion, and runtime tests cover auto-send toggle state, local-app unavailability cleanup, and Save local delegation. These are regression tests, not a guarantee that live provider DOM changes will keep working.
 - Clipboard permissions are used only for capture/paste flows initiated by the extension logic.
+
+### Find historical evidence
+
+In **Load past conversations**, check **Find historical evidence before loading** and choose the original or compacted chat. In **Compaction settings**, choose **Compact & Continue with historical evidence** as the run action. The search opens after compaction commits or existing memory is confirmed. The fresh-chat fallback also offers **Find history and copy**. Each review is optional and starts with an empty search and no selections.
+
+Search for an exact command, path, identifier, error or phrase. Use quotes to require a phrase. Check results to select them, use **Remove** or **Clear selections** to change the set, and use **Open original message** to inspect the archived source in the local app. Results identify the speaker, date, match and omitted surrounding text. Older statements may have been corrected or superseded.
+
+Use **Preview continuation** to see the exact text, estimated added tokens and any selections omitted for space. The provider or model window and reply reserve apply. If source messages, coverage, pins or the transfer scope change, search and review again. Approval inserts the reviewed context or copies it to the clipboard. It makes no provider request. The provider page can see approved text after insertion into its composer. The query remains local.
+
+An inserted continuation with retrieved evidence is protected through composer clearing and restoration, including when it contains no pins. Append your question on a new line and send it yourself. Managed insertions save only the new question as the outgoing user message. A manually pasted continuation from the clipboard has no managed save target. Search selections are temporary and are never inherited by Automatic Compact or the next transfer.

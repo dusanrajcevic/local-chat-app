@@ -21,6 +21,7 @@ import { monitorBrowserFailures } from './playwright-support.mjs';
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 const EXTENSION_DIR = path.join(ROOT_DIR, 'browser-extension');
 const PROVIDER_URL = 'https://chatgpt.com/local-chat-e2e?temporary-chat=true';
+const HISTORICAL_COMMAND = 'npm run verify -- --synthetic-history-fixture';
 const PROTOCOL_MARKERS = ['<<<LOCAL_CHAT_HANDOFF_REQUEST_V2>>>', '<<<LOCAL_CHAT_HANDOFF_RESPONSE_V2>>>'];
 
 async function createSourceSession(baseUrl, title, messagePrefix = title) {
@@ -34,7 +35,7 @@ async function createSourceSession(baseUrl, title, messagePrefix = title) {
       method: 'POST',
       body: JSON.stringify({
         sender,
-        text: `${messagePrefix} source message ${index + 1} ${'Context details. '.repeat(380)}`,
+        text: `${messagePrefix} source message ${index + 1} ${index === 0 ? `\n    ${HISTORICAL_COMMAND}\n` : ''}${'Context details. '.repeat(380)}`,
         source: 'e2e',
         providerKey: 'chatgpt'
       })
@@ -112,6 +113,18 @@ async function assertNoCompactedChild(baseUrl, parentId) {
   assert.equal(parent.kind, 'normal');
   assert.equal(parent.compactedSessionId, null);
   assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
+}
+
+async function reviewHistoricalCommand(dialog) {
+  await dialog.getByRole('searchbox').fill(`"${HISTORICAL_COMMAND}"`);
+  await dialog.getByRole('button', { name: 'Search', exact: true }).click();
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Preview continuation' }).click();
+  const exact = dialog.getByLabel('Exact continuation', { exact: true });
+  await exact.waitFor();
+  const text = await exact.textContent();
+  assert.equal(text.split(HISTORICAL_COMMAND).length - 1, 1);
+  return text;
 }
 
 async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
@@ -228,6 +241,55 @@ async function exerciseLoadPast(context, baseUrl, originalId, parent, childId) {
   await active(originalId);
   assert.equal(await input.inputValue(), (await apiJson(baseUrl, `/api/sessions/${originalId}/export`)).text);
   await input.fill('');
+  assert.ok(!expected.text.includes(HISTORICAL_COMMAND));
+  await opener.click();
+  await modal.getByText('Find historical evidence before loading').click();
+  await select(childId);
+  const getHistoryFrame = () =>
+    pollUntil(() => page.frames().find((frame) => frame.url().includes('/history-retrieval-dialog.html')), Boolean, {
+      label: 'isolated history retrieval frame'
+    });
+  let history = await getHistoryFrame();
+  await history.getByRole('searchbox').fill(`"${HISTORICAL_COMMAND}"`);
+  await history.getByRole('button', { name: 'Search', exact: true }).click();
+  await history.getByRole('checkbox').check();
+  assert.equal(await page.evaluate(() => !!document.querySelector('iframe[src*="history-retrieval"]')), false);
+  assert.doesNotMatch(await page.locator('body').textContent(), /synthetic-history-fixture/);
+  assert.equal(await input.inputValue(), '');
+  await history.getByRole('button', { name: 'Remove', exact: true }).click();
+  assert.equal(await history.getByRole('button', { name: 'Preview continuation' }).isDisabled(), true);
+  await history.getByRole('button', { name: 'Cancel', exact: true }).click();
+  assert.equal(await input.inputValue(), '');
+  await active(originalId);
+
+  await select(childId);
+  history = await getHistoryFrame();
+  await history.getByRole('searchbox').fill(`"${HISTORICAL_COMMAND}"`);
+  await history.getByRole('button', { name: 'Search', exact: true }).click();
+  await history.getByRole('checkbox').check();
+  await history.getByRole('button', { name: 'Preview continuation' }).click();
+  const exact = history.getByLabel('Exact continuation', { exact: true });
+  await exact.waitFor();
+  const historicalPreview = await exact.textContent();
+  assert.equal(historicalPreview.split(HISTORICAL_COMMAND).length - 1, 1);
+  assert.match(historicalPreview, /Quoted historical evidence/);
+  assert.doesNotMatch(await page.locator('body').textContent(), /synthetic-history-fixture/);
+  await history.getByRole('button', { name: 'Continue', exact: true }).click();
+  await modal.waitFor({ state: 'detached' });
+  assert.equal(await input.inputValue(), historicalPreview);
+  await active(childId);
+  const followUp = 'Synthetic follow-up after finding an exact command.';
+  await input.fill('');
+  await input.fill(`${historicalPreview}\n\n${followUp}`);
+  await page.locator('#send-button').click();
+  const savedFollowUp = await pollUntil(
+    () => apiJson(baseUrl, `/api/sessions/${childId}`),
+    (session) => session.messages.some(({ text }) => text === followUp),
+    { label: 'retrieval follow-up autosave' }
+  );
+  assert.equal(savedFollowUp.messages.filter(({ text }) => text === followUp).length, 1);
+  assert.ok(!savedFollowUp.messages.some(({ text }) => text.includes(HISTORICAL_COMMAND)));
+  await activateSourceSession(baseUrl, page, originalId);
   const pinnedText = 'Private Load past fixture note.';
   const pinEndpoint = `/api/sessions/${childId}/pinned-memory`;
   const originalPins = await post(pinEndpoint, { action: 'create', text: pinnedText, revision: 0 });
@@ -641,6 +703,39 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
     assert.equal(responseHasProtocolText(parent, PROTOCOL_MARKERS), false);
     assert.equal(responseHasProtocolText(child, PROTOCOL_MARKERS), false);
 
+    await providerPage.bringToFront();
+    preferencesDialog = await openPreferences();
+    await preferencesDialog.getByLabel('Run action').selectOption('fresh-history');
+    const historyFrameReady = providerPage.waitForEvent('framenavigated', {
+      predicate: (frame) => frame.url().includes('/history-retrieval-dialog.html#'),
+      timeout: 10_000
+    });
+    providerPage.once('dialog', (dialog) => dialog.accept());
+    await preferencesDialog.getByRole('button', { name: 'Review & run' }).press('Enter');
+    const historicalFreshFrame = await historyFrameReady.catch(async (error) => {
+      const status = await providerPage
+        .locator('.local-chat-fresh-status, [data-local-compaction-phase], #local-chat-save-toast')
+        .allTextContents();
+      throw new Error(`Historical review did not open. ${status.join(' ')}`, { cause: error });
+    });
+    const historicalArtifact = await reviewHistoricalCommand(historicalFreshFrame);
+    const historicalFreshPageReady = context.waitForEvent('page', { timeout: 10_000 });
+    await historicalFreshFrame.getByRole('button', { name: 'Continue', exact: true }).press('Enter');
+    const historicalFreshPage = await historicalFreshPageReady.catch(async (error) => {
+      const status = await providerPage.locator('.local-chat-fresh-status').allTextContents();
+      throw new Error(`Historical fresh chat did not open. ${status.join(' ')}`, { cause: error });
+    });
+    const historicalFreshFailures = monitorBrowserFailures(historicalFreshPage);
+    await waitForFreshReview(historicalFreshPage, providerPage, historicalFreshFailures);
+    assert.equal(await historicalFreshPage.locator('#prompt-textarea').inputValue(), historicalArtifact);
+    assert.equal(await historicalFreshPage.locator('[data-message-author-role]').count(), 0);
+    assert.deepEqual(historicalFreshFailures, []);
+    await historicalFreshPage.close();
+    assert.equal(
+      await providerPage.evaluate(() => window.__localChatE2E.lastHandoffRequest()),
+      submittedHandoffRequest
+    );
+
     const childExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}/export`);
     const parentExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(happyParent.id)}/export`);
     const archiveExport = await apiJson(baseUrl, `/api/sessions/${encodeURIComponent(childId)}/export?scope=archive`);
@@ -697,6 +792,15 @@ test('browser extension compaction workflow works end to end', { timeout: 90000 
       () => localPage.evaluate(() => navigator.clipboard.readText()),
       (copied) => copied === childExport.text,
       { label: 'compacted clipboard content' }
+    );
+    await localPage.getByRole('button', { name: 'Find historical evidence', exact: true }).click();
+    const historicalCopyDialog = localPage.getByRole('dialog', { name: 'Find historical evidence' });
+    assert.equal(await reviewHistoricalCommand(historicalCopyDialog), historicalArtifact);
+    await historicalCopyDialog.getByRole('button', { name: 'Copy to clipboard' }).click();
+    await pollUntil(
+      () => localPage.evaluate(() => navigator.clipboard.readText()),
+      (copied) => copied === historicalArtifact,
+      { label: 'historical continuation clipboard parity' }
     );
     for (const sender of ['me', 'bot']) {
       await apiJson(baseUrl, `/api/sessions/${childId}/messages`, {

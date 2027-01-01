@@ -124,6 +124,10 @@ Use **Compaction settings** in the sidebar to choose a preset, adjust Custom tok
 
 Use **Compact & Continue** to prepare the same local continuation in a fresh tab on the same provider. When the composer says **Ready to review**, review the context, add your question on a new line, and send it yourself. With autosave enabled, Local Chat saves the new question and completed reply without duplicating the restored context. If you edit the context before sending, Local Chat asks which new text to save. If the transfer fails, retry with the committed context or use **Copy context** or **Load past conversations** in an empty chat.
 
+### Historical evidence
+
+Use **Find historical evidence** on a compacted chat or its original archive in the web app or Electron. Search for a command, file path, error or phrase, then select excerpts, preview the exact continuation and copy it. **Open original message** takes you to the source in the local archive. Quoted evidence can be older than the decisions in the current memory. The extension also offers this review in Load past and Compact & Continue. [Extension retrieval workflow](browser-extension/README.md#find-historical-evidence)
+
 ### Pinned memory
 
 Use **Pin / unpin** in a message's actions or open **Pinned memory** to add a standalone note. Expand a pin to read its exact text. Use the panel to edit notes, move pins, remove them, or preview and copy the continuation. The original archive and its compacted view share pins through compaction, memory restores, and rebuilds. Linked pins follow message edits and disappear when their messages are deleted.

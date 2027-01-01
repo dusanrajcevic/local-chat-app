@@ -845,7 +845,7 @@
       checkContinuationComposer(input, composer);
       await ensureSerializedContextFits(text, options);
       await sleep(config.composerClearSettleMs);
-      await options.validate?.();
+      if (!options.historical) await options.validate?.();
       const checkEmpty = () => {
         options.checkCurrent?.();
         checkContinuationComposer(input, composer);
@@ -856,6 +856,7 @@
         // Validation and focus can outlast a provider, model or settings change.
         await ensureSerializedContextFits(text, { ...options, allowBudgetAdjustment: false });
       }
+      if (options.historical) await options.validate?.();
       checkEmpty();
       if (document.activeElement !== input) throw new Error('Could not focus the composer.');
       options.beforeInsert?.();
@@ -919,13 +920,65 @@
       dispatchComposerInputEvents(input, text);
     }
 
+    async function reviewHistoricalContinuation({ sessionId, activeSessionId, transfer, checkCurrent }) {
+      const api = extensionChrome();
+      const frame = globalThis.LocalChatHistoryRetrieval;
+      if (!frame || !api.runtime.getURL) throw new Error('Reload the Local Chat extension to retrieve history.');
+      const scopeId = crypto.randomUUID();
+      const getBudget = async () => (await deps.getContinuationBudget?.()) ?? DEFAULTS.contextBudgetTokens;
+      const base = { sessionId, scopeId, transfer, activeSessionId };
+      async function send(type, payload) {
+        const response = await api.runtime.sendMessage({ type, payload });
+        if (!response?.ok) throw new Error(response?.error || 'Historical retrieval is unavailable.');
+        return response;
+      }
+      async function request(action, payload) {
+        const budgetTokens = action === 'discard' ? DEFAULTS.contextBudgetTokens : await getBudget();
+        if (action !== 'discard') checkCurrent();
+        const result = await send('LOCAL_CHAT_HISTORY', { ...base, ...payload, budgetTokens, action });
+        return { ...result, retrievalBudget: budgetTokens };
+      }
+      const review = await frame.open({
+        dialogUrl: api.runtime.getURL('history-retrieval-dialog.html'),
+        request,
+        inspect: (payload) => send('LOCAL_CHAT_HISTORY_SOURCE', payload),
+        checkCurrent,
+        actionLabel: transfer === 'copy' ? 'Copy to clipboard' : 'Continue',
+        destination:
+          transfer === 'copy'
+            ? 'Review the exact text before copying.'
+            : `Approval places the preview in a ${providerInfo().name} composer. Send it yourself when ready.`
+      });
+      if (!review) return null;
+      const { preview, selections } = review;
+      const payload = { ...base, selections, handoff: preview.revision, budgetTokens: preview.retrievalBudget };
+      return {
+        preview,
+        payload,
+        async validate() {
+          const result = await request('validate', { selections, handoff: preview.revision });
+          await checkBudget();
+          return result;
+        },
+        checkBudget,
+        discard: () => request('discard', { selections }).catch(() => {})
+      };
+
+      async function checkBudget() {
+        if ((await getBudget()) !== preview.retrievalBudget)
+          throw new Error('The continuation budget changed. Review it again.');
+        checkCurrent();
+      }
+    }
+
     // Both entry points share one pending operation. Once the conditional PUT is
     // dispatched, wait for its result before accepting another selection.
-    async function loadContinuation(sessionId, modal = null) {
+    async function loadContinuation(sessionId, modal = null, { history = false } = {}) {
       if (currentLoad?.activating) throw new Error('Wait for the current selection to finish.');
       cancelBudget?.();
       cancelPreview?.();
       let finishReview;
+      let historical;
       const load = {
         modal,
         input: chooseComposerInput(),
@@ -956,10 +1009,24 @@
       };
       window.addEventListener('pagehide', cancel);
       try {
-        const response = await extensionChrome().runtime.sendMessage({
-          type: 'LOAD_LOCAL_CHAT_EXPORT',
-          payload: { sessionId, activate: false, preview: true }
-        });
+        let response;
+        if (history) {
+          if (load.input) checkContinuationComposer(load.input, findComposerContainer({ visibleOnly: true }));
+          historical = await reviewHistoricalContinuation({
+            sessionId,
+            activeSessionId: load.active ?? null,
+            transfer: 'load',
+            checkCurrent
+          });
+          if (!historical) return null;
+          response = historical.preview;
+          sessionId = response.session.id;
+        } else {
+          response = await extensionChrome().runtime.sendMessage({
+            type: 'LOAD_LOCAL_CHAT_EXPORT',
+            payload: { sessionId, activate: false, preview: true }
+          });
+        }
         checkCurrent();
         if (!response?.ok) throw new Error(response?.error || 'Could not load the selected conversation.');
         if (!response.text) throw new Error('The continuation export is empty.');
@@ -972,35 +1039,41 @@
           scheduleLocalSidebarRefresh(true);
           throw new Error('The active local session changed. Refresh and try again.');
         }
-        if (response.context?.pinnedContextCount) {
+        if (!history && response.context?.pinnedContextCount) {
           if (!response.revision) throw new Error('The pin revision is missing. Update Local Chat and try again.');
           if (load.input) checkContinuationComposer(load.input, findComposerContainer({ visibleOnly: true }));
           if (!(await previewPinnedContinuation(response))) return null;
         }
         checkCurrent();
         const validate =
-          response.revision &&
-          (async () => {
-            const current = await extensionChrome().runtime.sendMessage({
-              type: 'LOAD_LOCAL_CHAT_EXPORT',
-              payload: { sessionId, handoff: response.revision }
-            });
-            checkCurrent();
-            if (
-              !current?.ok ||
-              current.revision !== response.revision ||
-              current.expectedSessionId !== expectedSessionId
-            ) {
-              throw new Error(current?.error || 'The continuation changed. Review it again.');
-            }
-          });
+          historical?.validate ||
+          (response.revision &&
+            (async () => {
+              const current = await extensionChrome().runtime.sendMessage({
+                type: 'LOAD_LOCAL_CHAT_EXPORT',
+                payload: { sessionId, handoff: response.revision }
+              });
+              checkCurrent();
+              if (
+                !current?.ok ||
+                current.revision !== response.revision ||
+                current.expectedSessionId !== expectedSessionId
+              ) {
+                throw new Error(current?.error || 'The continuation changed. Review it again.');
+              }
+            }));
+        const protectedContext = Boolean(
+          response.context?.pinnedContextCount || response.context?.retrievedExcerptCount
+        );
         await replaceComposerWithText(response.text, {
           budgetTokens: response.context?.budgetTokens,
           input: load.input,
-          hasPins: Boolean(response.context?.pinnedContextCount),
+          hasPins: protectedContext,
+          historical: history,
+          allowBudgetAdjustment: history ? false : undefined,
           validate,
           beforeInsert: () => {
-            if (response.context?.pinnedContextCount) finishReview = deps.trackPinnedInsertion?.(response);
+            if (protectedContext) finishReview = deps.trackPinnedInsertion?.(response);
           },
           checkCurrent
         });
@@ -1025,6 +1098,7 @@
           throw new Error(`Text inserted. Check the active session before sending. ${error.message}`, { cause: error });
         throw error;
       } finally {
+        void historical?.discard();
         window.removeEventListener('pagehide', cancel);
         if (currentLoad === load) currentLoad = null;
       }
@@ -1114,7 +1188,9 @@
         button.classList.add('loading');
 
         try {
-          const exportResponse = await loadContinuation(sessionId, listEl.closest('#' + LOAD_PAST_MODAL_ID));
+          const modal = listEl.closest('#' + LOAD_PAST_MODAL_ID);
+          const history = modal?.querySelector('[data-local-chat-history]')?.checked === true;
+          const exportResponse = await loadContinuation(sessionId, modal, { history });
           if (!exportResponse) return;
           closeLoadPastModal(false);
           updateLoadPastControls();
@@ -1160,6 +1236,7 @@
           <button type="button" class="local-chat-modal-close" aria-label="Close">×</button>
         </div>
         <input class="local-chat-modal-search" type="search" placeholder="Search titles and full chat contents…" autocomplete="off" />
+        <label><input type="checkbox" data-local-chat-history /> Find historical evidence before loading</label>
         <div class="local-chat-modal-list"></div>
       </div>
     `;
@@ -1540,6 +1617,7 @@
       openContextBudgetDialog,
       replaceComposerWithText,
       previewPinnedContinuation,
+      reviewHistoricalContinuation,
       loadContinuation,
       clearComposerTextIfPastedAttachmentAppears,
       chooseComposerInput,

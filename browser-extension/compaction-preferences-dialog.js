@@ -32,7 +32,10 @@
     }
 
     overlay.dataset.localChatProvider = scope.providerKey;
-    if (!supportsFresh) action.querySelector('[value="fresh"]').remove();
+    if (!supportsFresh) {
+      action.querySelector('[value="fresh"]').remove();
+      action.querySelector('[value="fresh-history"]')?.remove();
+    }
     summary.min = shared.MIN_SUMMARY_TOKENS;
     summary.max = shared.MAX_SUMMARY_TOKENS;
     recent.min = 0;
@@ -178,8 +181,14 @@
         const settings = shared.resolvePreferences({ ...choice, focus: focus.value });
         const rebuild = action.value === 'rebuild';
         if (command === 'run') {
-          const fresh = action.value === 'fresh';
-          const response = await send('run', { preferences: settings, rebuild, fresh });
+          const history = action.value === 'fresh-history';
+          const fresh = history || action.value === 'fresh';
+          const response = await send('run', {
+            preferences: settings,
+            rebuild,
+            fresh,
+            ...(history ? { history } : {})
+          });
           if (!response?.ok) throw new Error(response?.error || 'Could not start compaction.');
           return;
         }
